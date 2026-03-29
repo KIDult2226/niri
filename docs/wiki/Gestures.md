@@ -80,6 +80,15 @@ You can customize the look of the window insertion preview in the [`insert-hint`
 
 <sup>Since: 25.11</sup> Tap with a second finger while moving to toggle between floating and tiling layout to put the window into.
 
+#### Workspace Switch
+
+Switch workspaces with three-finger vertical swipes on the touchscreen.
+The gesture uses the same continuous carousel animation as the touchpad.
+
+#### Horizontal View Movement
+
+Move the view horizontally with three-finger horizontal swipes on the touchscreen.
+
 ### Tablet
 
 #### Interactive Move
