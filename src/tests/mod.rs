@@ -6,7 +6,6 @@ mod server;
 mod test_input_backend;
 
 mod animations;
-=======
 mod color_management;>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
 mod floating;
 mod fullscreen;
