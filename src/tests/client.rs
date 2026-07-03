@@ -10,7 +10,6 @@ use std::time::Duration;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
-=======
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_output_v1::{self, WpColorManagementOutputV1};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
@@ -95,7 +94,6 @@ pub struct State {
     pub popups: Vec<Popup>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
-=======
     pub color_manager: Option<WpColorManagerV1>,>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
 
     pub windows: Vec<Window>,
@@ -320,7 +318,6 @@ impl Client {
             popups: Vec::new(),
             spbm: None,
             viewporter: None,
-=======
             color_manager: None,>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
             windows: Vec::new(),
             layers: Vec::new(),
@@ -365,13 +362,7 @@ impl Client {
     /// and query its information.
     pub fn probe_output_color_management(&mut self) {
         let manager = self.state.color_manager.clone().expect("manager not bound");
-        let output = self
-            .state
-            .outputs
-            .keys()
-            .next()
-            .expect("no output")
-            .clone();
+        let output = self.state.outputs.keys().next().expect("no output").clone();
 
         let output_cm = manager.get_output(&output, &self.qh, ());
         let image = output_cm.get_image_description(&self.qh, ());
@@ -772,7 +763,6 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WpViewporter::interface().name {
                     let version = min(version, WpViewporter::interface().version);
                     state.viewporter = Some(registry.bind(name, version, qh, ()));
-=======
                 } else if interface == WpColorManagerV1::interface().name {
                     let version = min(version, WpColorManagerV1::interface().version);
                     state.color_manager = Some(registry.bind(name, version, qh, ()));>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
@@ -1167,7 +1157,6 @@ impl Dispatch<WpViewport, ()> for State {
         unreachable!()
     }
 }
-=======
 
 impl Dispatch<WpColorManagerV1, ()> for State {
     fn event(
