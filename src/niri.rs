@@ -167,13 +167,14 @@ use smithay::wayland::color::management::{
     Primaries as CmPrimaries, PrimariesOption as CmPrimariesOption, RenderIntent,
     TransferFunction as CmTransferFunction,
 };
-
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyBuffer, ScreencopyManagerState};
 use crate::protocols::virtual_pointer::VirtualPointerManagerState;
-use crate::render_helpers::blend::BlendSurfaceRenderElement;
+use crate::render_helpers::blend::{
+    set_sdr_capture_blend, BlendSurfaceRenderElement, DEFAULT_REFERENCE_LUMINANCE,
+};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
@@ -2963,6 +2964,13 @@ impl Niri {
                 }
             }
         }
+    }
+
+    pub(crate) fn output_capture_reference_luminance(&self, output: &Output) -> f64 {
+        let desc = self.output_blend_description(output);
+        desc.luminances
+            .map(|(_, _, reference)| reference as f64)
+            .unwrap_or(DEFAULT_REFERENCE_LUMINANCE)
     }
 
     /// The image description we'd prefer a window to use, given the output it is on.
@@ -6698,10 +6706,16 @@ impl Niri {
 
                         screencopy.damage(damages);
 
-                        let render_result =
-                            screencopy
-                                .buffer()
-                                .render(renderer, damage_tracker, &elements, states);
+                        let reference_luminance =
+                            self.output_capture_reference_luminance(screencopy.output());
+                        let render_result = Self::render_for_screencopy_internal(
+                            renderer,
+                            damage_tracker,
+                            &elements,
+                            states,
+                            screencopy,
+                            reference_luminance,
+                        );
                         match render_result {
                             Ok(sync) => {
                                 queue.pop().submit_after_sync(false, sync, &self.event_loop);
@@ -6752,6 +6766,7 @@ impl Niri {
             elements.push(elem);
         });
 
+        let reference_luminance = self.output_capture_reference_luminance(output);
         let Some(damage_tracker) = self.screencopy_state.damage_tracker(manager) else {
             error!("screencopy queue must not be deleted as long as frames exist");
             bail!("screencopy queue missing");
@@ -6759,9 +6774,14 @@ impl Niri {
 
         let (_damages, states) =
             Self::damage_screencopy_internal(output, &elements, damage_tracker, &screencopy);
-        let res = screencopy
-            .buffer()
-            .render(renderer, damage_tracker, &elements, states);
+        let res = Self::render_for_screencopy_internal(
+            renderer,
+            damage_tracker,
+            &elements,
+            states,
+            &screencopy,
+            reference_luminance,
+        );>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
         let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
 
         if res.is_err() {
@@ -7275,7 +7295,42 @@ impl Niri {
     pub fn refresh_mapped_cast_window_rules(&mut self) {
         // O(N^2) but should be fine since there aren't many casts usually.
         self.layout.with_windows_mut(|mapped, _| {
-            let id = mapped.id();
+            let id = mapped.id();=======
+    #[allow(clippy::type_complexity)]
+    fn render_for_screencopy_internal(
+        renderer: &mut GlesRenderer,
+        damage_tracker: &mut OutputDamageTracker,
+        elements: &[impl RenderElement<GlesRenderer>],
+        states: RenderElementStates,
+        screencopy: &Screencopy,
+        reference_luminance: f64,
+    ) -> anyhow::Result<Option<SyncPoint>> {
+        let sync = match screencopy.buffer() {
+            ScreencopyBuffer::Dmabuf(dmabuf) => {
+                let sync = render_to_dmabuf(
+                    renderer,
+                    damage_tracker,
+                    dmabuf.clone(),
+                    elements,
+                    states,
+                    reference_luminance,
+                )
+                .context("error rendering to screencopy dmabuf")?;
+                Some(sync)
+            }
+            ScreencopyBuffer::Shm(wl_buffer) => {
+                render_to_shm(
+                    renderer,
+                    damage_tracker,
+                    wl_buffer,
+                    elements,
+                    states,
+                    reference_luminance,
+                )
+                .context("error rendering to screencopy shm buffer")?;
+                None
+            }
+        };>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
 
             let mut value = false;
             // Same as for IPC, one-shot screenshots aren't casts.
@@ -7414,6 +7469,7 @@ impl Niri {
         let size = transform.transform_size(size);
 
         let scale = Scale::from(output.current_scale().fractional_scale());
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target: RenderTarget::ScreenCapture,
@@ -7475,6 +7531,7 @@ impl Niri {
         }
         let pointer_count = elements.len();
 
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
         let ctx = RenderCtx {
             renderer,
             target,
@@ -7690,7 +7747,7 @@ impl Niri {
         }
 
         // Now combine everything together.
-        let (mut texture, _sync, geo) = render_to_encompassing_texture(
+        let (mut texture, _sync, geo) = render_to_encompassing_texture(>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
             renderer,
             Scale::from(screenshot_scale),
             Transform::Normal,
