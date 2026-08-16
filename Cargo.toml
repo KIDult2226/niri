@@ -36,20 +36,16 @@ tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
 # version = "0.4.1"
-=======
-# HDR fork: ds-hdr-master carries the color-management APIs (Colorspace,
-# ConnectorColorState, use_color_state, delegate_color_management) that
-# upstream smithay does not yet have. Pinned to the same rev the nix
-# package (pkgs/niri-hdr.nix) patches in.
-git = "https://github.com/dividebysandwich/smithay.git"
-rev = "57c805c8e6d0b34601b07d89053b376905008d8a">>>>>>> 27a91ce6 (hdr: rebase dividebysandwich HDR support onto upstream 60628446)
+# HDR fork: carries the color-management APIs (Colorspace, ConnectorColorState,
+# use_color_state, delegate_color_management) that upstream Smithay lacks.
+git = "https://github.com/reverb256/smithay.git"
+rev = "4c4317bbf51514986a8a2921689fcc516ccfd927"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 # version = "0.1.0"
-=======
-git = "https://github.com/dividebysandwich/smithay.git"
-rev = "57c805c8e6d0b34601b07d89053b376905008d8a">>>>>>> 27a91ce6 (hdr: rebase dividebysandwich HDR support onto upstream 60628446)
+git = "https://github.com/reverb256/smithay.git"
+rev = "4c4317bbf51514986a8a2921689fcc516ccfd927"
 # path = "../smithay/smithay-drm-extras"
 
 [package]
@@ -202,8 +198,3 @@ assets = [
     ["resources/niri-shutdown.target", "/usr/lib/systemd/user/", "644"],
 ]
 
-# Local smithay with connector color state support (HDR) and the color-management
-# protocol from Smithay PR #1143. To be removed once both are upstream.
-[patch."https://github.com/Smithay/smithay.git"]
-smithay = { path = "../smithay" }
-smithay-drm-extras = { path = "../smithay/smithay-drm-extras" }
