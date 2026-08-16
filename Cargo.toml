@@ -36,14 +36,18 @@ tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
 # version = "0.4.1"
-git = "https://github.com/Smithay/smithay.git"
-rev = "82b88fd40dfe0c15bf2823d20964082911909d1c"
+# HDR fork: ds-hdr-master carries the color-management APIs (Colorspace,
+# ConnectorColorState, use_color_state, delegate_color_management) that
+# upstream smithay does not yet have. Pinned to the same rev the nix
+# package (pkgs/niri-hdr.nix) patches in.
+git = "https://github.com/dividebysandwich/smithay.git"
+rev = "57c805c8e6d0b34601b07d89053b376905008d8a"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 # version = "0.1.0"
-git = "https://github.com/Smithay/smithay.git"
-rev = "82b88fd40dfe0c15bf2823d20964082911909d1c"
+git = "https://github.com/dividebysandwich/smithay.git"
+rev = "57c805c8e6d0b34601b07d89053b376905008d8a"
 # path = "../smithay/smithay-drm-extras"
 
 [package]
