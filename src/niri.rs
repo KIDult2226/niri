@@ -372,6 +372,9 @@ pub struct Niri {
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
     pub touch_swipe_tracker: crate::input::touch_swipe_tracker::TouchSwipeGestureTracker,
     pub touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker,
+    /// Action deferred by a discrete touch gesture grab, to be run from
+    /// `on_touch_up` after all grab callbacks (and their locks) have returned.
+    pub pending_touch_action: Option<niri_config::Action>,
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -2587,6 +2590,7 @@ impl Niri {
                 3,
             ),
             touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
+            pending_touch_action: None,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),

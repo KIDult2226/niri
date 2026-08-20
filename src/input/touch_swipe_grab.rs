@@ -144,9 +144,12 @@ impl TouchSwipeGrab {
                 match self.gesture {
                     GestureState::Recognizing => {}
                     GestureState::Discrete => {
-                        if let Some(action) = self.pending_action.take() {
-                            data.do_action(action, false);
-                        }
+                        // Do NOT run the action here: we are inside a grab
+                        // callback, with the seat's touch mutex held, and
+                        // do_action() -> touch.cancel() would deadlock on it.
+                        // Defer to on_touch_up, which runs after the lock is
+                        // released.
+                        data.niri.pending_touch_action = self.pending_action.take();
                     }
                     GestureState::ViewOffset => {
                         data.niri.layout.view_offset_gesture_end(Some(false));

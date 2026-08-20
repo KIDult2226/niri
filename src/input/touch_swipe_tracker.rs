@@ -144,7 +144,7 @@ impl TouchSwipeGestureTracker {
 
         // Transition from Idle to Recognizing once we have enough fingers.
         if self.phase == Phase::Idle && self.slots.len() >= self.min_fingers {
-            trace!(
+            debug!(
                 "touch_swipe: entering recognizing phase with {} slots",
                 self.slots.len()
             );
@@ -152,6 +152,12 @@ impl TouchSwipeGestureTracker {
             self.tracked_slots = self.slots.keys().copied().collect();
             self.start_positions = self.slots.clone();
             self.prev_centroid = self.centroid_of_tracked();
+        } else if self.phase == Phase::Recognizing {
+            // An additional finger landing before the movement threshold is
+            // crossed joins the gesture (it counts toward the reported finger
+            // count and the centroid).
+            self.tracked_slots.push(slot);
+            self.start_positions.insert(slot, pos);
         }
 
         None
@@ -561,7 +567,7 @@ mod tests {
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
-        // 4th finger during recognizing phase is fine — it gets added to tracked_slots.
+        // 4th finger during recognizing phase joins the tracked slots.
         tracker.touch_down(slot(3), pt(130.0, 100.0), ts(5));
 
         // Move all right past threshold.
@@ -571,7 +577,10 @@ mod tests {
         let ev = tracker.touch_motion(slot(3), pt(150.0, 100.0), ts(10));
 
         // Should recognize with all 4 fingers being tracked.
-        assert!(ev.is_some() || tracker.is_active());
+        match ev {
+            Some(GestureEvent::Begin { fingers, .. }) => assert_eq!(fingers, 4),
+            _ => panic!("expected Begin with 4 fingers"),
+        }
     }
 
     #[test]

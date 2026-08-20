@@ -4277,7 +4277,13 @@ impl State {
                 serial,
                 time: evt.time_msec(),
             },
-        )
+        );
+
+        // Run a deferred discrete-gesture action now that all grab callbacks
+        // (and the seat's touch lock) have returned.
+        if let Some(action) = self.niri.pending_touch_action.take() {
+            self.do_action(action, false);
+        }
     }
     fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
