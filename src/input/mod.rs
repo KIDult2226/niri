@@ -38,6 +38,7 @@ use smithay::utils::{Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait};
+use touch_edge_swipe::EdgeSwipeGrab;
 use touch_overview_grab::TouchOverviewGrab;
 use touch_swipe_grab::TouchSwipeGrab;
 use touch_swipe_tracker::{GestureEvent, SwipeDirection};
@@ -66,6 +67,7 @@ pub mod scroll_swipe_gesture;
 pub mod scroll_tracker;
 pub mod spatial_movement_grab;
 pub mod swipe_tracker;
+pub mod touch_edge_swipe;
 pub mod touch_overview_grab;
 pub mod touch_resize_grab;
 pub mod touch_swipe_grab;
@@ -4071,7 +4073,30 @@ impl State {
 
         // Always feed touchscreen swipe gesture tracker — we need to track all
         // fingers even when smithay has an implicit touch grab on the surface.
-        self.niri.touch_swipe_tracker.touch_down(slot, pos);
+        self.niri
+            .touch_swipe_tracker
+            .touch_down(slot, pos, Duration::from_micros(evt.time()));
+
+        // Feed the bottom-edge swipe tracker (e.g. launcher gesture).
+        if !self
+            .niri
+            .config
+            .borrow()
+            .gestures
+            .touchscreen_edge_swipe
+            .spawn
+            .is_empty()
+            && !self.niri.screenshot_ui.is_open()
+            && !self.niri.window_mru_ui.is_open()
+        {
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let geom = self.niri.global_space.output_geometry(&output).unwrap();
+                let bottom_edge_y = f64::from(geom.loc.y) + f64::from(geom.size.h);
+                self.niri
+                    .touch_edge_swipe_tracker
+                    .touch_down(slot, pos, bottom_edge_y);
+            }
+        }
 
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -4201,9 +4226,40 @@ impl State {
         };
         let slot = evt.slot();
 
-        // Always feed touchscreen swipe gesture tracker.
+        // Always feed touchscreen swipe gesture tracker; run the tap action on a
+        // quick multi-finger tap.
         let timestamp = Duration::from_micros(evt.time());
-        self.niri.touch_swipe_tracker.touch_up(slot, timestamp);
+        if let Some(GestureEvent::Tap { fingers, .. }) =
+            self.niri.touch_swipe_tracker.touch_up(slot, timestamp)
+        {
+            let touchscreen_swipe = self
+                .niri
+                .config
+                .borrow()
+                .gestures
+                .touchscreen_swipe
+                .clone();
+            let dominated = self.niri.screenshot_ui.is_open()
+                || self.niri.window_mru_ui.is_open()
+                || self.niri.layout.is_overview_open();
+            if !touchscreen_swipe.off && !dominated {
+                // Four-or-more-finger taps get their own action when configured.
+                let action = if fingers >= 4 {
+                    touchscreen_swipe
+                        .tap_4
+                        .clone()
+                        .or(touchscreen_swipe.tap.clone())
+                } else {
+                    touchscreen_swipe.tap.clone()
+                };
+                if let Some(action) = action {
+                    self.do_action(action, false);
+                }
+            }
+        }
+
+        // Bottom-edge swipe tracker.
+        self.niri.touch_edge_swipe_tracker.touch_up(slot);
 
         if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
             if capture {
@@ -4288,17 +4344,60 @@ impl State {
                                         self.niri
                                             .layout
                                             .workspace_switch_gesture_begin(&output, false);
+                                        // Direct manipulation on a touchscreen: the content
+                                        // follows the finger (delta as-is, not negated like
+                                        // the touchpad path).
                                         self.niri
                                             .layout
-                                            .workspace_switch_gesture_update(-delta_y, ts, false);
+                                            .workspace_switch_gesture_update(delta_y, ts, false);
                                     }
                                 }
                                 self.niri.queue_redraw_all();
+                                self.niri.touch_edge_swipe_tracker.reset();
                                 return;
                             }
                         }
                     }
                 }
+            }
+        }
+
+        // Bottom-edge swipe (e.g. launcher gesture).
+        if self.niri.touch_edge_swipe_tracker.touch_motion(slot, pos) {
+            let dominated = self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
+            if dominated {
+                self.niri.touch_edge_swipe_tracker.reset();
+            } else {
+                let spawn_cmd = self
+                    .niri
+                    .config
+                    .borrow()
+                    .gestures
+                    .touchscreen_edge_swipe
+                    .spawn
+                    .clone();
+
+                // do_action() cancels active touches, releasing any grabs;
+                // run it before installing the swallow grab below.
+                if !spawn_cmd.is_empty() {
+                    self.do_action(Action::Spawn(spawn_cmd), false);
+                }
+
+                // Swallow the rest of this gesture so surfaces under the finger
+                // don't receive a stray drag.
+                let start_data = TouchGrabStartData {
+                    focus: None,
+                    slot,
+                    location: pos,
+                };
+                let grab = EdgeSwipeGrab::new(start_data, slot);
+                let serial = SERIAL_COUNTER.next_serial();
+                handle.unset_grab(self);
+                handle.set_grab(self, grab, serial);
+
+                // We're using touch, hide the pointer.
+                self.niri.pointer_visibility = PointerVisibility::Disabled;
+                return;
             }
         }
 

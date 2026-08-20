@@ -93,8 +93,10 @@ impl TouchSwipeGrab {
                     GestureState::ViewOffset => layout
                         .view_offset_gesture_update(-delta_x, timestamp, false)
                         .is_some(),
+                    // Direct manipulation on a touchscreen: the content follows the finger
+                    // (delta as-is, not negated like the touchpad path).
                     GestureState::WorkspaceSwitch => layout
-                        .workspace_switch_gesture_update(-delta_y, timestamp, false)
+                        .workspace_switch_gesture_update(delta_y, timestamp, false)
                         .is_some(),
                 };
 
@@ -117,6 +119,9 @@ impl TouchSwipeGrab {
                 }
                 data.niri.queue_redraw_all();
                 return true;
+            }
+            GestureEvent::Tap { .. } => {
+                // Taps cannot occur once a gesture grab is installed; nothing to do.
             }
             GestureEvent::Cancel => {
                 match self.gesture {
@@ -162,7 +167,8 @@ impl TouchGrab<State> for TouchSwipeGrab {
     ) {
         handle.down(data, None, event, seq);
 
-        let ev = self.tracker.touch_down(event.slot, event.location);
+        let timestamp = Duration::from_millis(u64::from(event.time));
+        let ev = self.tracker.touch_down(event.slot, event.location, timestamp);
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
         }

@@ -371,6 +371,7 @@ pub struct Niri {
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
     pub touch_swipe_tracker: crate::input::touch_swipe_tracker::TouchSwipeGestureTracker,
+    pub touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker,
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -2585,6 +2586,7 @@ impl Niri {
             touch_swipe_tracker: crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
                 3,
             ),
+            touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),
