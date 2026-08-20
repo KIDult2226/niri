@@ -1,15 +1,18 @@
-use crate::utils::MergeWith;
+use crate::binds::Action;
+use crate::utils::{expect_only_children, MergeWith};
 use crate::FloatOrInt;
+use knuffel::errors::DecodeError;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Gestures {
     pub dnd_edge_view_scroll: DndEdgeViewScroll,
     pub dnd_edge_workspace_switch: DndEdgeWorkspaceSwitch,
     pub hot_corners: HotCorners,
     pub touchscreen_swipe: TouchscreenSwipe,
+    pub touchscreen_edge_swipe: TouchscreenEdgeSwipe,
 }
 
-#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
 pub struct GesturesPart {
     #[knuffel(child)]
     pub dnd_edge_view_scroll: Option<DndEdgeViewScrollPart>,
@@ -19,6 +22,8 @@ pub struct GesturesPart {
     pub hot_corners: Option<HotCorners>,
     #[knuffel(child)]
     pub touchscreen_swipe: Option<TouchscreenSwipePart>,
+    #[knuffel(child)]
+    pub touchscreen_edge_swipe: Option<TouchscreenEdgeSwipe>,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -30,6 +35,7 @@ impl MergeWith<GesturesPart> for Gestures {
             touchscreen_swipe,
         );
         merge_clone!((self, part), hot_corners);
+        merge_clone!((self, part), touchscreen_edge_swipe);
     }
 }
 
@@ -115,10 +121,15 @@ pub struct HotCorners {
     pub bottom_right: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TouchscreenSwipe {
     pub off: bool,
     pub fingers: u8,
+    /// Action performed on a quick multi-finger tap: all fingers down and up
+    /// within a short window, without enough movement to become a swipe.
+    pub tap: Option<Action>,
+    /// Action for taps involving four or more fingers; overrides `tap` for those.
+    pub tap_4: Option<Action>,
 }
 
 impl Default for TouchscreenSwipe {
@@ -126,16 +137,22 @@ impl Default for TouchscreenSwipe {
         Self {
             off: false,
             fingers: 3,
+            tap: Some(Action::MaximizeColumn),
+            tap_4: None,
         }
     }
 }
 
-#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
 pub struct TouchscreenSwipePart {
     #[knuffel(child)]
     pub off: bool,
     #[knuffel(child, unwrap(argument))]
     pub fingers: Option<u8>,
+    #[knuffel(child)]
+    pub tap: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub tap_4: Option<TouchscreenTap>,
 }
 
 impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
@@ -144,5 +161,61 @@ impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
             self.off = true;
         }
         merge_clone!((self, part), fingers);
+        if let Some(tap) = &part.tap {
+            self.tap = Some(tap.action.clone());
+        }
+        if let Some(tap_4) = &part.tap_4 {
+            self.tap_4 = Some(tap_4.action.clone());
+        }
     }
+}
+
+/// Action bound to the touchscreen tap gesture, e.g. `tap { maximize-column; }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchscreenTap {
+    pub action: Action,
+}
+
+impl<S> knuffel::Decode<S> for TouchscreenTap
+where
+    S: knuffel::traits::ErrorSpan,
+{
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        expect_only_children(node, ctx);
+
+        let mut children = node.children();
+        let Some(child) = children.next() else {
+            return Err(DecodeError::missing(node, "expected an action node"));
+        };
+        for unwanted_child in children {
+            ctx.emit_error(DecodeError::unexpected(
+                unwanted_child,
+                "node",
+                "only one action is allowed",
+            ));
+        }
+
+        let action = <Action as knuffel::Decode<S>>::decode_node(child, ctx)?;
+        Ok(Self { action })
+    }
+}
+
+/// One-finger swipe up from the bottom screen edge. Disabled while `spawn` is
+/// empty. Plain taps (without movement) are not intercepted, so buttons in the
+/// bottom edge zone keep working.
+///
+/// ```kdl
+/// gestures {
+///     touchscreen-edge-swipe {
+///         spawn "noctalia" "msg" "panel-toggle" "launcher";
+///     }
+/// }
+/// ```
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenEdgeSwipe {
+    #[knuffel(child, unwrap(arguments))]
+    pub spawn: Vec<String>,
 }
