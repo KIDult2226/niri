@@ -4302,6 +4302,7 @@ impl State {
                     direction,
                     delta_x,
                     delta_y,
+                    fingers,
                     timestamp: ts,
                 } = gesture_ev
                 {
@@ -4313,18 +4314,51 @@ impl State {
                         if !dominated {
                             if let Some((output, _)) = self.niri.output_under(pos) {
                                 let output = output.clone();
-                                let fingers =
-                                    self.niri.config.borrow().gestures.touchscreen_swipe.fingers
-                                        as usize;
+                                let touchscreen_swipe = self
+                                    .niri
+                                    .config
+                                    .borrow()
+                                    .gestures
+                                    .touchscreen_swipe
+                                    .clone();
+
+                                // Discrete 4+-finger vertical swipes: run a configured
+                                // action on completion instead of the animated gesture.
+                                let discrete_action = if fingers >= 4
+                                    && direction == SwipeDirection::Vertical
+                                {
+                                    if delta_y > 0.0 {
+                                        touchscreen_swipe.swipe_4_down.clone()
+                                    } else {
+                                        touchscreen_swipe.swipe_4_up.clone()
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                let fingers_cfg = touchscreen_swipe.fingers as usize;
                                 let tracker = std::mem::replace(
                                     &mut self.niri.touch_swipe_tracker,
-                                    crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(fingers),
+                                    crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(fingers_cfg),
                                 );
                                 let start_data = TouchGrabStartData {
                                     focus: None,
                                     slot,
                                     location: pos,
                                 };
+
+                                if let Some(action) = discrete_action {
+                                    let grab = TouchSwipeGrab::new_discrete(
+                                        start_data, output, tracker, action,
+                                    );
+                                    let serial = SERIAL_COUNTER.next_serial();
+                                    // Unset any existing implicit grab before setting ours.
+                                    handle.unset_grab(self);
+                                    handle.set_grab(self, grab, serial);
+                                    self.niri.touch_edge_swipe_tracker.reset();
+                                    return;
+                                }
+
                                 let grab = TouchSwipeGrab::new(start_data, output.clone(), tracker);
                                 let serial = SERIAL_COUNTER.next_serial();
                                 // Unset any existing implicit grab before setting ours.
@@ -4344,12 +4378,9 @@ impl State {
                                         self.niri
                                             .layout
                                             .workspace_switch_gesture_begin(&output, false);
-                                        // Direct manipulation on a touchscreen: the content
-                                        // follows the finger (delta as-is, not negated like
-                                        // the touchpad path).
                                         self.niri
                                             .layout
-                                            .workspace_switch_gesture_update(delta_y, ts, false);
+                                            .workspace_switch_gesture_update(-delta_y, ts, false);
                                     }
                                 }
                                 self.niri.queue_redraw_all();

@@ -38,6 +38,8 @@ pub enum GestureEvent {
         direction: SwipeDirection,
         delta_x: f64,
         delta_y: f64,
+        /// Number of fingers tracked when the gesture recognized.
+        fingers: usize,
         timestamp: Duration,
     },
     Update {
@@ -313,6 +315,7 @@ impl TouchSwipeGestureTracker {
             direction: self.direction,
             delta_x: dx,
             delta_y: dy,
+            fingers: self.tracked_slots.len(),
             timestamp,
         })
     }
