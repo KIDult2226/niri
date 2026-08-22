@@ -376,6 +376,11 @@ pub struct Niri {
     /// Action deferred by a discrete touch gesture grab, to be run from
     /// `on_touch_up` after all grab callbacks (and their locks) have returned.
     pub pending_touch_action: Option<niri_config::Action>,
+    /// A multi-finger touchscreen gesture owns the touch stream: client
+    /// delivery is suspended (already-delivered touches were cancelled) until
+    /// the last finger lifts, so apps don't pinch-zoom or drag-select from the
+    /// early phase of one of our gestures.
+    pub touch_input_suspended: bool,
     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
     pub vertical_wheel_tracker: ScrollTracker,
     pub horizontal_wheel_tracker: ScrollTracker,
@@ -2594,6 +2599,7 @@ impl Niri {
             ),
             touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
             pending_touch_action: None,
+            touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),
             horizontal_wheel_tracker: ScrollTracker::new(120),

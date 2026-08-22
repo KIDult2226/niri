@@ -132,6 +132,27 @@ impl TouchSwipeGestureTracker {
         self.phase == Phase::Active
     }
 
+    /// Returns `true` once enough fingers are down for a gesture (pre-threshold).
+    ///
+    /// While this holds, the sequence is compositor-owned: client delivery is
+    /// suspended so apps don't gesture-ize (pinch, drag-select) the touches.
+    pub fn is_recognizing(&self) -> bool {
+        self.phase == Phase::Recognizing
+    }
+
+    /// Returns `true` when no sequence is in progress (no slots tracked).
+    pub fn is_idle(&self) -> bool {
+        self.phase == Phase::Idle
+    }
+
+    /// The currently tracked touch slots.
+    ///
+    /// Used to end client-visible touches with synthetic lift events when the
+    /// compositor takes ownership of the sequence.
+    pub fn slots(&self) -> impl Iterator<Item = TouchSlot> + '_ {
+        self.slots.keys().copied()
+    }
+
     /// Returns the locked direction of the current gesture.
     ///
     /// Only meaningful when `is_active()` returns `true`.
@@ -451,6 +472,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn phase_accessors_track_finger_count() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        assert!(tracker.is_idle());
+
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        // Below the gesture finger count: not compositor-owned yet.
+        assert!(tracker.is_idle());
+
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
+        assert!(tracker.is_recognizing());
+
+        // Cross the threshold: active (still compositor-owned).
+        tracker.touch_motion(slot(0), pt(80.0, 100.0), ts(10));
+        tracker.touch_motion(slot(1), pt(90.0, 100.0), ts(10));
+        tracker.touch_motion(slot(2), pt(100.0, 100.0), ts(10));
+        assert!(tracker.is_active());
+
+        // End the gesture: back to idle, client delivery can resume.
+        tracker.touch_up(slot(0), ts(20));
+        tracker.touch_up(slot(1), ts(21));
+        tracker.touch_up(slot(2), ts(22));
+        assert!(tracker.is_idle());
     }
 
     #[test]
