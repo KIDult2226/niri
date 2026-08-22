@@ -3,7 +3,8 @@
 //! Tracks active touch slots and recognizes when 3+ fingers are swiping together in the same
 //! direction, producing synthetic gesture begin / update / end signals. Also recognizes taps:
 //! all fingers going down and up within a short window without enough movement to become a
-//! swipe.
+//! swipe. And it distinguishes quick swipes from "hold then swipe" gestures by how long the
+//! fingers linger below the movement threshold before crossing it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -18,6 +19,11 @@ const GESTURE_THRESHOLD_PX: f64 = 16.0;
 /// Maximum time from the first finger down to the last finger up for the touch sequence to
 /// count as a tap rather than a cancelled gesture.
 const TAP_MAX_DURATION: Duration = Duration::from_millis(250);
+
+/// Minimum time from reaching the minimum finger count to crossing the movement threshold
+/// for the swipe to classify as a hold-swipe rather than a quick swipe. Same ballpark as
+/// libinput's long-press timeout; quick deliberate swipes cross the threshold far faster.
+const HOLD_THRESHOLD: Duration = Duration::from_millis(400);
 
 /// Default minimum number of simultaneous touch points required to start a gesture.
 #[cfg(test)]
@@ -56,6 +62,18 @@ pub enum GestureEvent {
         fingers: usize,
         timestamp: Duration,
     },
+    /// The movement threshold was crossed slowly: the fingers rested below it
+    /// for at least `HOLD_THRESHOLD` before moving. Like `Begin`, but the
+    /// handler resolves it to a discrete action instead of an animated gesture
+    /// when one is bound for the dominant direction.
+    HoldSwipe {
+        direction: SwipeDirection,
+        delta_x: f64,
+        delta_y: f64,
+        /// Number of fingers tracked when the gesture recognized.
+        fingers: usize,
+        timestamp: Duration,
+    },
     Cancel,
 }
 
@@ -86,6 +104,9 @@ pub struct TouchSwipeGestureTracker {
     min_fingers: usize,
     /// When the current touch sequence started (first finger down); used for tap detection.
     first_down: Option<Duration>,
+    /// When the minimum finger count was reached (start of the Recognizing phase); used to
+    /// classify threshold crossings as quick swipes or hold-swipes.
+    recognize_started: Option<Duration>,
     /// Maximum simultaneous fingers seen during the current touch sequence.
     max_slots: usize,
 }
@@ -101,6 +122,7 @@ impl TouchSwipeGestureTracker {
             direction: SwipeDirection::Horizontal,
             min_fingers,
             first_down: None,
+            recognize_started: None,
             max_slots: 0,
         }
     }
@@ -152,6 +174,7 @@ impl TouchSwipeGestureTracker {
             self.tracked_slots = self.slots.keys().copied().collect();
             self.start_positions = self.slots.clone();
             self.prev_centroid = self.centroid_of_tracked();
+            self.recognize_started = Some(timestamp);
         } else if self.phase == Phase::Recognizing {
             // An additional finger landing before the movement threshold is
             // crossed joins the gesture (it counts toward the reported finger
@@ -253,6 +276,7 @@ impl TouchSwipeGestureTracker {
         self.phase = Phase::Idle;
         self.direction = SwipeDirection::Horizontal;
         self.first_down = None;
+        self.recognize_started = None;
         self.max_slots = 0;
         // min_fingers is intentionally preserved across resets.
     }
@@ -311,6 +335,26 @@ impl TouchSwipeGestureTracker {
 
         self.phase = Phase::Active;
         self.prev_centroid = centroid;
+
+        // Did the fingers linger below the threshold before crossing it?
+        let held = self
+            .recognize_started
+            .and_then(|t0| timestamp.checked_sub(t0))
+            .is_some_and(|elapsed| elapsed >= HOLD_THRESHOLD);
+
+        if held {
+            debug!(
+                "touch_swipe: hold-swipe recognized as {:?}, delta ({dx:.1}, {dy:.1})",
+                self.direction
+            );
+            return Some(GestureEvent::HoldSwipe {
+                direction: self.direction,
+                delta_x: dx,
+                delta_y: dy,
+                fingers: self.tracked_slots.len(),
+                timestamp,
+            });
+        }
 
         trace!(
             "touch_swipe: gesture recognized as {:?}, delta ({dx:.1}, {dy:.1})",
@@ -407,6 +451,113 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn hold_swipe_detected_after_slow_threshold_crossing() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
+
+        // Fingers rest still for a while, then move left past the threshold.
+        tracker.touch_motion(slot(0), pt(95.0, 100.0), ts(100));
+        tracker.touch_motion(slot(1), pt(105.0, 100.0), ts(100));
+        assert!(tracker
+            .touch_motion(slot(2), pt(115.0, 100.0), ts(100))
+            .is_none());
+
+        tracker.touch_motion(slot(0), pt(80.0, 100.0), ts(500));
+        tracker.touch_motion(slot(1), pt(90.0, 100.0), ts(500));
+        let ev = tracker.touch_motion(slot(2), pt(100.0, 100.0), ts(500));
+
+        match ev {
+            Some(GestureEvent::HoldSwipe {
+                direction,
+                delta_x,
+                delta_y,
+                fingers,
+                ..
+            }) => {
+                assert_eq!(direction, SwipeDirection::Horizontal);
+                // Centroid moved from 110 to 90: 20px to the left.
+                assert_eq!(delta_x, -20.0);
+                assert_eq!(delta_y, 0.0);
+                assert_eq!(fingers, 3);
+            }
+            other => panic!("expected HoldSwipe, got {other:?}"),
+        }
+        assert!(tracker.is_active());
+    }
+
+    #[test]
+    fn hold_swipe_vertical_carries_sign() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
+
+        // Held, then dragged down past the threshold.
+        tracker.touch_motion(slot(0), pt(100.0, 120.0), ts(450));
+        tracker.touch_motion(slot(1), pt(110.0, 120.0), ts(450));
+        let ev = tracker.touch_motion(slot(2), pt(120.0, 120.0), ts(450));
+
+        match ev {
+            Some(GestureEvent::HoldSwipe {
+                direction,
+                delta_y,
+                ..
+            }) => {
+                assert_eq!(direction, SwipeDirection::Vertical);
+                // Positive delta = downward on screen.
+                assert_eq!(delta_y, 20.0);
+            }
+            other => panic!("expected HoldSwipe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn threshold_crossed_before_hold_threshold_is_quick_swipe() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
+
+        // 399ms: still a quick swipe, not a hold-swipe.
+        tracker.touch_motion(slot(0), pt(80.0, 100.0), ts(399));
+        tracker.touch_motion(slot(1), pt(90.0, 100.0), ts(399));
+        let ev = tracker.touch_motion(slot(2), pt(100.0, 100.0), ts(399));
+
+        assert!(matches!(ev, Some(GestureEvent::Begin { .. })));
+    }
+
+    #[test]
+    fn hold_clock_starts_at_the_last_finger_landing() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        // Third finger lands late: the hold clock must start here, not at 0.
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(300));
+
+        // Crossing at 500ms is only 200ms after the gesture became possible.
+        tracker.touch_motion(slot(0), pt(80.0, 100.0), ts(500));
+        tracker.touch_motion(slot(1), pt(90.0, 100.0), ts(500));
+        let ev = tracker.touch_motion(slot(2), pt(100.0, 100.0), ts(500));
+
+        assert!(matches!(ev, Some(GestureEvent::Begin { .. })));
+    }
+
+    #[test]
+    fn hold_without_movement_lifts_to_cancel_not_tap() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
+
+        // Lift after a long still hold: too slow for a tap, never moved.
+        assert!(tracker.touch_up(slot(0), ts(500)).is_none());
+        assert!(tracker.touch_up(slot(1), ts(510)).is_none());
+        assert!(matches!(tracker.touch_up(slot(2), ts(520)), Some(GestureEvent::Cancel)));
     }
 
     #[test]

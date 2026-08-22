@@ -1671,6 +1671,12 @@ mod tests {
                     tap_4: None,
                     swipe_4_down: None,
                     swipe_4_up: None,
+                    hold: TouchscreenSwipeHold {
+                        left: None,
+                        right: None,
+                        up: None,
+                        down: None,
+                    },
                 },
                 touchscreen_edge_swipe: TouchscreenEdgeSwipe {
                     spawn: [],

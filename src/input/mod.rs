@@ -4338,7 +4338,19 @@ impl State {
                 .touch_swipe_tracker
                 .touch_motion(slot, pos, timestamp)
             {
+                // A HoldSwipe is a threshold crossing after the fingers
+                // lingered still for a moment. When the dominant direction
+                // has a `hold` binding it runs as a discrete action; without
+                // one it falls through to the animated gesture below.
+                let is_hold = matches!(gesture_ev, GestureEvent::HoldSwipe { .. });
                 if let GestureEvent::Begin {
+                    direction,
+                    delta_x,
+                    delta_y,
+                    fingers,
+                    timestamp: ts,
+                }
+                | GestureEvent::HoldSwipe {
                     direction,
                     delta_x,
                     delta_y,
@@ -4362,10 +4374,28 @@ impl State {
                                     .touchscreen_swipe
                                     .clone();
 
-                                // Discrete 4+-finger vertical swipes: run a configured
-                                // action on completion instead of the animated gesture.
-                                let discrete_action = if fingers >= 4
-                                    && direction == SwipeDirection::Vertical
+                                // Discrete actions: a held swipe resolves to its
+                                // `hold` direction binding; a quick 4+-finger
+                                // vertical swipe to swipe-4-up/down.
+                                let discrete_action = if is_hold {
+                                    let hold = &touchscreen_swipe.hold;
+                                    match direction {
+                                        SwipeDirection::Horizontal => {
+                                            if delta_x < 0.0 {
+                                                hold.left.clone()
+                                            } else {
+                                                hold.right.clone()
+                                            }
+                                        }
+                                        SwipeDirection::Vertical => {
+                                            if delta_y < 0.0 {
+                                                hold.up.clone()
+                                            } else {
+                                                hold.down.clone()
+                                            }
+                                        }
+                                    }
+                                } else if fingers >= 4 && direction == SwipeDirection::Vertical
                                 {
                                     if delta_y > 0.0 {
                                         touchscreen_swipe.swipe_4_down.clone()

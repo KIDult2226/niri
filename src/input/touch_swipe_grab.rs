@@ -85,7 +85,16 @@ impl TouchSwipeGrab {
         };
 
         match event {
+            // A HoldSwipe here means the hold had no action bound, so it fell
+            // through to the animated gesture path — same handling as Begin.
             GestureEvent::Begin {
+                direction,
+                delta_x,
+                delta_y,
+                timestamp,
+                ..
+            }
+            | GestureEvent::HoldSwipe {
                 direction,
                 delta_x,
                 delta_y,

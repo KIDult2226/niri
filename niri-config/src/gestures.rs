@@ -165,6 +165,10 @@ pub struct TouchscreenSwipe {
     /// Discrete action for a vertical swipe with four or more fingers
     /// (upward). When unset, such swipes drive the workspace carousel.
     pub swipe_4_up: Option<Action>,
+    /// Discrete actions for held swipes: fingers resting still for a moment
+    /// before moving past the swipe threshold. A direction left unset falls
+    /// back to the animated swipe for that direction.
+    pub hold: TouchscreenSwipeHold,
 }
 
 impl Default for TouchscreenSwipe {
@@ -176,6 +180,7 @@ impl Default for TouchscreenSwipe {
             tap_4: None,
             swipe_4_down: None,
             swipe_4_up: None,
+            hold: TouchscreenSwipeHold::default(),
         }
     }
 }
@@ -194,6 +199,8 @@ pub struct TouchscreenSwipePart {
     pub swipe_4_down: Option<TouchscreenTap>,
     #[knuffel(child)]
     pub swipe_4_up: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub hold: Option<TouchscreenSwipeHoldPart>,
 }
 
 impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
@@ -213,6 +220,68 @@ impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
         }
         if let Some(a) = &part.swipe_4_up {
             self.swipe_4_up = Some(a.action.clone());
+        }
+        if let Some(hold) = &part.hold {
+            self.hold.merge_with(hold);
+        }
+    }
+}
+
+/// Discrete actions for "hold then swipe" touchscreen gestures: the fingers
+/// rest still for a moment (about 400ms) before moving past the swipe
+/// threshold, then the dominant swipe direction picks the action. Quick
+/// swipes are unaffected — they keep driving the animated view scroll /
+/// workspace carousel.
+///
+/// ```kdl
+/// gestures {
+///     touchscreen-swipe {
+///         hold {
+///             left { move-column-left; }
+///             right { move-column-right; }
+///             up { move-window-to-workspace-up; }
+///             down { move-window-to-workspace-down; }
+///         }
+///     }
+/// }
+/// ```
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenSwipeHold {
+    /// Action for a held swipe whose dominant movement is to the left.
+    pub left: Option<Action>,
+    /// Action for a held swipe whose dominant movement is to the right.
+    pub right: Option<Action>,
+    /// Action for a held swipe whose dominant movement is upward.
+    pub up: Option<Action>,
+    /// Action for a held swipe whose dominant movement is downward.
+    pub down: Option<Action>,
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenSwipeHoldPart {
+    #[knuffel(child)]
+    pub left: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub right: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub up: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub down: Option<TouchscreenTap>,
+}
+
+impl MergeWith<TouchscreenSwipeHoldPart> for TouchscreenSwipeHold {
+    fn merge_with(&mut self, part: &TouchscreenSwipeHoldPart) {
+        if let Some(a) = &part.left {
+            self.left = Some(a.action.clone());
+        }
+        if let Some(a) = &part.right {
+            self.right = Some(a.action.clone());
+        }
+        if let Some(a) = &part.up {
+            self.up = Some(a.action.clone());
+        }
+        if let Some(a) = &part.down {
+            self.down = Some(a.action.clone());
         }
     }
 }
