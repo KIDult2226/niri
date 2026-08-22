@@ -212,10 +212,11 @@ impl TouchGrab<State> for TouchSwipeGrab {
         handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &DownEvent,
-        seq: Serial,
+        _seq: Serial,
     ) {
-        handle.down(data, None, event, seq);
-
+        // Swallowed — passing a null focus through does NOT stop delivery:
+        // smithay routes touch motion to the focus recorded at down time, so
+        // the gesture would keep driving the surface under the fingers.
         let timestamp = Duration::from_millis(u64::from(event.time));
         let ev = self.tracker.touch_down(event.slot, event.location, timestamp);
         if self.handle_gesture_event(ev, data) {
@@ -228,10 +229,9 @@ impl TouchGrab<State> for TouchSwipeGrab {
         data: &mut State,
         handle: &mut TouchInnerHandle<'_, State>,
         event: &UpEvent,
-        seq: Serial,
+        _seq: Serial,
     ) {
-        handle.up(data, event, seq);
-
+        // Swallowed (see down).
         let timestamp = Duration::from_millis(u64::from(event.time));
         let ev = self.tracker.touch_up(event.slot, timestamp);
         if self.handle_gesture_event(ev, data) {
@@ -245,10 +245,9 @@ impl TouchGrab<State> for TouchSwipeGrab {
         handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
-        seq: Serial,
+        _seq: Serial,
     ) {
-        handle.motion(data, None, event, seq);
-
+        // Swallowed (see down).
         let timestamp = Duration::from_millis(u64::from(event.time));
         let ev = self
             .tracker
