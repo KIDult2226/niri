@@ -49,7 +49,7 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::{Gestures, TouchscreenSwipe};
+pub use crate::gestures::{Gestures, ShowTouchPoints, TouchscreenSwipe};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -1362,6 +1362,7 @@ mod tests {
                     trigger-width 10
                     max-speed 50
                 }
+                show-touch-points "gestures"
             }
 
             environment {
@@ -2203,6 +2204,7 @@ mod tests {
                 touchscreen_edge_swipe: TouchscreenEdgeSwipe {
                     spawn: [],
                 },
+                show_touch_points: Gestures,
             },
             overview: Overview {
                 zoom: 0.5,
