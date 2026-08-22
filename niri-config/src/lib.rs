@@ -1664,6 +1664,15 @@ mod tests {
                 touchscreen_swipe: TouchscreenSwipe {
                     off: false,
                     fingers: 3,
+                    tap: Some(
+                        MaximizeColumn,
+                    ),
+                    tap_4: None,
+                    swipe_4_down: None,
+                    swipe_4_up: None,
+                },
+                touchscreen_edge_swipe: TouchscreenEdgeSwipe {
+                    spawn: [],
                 },
             },
             overview: Overview {
