@@ -7,7 +7,8 @@ use std::time::Duration;
 use calloop::timer::{TimeoutAction, Timer};
 use input::event::gesture::GestureEventCoordinates as _;
 use niri_config::{
-    Action, Bind, Binds, Config, Key, ModKey, Modifiers, MruDirection, SwitchBinds, Trigger,
+    Action, Bind, Binds, Config, Key, ModKey, Modifiers, MruDirection, ShowTouchPoints,
+    SwitchBinds, Trigger,
 };
 use niri_ipc::LayoutSwitchTarget;
 use smithay::backend::input::{
@@ -4071,6 +4072,17 @@ impl State {
         };
         let slot = evt.slot();
 
+        // Touch point visualization (pure observer; never consumes events).
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off {
+            let min_fingers =
+                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
+            self.niri.touch_points.down(slot, pos, min_fingers);
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let output = output.clone();
+                self.niri.queue_redraw(&output);
+            }
+        }
+
         // Always feed touchscreen swipe gesture tracker — we need to track all
         // fingers even when smithay has an implicit touch grab on the surface.
         self.niri
@@ -4226,6 +4238,15 @@ impl State {
         };
         let slot = evt.slot();
 
+        // Touch point visualization: the dot remembers its position, so the
+        // (positionless) up event just starts its fade-out.
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            self.niri.touch_points.up(slot);
+            self.niri.queue_redraw_all();
+        }
+
         // Always feed touchscreen swipe gesture tracker; run the tap action on a
         // quick multi-finger tap.
         let timestamp = Duration::from_micros(evt.time());
@@ -4293,6 +4314,19 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        // Touch point visualization (pure observer; never consumes events).
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            let min_fingers =
+                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
+            self.niri.touch_points.motion(slot, pos, min_fingers);
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let output = output.clone();
+                self.niri.queue_redraw(&output);
+            }
+        }
 
         // Always feed touchscreen swipe gesture tracker — even during smithay's
         // implicit surface touch grab, we need all finger positions to detect
@@ -4488,6 +4522,12 @@ impl State {
         };
         // Reset the pre-grab tracker so stale state doesn't carry over.
         self.niri.touch_swipe_tracker.reset();
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            self.niri.touch_points.cancel();
+            self.niri.queue_redraw_all();
+        }
         handle.cancel(self);
     }
 

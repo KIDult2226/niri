@@ -10,6 +10,9 @@ pub struct Gestures {
     pub hot_corners: HotCorners,
     pub touchscreen_swipe: TouchscreenSwipe,
     pub touchscreen_edge_swipe: TouchscreenEdgeSwipe,
+    /// Visualize touch points on screen (translucent dots that follow the
+    /// fingers). Meant for demo videos and debugging gestures; off by default.
+    pub show_touch_points: ShowTouchPoints,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -24,6 +27,8 @@ pub struct GesturesPart {
     pub touchscreen_swipe: Option<TouchscreenSwipePart>,
     #[knuffel(child)]
     pub touchscreen_edge_swipe: Option<TouchscreenEdgeSwipe>,
+    #[knuffel(child, unwrap(argument))]
+    pub show_touch_points: Option<ShowTouchPoints>,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -36,7 +41,31 @@ impl MergeWith<GesturesPart> for Gestures {
         );
         merge_clone!((self, part), hot_corners);
         merge_clone!((self, part), touchscreen_edge_swipe);
+        if let Some(show_touch_points) = part.show_touch_points {
+            self.show_touch_points = show_touch_points;
+        }
     }
+}
+
+/// Touch point visualization mode.
+///
+/// ```kdl
+/// gestures {
+///     show-touch-points "all"       // every finger gets a dot
+///     show-touch-points "gestures"  // dots only while enough fingers are
+///                                   // down for a gesture (3/4-finger
+///                                   // swipes, taps)
+/// }
+/// ```
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShowTouchPoints {
+    #[default]
+    Off,
+    /// Every touch point gets a dot.
+    All,
+    /// Dots appear only while at least `touchscreen-swipe.fingers` slots are
+    /// down — the touches that can drive (or already are) a gesture.
+    Gestures,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
