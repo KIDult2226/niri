@@ -273,8 +273,52 @@ impl State {
                 tablet_seat.clear_tools();
             }
         }
-        if device.has_capability(DeviceCapability::Touch) && self.niri.touch.is_empty() {
-            self.niri.seat.remove_touch();
+        if device.has_capability(DeviceCapability::Touch) {
+            // The device can vanish mid-gesture (e.g. a USB touchscreen
+            // crash-looping and re-enumerating). No lifts or cancels will
+            // ever arrive for its slots, so without this the gesture state
+            // wedges for the rest of the session: touch_input_suspended
+            // never clears (every touch of the re-enumerated device is
+            // swallowed), a gesture grab stays installed on the touch
+            // handle, and touches already delivered to clients stay stuck
+            // (apps then ignore taps and clicks until restarted). End what
+            // the client sees with synthetic lifts, drop any grabs, and
+            // reset the trackers. Must run before the seat touch removal
+            // below, which destroys the handle.
+            if let Some(handle) = self.niri.seat.get_touch() {
+                // While one of our grabs is active nothing is client-visible;
+                // handle.cancel() below releases the grab instead (same
+                // reasoning as on_touch_cancel).
+                if !handle.is_grabbed() {
+                    let time = get_monotonic_time().as_millis() as u32;
+                    for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        handle.up(
+                            self,
+                            &UpEvent {
+                                slot,
+                                serial,
+                                time,
+                            },
+                        );
+                    }
+                    handle.frame(self);
+                }
+                handle.cancel(self);
+            }
+            self.niri.touch_swipe_tracker.reset();
+            self.niri.touch_edge_swipe_tracker.reset();
+            self.niri.touch_input_suspended = false;
+            if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+                && !self.niri.touch_points.is_empty()
+            {
+                self.niri.touch_points.cancel();
+                self.niri.queue_redraw_all();
+            }
+
+            if self.niri.touch.is_empty() {
+                self.niri.seat.remove_touch();
+            }
         }
     }
 
