@@ -33,6 +33,8 @@ gestures {
         fingers 3
         // off
     }
+
+    // debug-log
 }
 ```
 
@@ -139,4 +141,22 @@ gestures {
         off
     }
 }
+```
+
+### `debug-log`
+
+Log touchscreen gesture events for debugging: every finger down/up/motion with slot ids, positions and timestamps, gesture recognition (finger count, direction, hold vs quick), and the action dispatched for taps, discrete swipes and edge swipes.
+
+The lines are prefixed `gesture-debug:` and written at info level, so they show up wherever niri's stderr goes (the journal for systemd sessions) without touching `RUST_LOG`. Off by default; the option can be toggled live, it takes effect on the next touch event.
+
+```kdl
+gestures {
+    debug-log
+}
+```
+
+To capture a reproduction:
+
+```bash
+journalctl --user -u niri.service --since -10m | grep gesture-debug
 ```

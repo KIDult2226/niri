@@ -2596,6 +2596,7 @@ impl Niri {
             gesture_swipe_3f_cumulative: None,
             touch_swipe_tracker: crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
                 3,
+                false,
             ),
             touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
             pending_touch_action: None,

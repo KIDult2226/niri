@@ -4108,6 +4108,14 @@ impl State {
         self.compute_absolute_location(evt, self.niri.output_for_touch())
     }
 
+    /// Refresh the touch tracker's debug flag from the live config
+    /// (`gestures { debug-log }`). Called on every touch event so toggling
+    /// the option takes effect without a re-login.
+    fn sync_touch_debug_log(&mut self) {
+        let debug_log = self.niri.config.borrow().gestures.debug_log;
+        self.niri.touch_swipe_tracker.set_debug_log(debug_log);
+    }
+
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -4116,6 +4124,8 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        self.sync_touch_debug_log();
 
         // Touch point visualization (pure observer; never consumes events).
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off {
@@ -4164,6 +4174,11 @@ impl State {
                 || self.niri.touch_swipe_tracker.is_active())
         {
             debug!("touch: multi-finger gesture owns the touch stream");
+            if self.niri.config.borrow().gestures.debug_log {
+                info!(
+                    "gesture-debug: gesture owns the touch stream (client touches cancelled)"
+                );
+            }
             // Drop the implicit grab if any: the synthetic lifts below end
             // the touches the client already saw, and suspension takes over
             // delivery from here.
@@ -4211,6 +4226,15 @@ impl State {
             if let Some((output, _)) = self.niri.output_under(pos) {
                 let geom = self.niri.global_space.output_geometry(&output).unwrap();
                 let bottom_edge_y = f64::from(geom.loc.y) + f64::from(geom.size.h);
+                if self.niri.config.borrow().gestures.debug_log {
+                    info!(
+                        "gesture-debug: edge-swipe candidate down slot={} pos=({:.0},{:.0}) edge_y={:.0}",
+                        i32::from(slot),
+                        pos.x,
+                        pos.y,
+                        bottom_edge_y
+                    );
+                }
                 self.niri
                     .touch_edge_swipe_tracker
                     .touch_down(slot, pos, bottom_edge_y);
@@ -4345,6 +4369,8 @@ impl State {
         };
         let slot = evt.slot();
 
+        self.sync_touch_debug_log();
+
         // Touch point visualization: the dot remembers its position, so the
         // (positionless) up event just starts its fade-out.
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
@@ -4380,6 +4406,12 @@ impl State {
                 } else {
                     touchscreen_swipe.tap.clone()
                 };
+                if self.niri.config.borrow().gestures.debug_log {
+                    info!(
+                        "gesture-debug: tap dispatch: fingers={} action={:?}",
+                        fingers, action
+                    );
+                }
                 if let Some(action) = action {
                     self.do_action(action, false);
                 }
@@ -4419,6 +4451,12 @@ impl State {
         // Run a deferred discrete-gesture action now that all grab callbacks
         // (and the seat's touch lock) have returned.
         if let Some(action) = self.niri.pending_touch_action.take() {
+            if self.niri.config.borrow().gestures.debug_log {
+                info!(
+                    "gesture-debug: discrete gesture completed, action={:?}",
+                    action
+                );
+            }
             self.do_action(action, false);
         }
     }
@@ -4430,6 +4468,8 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        self.sync_touch_debug_log();
 
         // Touch point visualization (pure observer; never consumes events).
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
@@ -4522,10 +4562,21 @@ impl State {
                                     None
                                 };
 
+                                if self.niri.config.borrow().gestures.debug_log {
+                                    info!(
+                                        "gesture-debug: swipe dispatch: fingers={} hold={} direction={:?} discrete={:?}",
+                                        fingers, is_hold, direction, discrete_action
+                                    );
+                                }
+
                                 let fingers_cfg = touchscreen_swipe.fingers as usize;
+                                let debug_log_cfg =
+                                    self.niri.config.borrow().gestures.debug_log;
                                 let tracker = std::mem::replace(
                                     &mut self.niri.touch_swipe_tracker,
-                                    crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(fingers_cfg),
+                                    crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
+                                        fingers_cfg, debug_log_cfg,
+                                    ),
                                 );
                                 let start_data = TouchGrabStartData {
                                     focus: None,
@@ -4604,6 +4655,12 @@ impl State {
                 // do_action() cancels active touches, releasing any grabs;
                 // run it before installing the swallow grab below.
                 if !spawn_cmd.is_empty() {
+                    if self.niri.config.borrow().gestures.debug_log {
+                        info!(
+                            "gesture-debug: edge-swipe trigger spawn={:?}",
+                            spawn_cmd
+                        );
+                    }
                     self.do_action(Action::Spawn(spawn_cmd), false);
                 }
 

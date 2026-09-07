@@ -648,6 +648,22 @@ mod tests {
         assert_eq!(config.input.keyboard.repeat_rate, 25);
     }
 
+    #[test]
+    fn gestures_debug_log() {
+        let parsed = do_parse(
+            r#"
+            gestures {
+                debug-log
+            }
+            "#,
+        );
+        assert!(parsed.gestures.debug_log);
+
+        // Off by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.debug_log);
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -870,6 +886,7 @@ mod tests {
                     max-speed 50
                 }
                 show-touch-points "gestures"
+                debug-log
             }
 
             environment {
@@ -1682,6 +1699,7 @@ mod tests {
                     spawn: [],
                 },
                 show_touch_points: Gestures,
+                debug_log: true,
             },
             overview: Overview {
                 zoom: 0.5,
