@@ -34,6 +34,20 @@ gestures {
         // off
     }
 
+    // touchscreen-edge-swipe {
+    //     // bottom { toggle-overview; }
+    //     // top { spawn-sh "panel-toggle"; }
+    //     // left { focus-column-left; }
+    //     // right { focus-column-right; }
+    // }
+
+    // touchscreen-corner-swipe {
+    //     // top-left { ...; }
+    //     // top-right { ...; }
+    //     // bottom-left { ...; }
+    //     // bottom-right { ...; }
+    // }
+
     // debug-log
 }
 ```
@@ -143,9 +157,60 @@ gestures {
 }
 ```
 
+### `touchscreen-edge-swipe`
+
+<sup>Since: 26.04</sup>
+
+Single-finger swipes that start at a screen edge: a finger starting within ~48 logical
+pixels of an edge and swiping inward past ~40 pixels (with the inward direction dominant)
+runs the action bound to that edge. Each of `bottom` (swipe up), `top` (swipe down),
+`left` (swipe right) and `right` (swipe left) takes any niri action.
+
+Touches in an edge strip deliver to applications normally until the trigger distance is
+crossed — plain taps and short drags on shell bars and app content keep working — and the
+compositor cancels the touch (and swallows the rest of the stroke) only when the gesture
+fires. A second finger landing cancels the gesture.
+
+The zones follow the output the touch lands on, including its transform, so edges stay in
+the visual orientation on rotated tablets and per-output on multi-monitor setups.
+
+Zones left unbound are inert. Avoid binding edges occupied by swipe-driven shell surfaces
+(e.g. a pull-down notification panel along the top): the bound gesture would fire mid-drag.
+
+```kdl
+gestures {
+    touchscreen-edge-swipe {
+        bottom { toggle-overview; }
+        top { spawn-sh "panel-toggle"; }
+    }
+}
+```
+
+### `touchscreen-corner-swipe`
+
+<sup>Since: 26.04</sup>
+
+Single-finger diagonal swipes that start at a screen corner: the corner zones are the
+~48 logical pixel squares where two edge strips meet. A swipe must move inward by ~20
+pixels on both axes — a mostly-straight swipe starting in a corner zone deliberately
+triggers nothing, so the adjacent edges stay usable right up to the corner.
+
+Corners win over edges when the touch starts within range of both. Each of `top-left`,
+`top-right`, `bottom-left` and `bottom-right` takes any niri action; unbound corners are
+inert.
+
+```kdl
+gestures {
+    touchscreen-corner-swipe {
+        top-left { focus-column-left; }
+        bottom-right { close-window; }
+    }
+}
+```
+
 ### `debug-log`
 
-Log touchscreen gesture events for debugging: every finger down/up/motion with slot ids, positions and timestamps, gesture recognition (finger count, direction, hold vs quick), and the action dispatched for taps, discrete swipes and edge swipes.
+Log touchscreen gesture events for debugging: every finger down/up/motion with slot ids, positions and timestamps, gesture recognition (finger count, direction, hold vs quick), and the action dispatched for taps, discrete swipes and edge/corner swipes.
 
 The lines are prefixed `gesture-debug:` and written at info level, so they show up wherever niri's stderr goes (the journal for systemd sessions) without touching `RUST_LOG`. Off by default; the option can be toggled live, it takes effect on the next touch event.
 
