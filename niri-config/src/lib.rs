@@ -664,6 +664,54 @@ mod tests {
         assert!(!parsed.gestures.debug_log);
     }
 
+    #[test]
+    fn gestures_edge_and_corner_swipe_actions() {
+        use crate::binds::Action;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                    left { focus-column-left; }
+                }
+                touchscreen-corner-swipe {
+                    top-left { focus-column-right; }
+                    bottom-right { spawn "foo" "bar"; }
+                }
+            }
+            "#,
+        );
+        let gestures = &parsed.gestures;
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.left,
+            Some(Action::FocusColumnLeft)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.top_left,
+            Some(Action::FocusColumnRight)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.bottom_right,
+            Some(Action::Spawn(vec!["foo".to_string(), "bar".to_string()]))
+        );
+
+        // Unbound zones stay None; the other node stays entirely unbound.
+        assert_eq!(gestures.touchscreen_edge_swipe.top, None);
+        assert_eq!(gestures.touchscreen_edge_swipe.right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.top_right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.bottom_left, None);
+
+        // Both nodes are inert by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
+        assert!(!parsed.gestures.touchscreen_corner_swipe.any_bound());
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -884,6 +932,12 @@ mod tests {
                 dnd-edge-view-scroll {
                     trigger-width 10
                     max-speed 50
+                }
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                }
+                touchscreen-corner-swipe {
+                    bottom-right { spawn-sh "foo"; }
                 }
                 show-touch-points "gestures"
                 debug-log
@@ -1696,7 +1750,22 @@ mod tests {
                     },
                 },
                 touchscreen_edge_swipe: TouchscreenEdgeSwipe {
-                    spawn: [],
+                    bottom: Some(
+                        ToggleOverview,
+                    ),
+                    top: None,
+                    left: None,
+                    right: None,
+                },
+                touchscreen_corner_swipe: TouchscreenCornerSwipe {
+                    top_left: None,
+                    top_right: None,
+                    bottom_left: None,
+                    bottom_right: Some(
+                        SpawnSh(
+                            "foo",
+                        ),
+                    ),
                 },
                 show_touch_points: Gestures,
                 debug_log: true,

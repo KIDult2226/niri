@@ -10,6 +10,7 @@ pub struct Gestures {
     pub hot_corners: HotCorners,
     pub touchscreen_swipe: TouchscreenSwipe,
     pub touchscreen_edge_swipe: TouchscreenEdgeSwipe,
+    pub touchscreen_corner_swipe: TouchscreenCornerSwipe,
     /// Visualize touch points on screen (translucent dots that follow the
     /// fingers). Meant for demo videos and debugging gestures; off by default.
     pub show_touch_points: ShowTouchPoints,
@@ -31,7 +32,9 @@ pub struct GesturesPart {
     #[knuffel(child)]
     pub touchscreen_swipe: Option<TouchscreenSwipePart>,
     #[knuffel(child)]
-    pub touchscreen_edge_swipe: Option<TouchscreenEdgeSwipe>,
+    pub touchscreen_edge_swipe: Option<TouchscreenEdgeSwipePart>,
+    #[knuffel(child)]
+    pub touchscreen_corner_swipe: Option<TouchscreenCornerSwipePart>,
     #[knuffel(child, unwrap(argument))]
     pub show_touch_points: Option<ShowTouchPoints>,
     #[knuffel(child)]
@@ -45,9 +48,10 @@ impl MergeWith<GesturesPart> for Gestures {
             dnd_edge_view_scroll,
             dnd_edge_workspace_switch,
             touchscreen_swipe,
+            touchscreen_edge_swipe,
+            touchscreen_corner_swipe,
         );
         merge_clone!((self, part), hot_corners);
-        merge_clone!((self, part), touchscreen_edge_swipe);
         if let Some(show_touch_points) = part.show_touch_points {
             self.show_touch_points = show_touch_points;
         }
@@ -329,19 +333,128 @@ where
     }
 }
 
-/// One-finger swipe up from the bottom screen edge. Disabled while `spawn` is
-/// empty. Plain taps (without movement) are not intercepted, so buttons in the
-/// bottom edge zone keep working.
+/// Actions for single-finger swipes that start within ~48 logical pixels of
+/// a screen edge and move inward past a threshold. Unbound directions are
+/// inert: touches in the edge strip keep delivering to surfaces (plain taps
+/// and drags work) until the trigger distance is crossed.
 ///
 /// ```kdl
 /// gestures {
 ///     touchscreen-edge-swipe {
-///         spawn "noctalia" "msg" "panel-toggle" "launcher";
+///         bottom { toggle-overview; }
+///         top { spawn-sh "panel-toggle"; }
 ///     }
 /// }
 /// ```
-#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct TouchscreenEdgeSwipe {
-    #[knuffel(child, unwrap(arguments))]
-    pub spawn: Vec<String>,
+    /// Swipe up from the bottom edge.
+    pub bottom: Option<Action>,
+    /// Swipe down from the top edge.
+    pub top: Option<Action>,
+    /// Swipe right from the left edge.
+    pub left: Option<Action>,
+    /// Swipe left from the right edge.
+    pub right: Option<Action>,
+}
+
+impl TouchscreenEdgeSwipe {
+    /// Whether any direction has an action bound.
+    pub fn any_bound(&self) -> bool {
+        self.bottom.is_some() || self.top.is_some() || self.left.is_some() || self.right.is_some()
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenEdgeSwipePart {
+    #[knuffel(child)]
+    pub bottom: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub top: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub left: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub right: Option<TouchscreenTap>,
+}
+
+impl MergeWith<TouchscreenEdgeSwipePart> for TouchscreenEdgeSwipe {
+    fn merge_with(&mut self, part: &TouchscreenEdgeSwipePart) {
+        if let Some(a) = &part.bottom {
+            self.bottom = Some(a.action.clone());
+        }
+        if let Some(a) = &part.top {
+            self.top = Some(a.action.clone());
+        }
+        if let Some(a) = &part.left {
+            self.left = Some(a.action.clone());
+        }
+        if let Some(a) = &part.right {
+            self.right = Some(a.action.clone());
+        }
+    }
+}
+
+/// Actions for single-finger diagonal swipes that start within the corner
+/// zone where two edge zones meet (a ~48 logical pixel square) and move
+/// inward on both axes. Mostly-straight swipes that start in a corner zone
+/// deliberately trigger nothing, so the adjacent edges stay usable up to the
+/// corner.
+///
+/// ```kdl
+/// gestures {
+///     touchscreen-corner-swipe {
+///         top-left { focus-column-left; }
+///         bottom-right { focus-window-down; }
+///     }
+/// }
+/// ```
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenCornerSwipe {
+    /// Diagonal swipe down and right from the top-left corner.
+    pub top_left: Option<Action>,
+    /// Diagonal swipe down and left from the top-right corner.
+    pub top_right: Option<Action>,
+    /// Diagonal swipe up and right from the bottom-left corner.
+    pub bottom_left: Option<Action>,
+    /// Diagonal swipe up and left from the bottom-right corner.
+    pub bottom_right: Option<Action>,
+}
+
+impl TouchscreenCornerSwipe {
+    /// Whether any corner has an action bound.
+    pub fn any_bound(&self) -> bool {
+        self.top_left.is_some()
+            || self.top_right.is_some()
+            || self.bottom_left.is_some()
+            || self.bottom_right.is_some()
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct TouchscreenCornerSwipePart {
+    #[knuffel(child)]
+    pub top_left: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub top_right: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub bottom_left: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub bottom_right: Option<TouchscreenTap>,
+}
+
+impl MergeWith<TouchscreenCornerSwipePart> for TouchscreenCornerSwipe {
+    fn merge_with(&mut self, part: &TouchscreenCornerSwipePart) {
+        if let Some(a) = &part.top_left {
+            self.top_left = Some(a.action.clone());
+        }
+        if let Some(a) = &part.top_right {
+            self.top_right = Some(a.action.clone());
+        }
+        if let Some(a) = &part.bottom_left {
+            self.bottom_left = Some(a.action.clone());
+        }
+        if let Some(a) = &part.bottom_right {
+            self.bottom_right = Some(a.action.clone());
+        }
+    }
 }
