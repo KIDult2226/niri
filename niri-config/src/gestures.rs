@@ -13,6 +13,11 @@ pub struct Gestures {
     /// Visualize touch points on screen (translucent dots that follow the
     /// fingers). Meant for demo videos and debugging gestures; off by default.
     pub show_touch_points: ShowTouchPoints,
+    /// Log every touch gesture event (finger down/up/motion with slots and
+    /// timestamps, recognition decisions, dispatched actions) at info level
+    /// with a `gesture-debug:` prefix. Meant for debugging gesture issues
+    /// remotely; off by default.
+    pub debug_log: bool,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -29,6 +34,8 @@ pub struct GesturesPart {
     pub touchscreen_edge_swipe: Option<TouchscreenEdgeSwipe>,
     #[knuffel(child, unwrap(argument))]
     pub show_touch_points: Option<ShowTouchPoints>,
+    #[knuffel(child)]
+    pub debug_log: bool,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -43,6 +50,9 @@ impl MergeWith<GesturesPart> for Gestures {
         merge_clone!((self, part), touchscreen_edge_swipe);
         if let Some(show_touch_points) = part.show_touch_points {
             self.show_touch_points = show_touch_points;
+        }
+        if part.debug_log {
+            self.debug_log = true;
         }
     }
 }

@@ -12,6 +12,18 @@ use std::time::Duration;
 use smithay::backend::input::TouchSlot;
 use smithay::utils::{Logical, Point};
 
+/// Emit a `gesture-debug:` log line, but only when the user opted in with
+/// `gestures { debug-log }`. The lines are the per-finger event stream used
+/// for remote debugging of gesture issues; they go to info so they survive
+/// any RUST_LOG the session runs with.
+macro_rules! gesture_debug {
+    ($self:expr, $($arg:tt)*) => {
+        if $self.debug_log {
+            info!("gesture-debug: {}", format_args!($($arg)*));
+        }
+    };
+}
+
 /// Recognition threshold in logical pixels. The cumulative movement of the centroid must exceed
 /// this before a gesture is recognized. Copied from GNOME Shell / libadwaita (same as touchpad).
 const GESTURE_THRESHOLD_PX: f64 = 16.0;
@@ -109,10 +121,12 @@ pub struct TouchSwipeGestureTracker {
     recognize_started: Option<Duration>,
     /// Maximum simultaneous fingers seen during the current touch sequence.
     max_slots: usize,
+    /// Emit the `gesture-debug:` event stream (see `gestures { debug-log }`).
+    debug_log: bool,
 }
 
 impl TouchSwipeGestureTracker {
-    pub fn new(min_fingers: usize) -> Self {
+    pub fn new(min_fingers: usize, debug_log: bool) -> Self {
         Self {
             slots: HashMap::new(),
             tracked_slots: Vec::new(),
@@ -124,7 +138,13 @@ impl TouchSwipeGestureTracker {
             first_down: None,
             recognize_started: None,
             max_slots: 0,
+            debug_log,
         }
+    }
+
+    /// Toggle the `gesture-debug:` event stream (live config reload).
+    pub fn set_debug_log(&mut self, on: bool) {
+        self.debug_log = on;
     }
 
     /// Returns `true` if a gesture is currently active (recognized and emitting updates).
@@ -168,6 +188,15 @@ impl TouchSwipeGestureTracker {
     ) -> Option<GestureEvent> {
         // If a gesture is already active, ignore additional fingers.
         if self.phase == Phase::Active {
+            gesture_debug!(
+                self,
+                "down slot={} pos=({:.0},{:.0}) t={:?} IGNORED: gesture already active with {} fingers",
+                i32::from(slot),
+                pos.x,
+                pos.y,
+                timestamp,
+                self.tracked_slots.len()
+            );
             trace!("touch_swipe: ignoring extra touch_down while active");
             return None;
         }
@@ -185,6 +214,17 @@ impl TouchSwipeGestureTracker {
         self.slots.insert(slot, pos);
         self.max_slots = self.max_slots.max(self.slots.len());
 
+        gesture_debug!(
+            self,
+            "down slot={} pos=({:.0},{:.0}) t={:?} fingers={} phase={:?}",
+            i32::from(slot),
+            pos.x,
+            pos.y,
+            timestamp,
+            self.slots.len(),
+            self.phase
+        );
+
         // Transition from Idle to Recognizing once we have enough fingers.
         if self.phase == Phase::Idle && self.slots.len() >= self.min_fingers {
             debug!(
@@ -196,12 +236,25 @@ impl TouchSwipeGestureTracker {
             self.start_positions = self.slots.clone();
             self.prev_centroid = self.centroid_of_tracked();
             self.recognize_started = Some(timestamp);
+            gesture_debug!(
+                self,
+                "recognizing: tracking {} of {} slots (min {})",
+                self.tracked_slots.len(),
+                self.slots.len(),
+                self.min_fingers
+            );
         } else if self.phase == Phase::Recognizing {
             // An additional finger landing before the movement threshold is
             // crossed joins the gesture (it counts toward the reported finger
             // count and the centroid).
             self.tracked_slots.push(slot);
             self.start_positions.insert(slot, pos);
+            gesture_debug!(
+                self,
+                "late join: slot={} now tracking {} fingers",
+                i32::from(slot),
+                self.tracked_slots.len()
+            );
         }
 
         None
@@ -219,6 +272,20 @@ impl TouchSwipeGestureTracker {
         } else {
             // Motion for unknown slot — ignore.
             return None;
+        }
+
+        // Only log motion once a sequence is underway; single-finger app
+        // scrolling in Idle would flood the stream.
+        if self.phase != Phase::Idle {
+            gesture_debug!(
+                self,
+                "motion slot={} pos=({:.0},{:.0}) t={:?} fingers={}",
+                i32::from(slot),
+                pos.x,
+                pos.y,
+                timestamp,
+                self.slots.len()
+            );
         }
 
         match self.phase {
@@ -250,10 +317,24 @@ impl TouchSwipeGestureTracker {
             Phase::Active => {
                 // If one of the original tracked slots lifts, end the gesture.
                 if self.tracked_slots.contains(&slot) {
+                    gesture_debug!(
+                        self,
+                        "up slot={} t={:?} fingers={}: tracked finger lifted, ending gesture",
+                        i32::from(slot),
+                        timestamp,
+                        self.slots.len()
+                    );
                     trace!("touch_swipe: tracked slot lifted, ending gesture");
                     self.reset_internal();
                     Some(GestureEvent::End { timestamp })
                 } else {
+                    gesture_debug!(
+                        self,
+                        "up slot={} t={:?} fingers={}: untracked finger (gesture continues)",
+                        i32::from(slot),
+                        timestamp,
+                        self.slots.len()
+                    );
                     None
                 }
             }
@@ -263,6 +344,13 @@ impl TouchSwipeGestureTracker {
                 // all fingers are up before deciding.
                 self.tracked_slots.retain(|s| *s != slot);
                 self.start_positions.remove(&slot);
+                gesture_debug!(
+                    self,
+                    "up slot={} t={:?} fingers={} phase=Recognizing",
+                    i32::from(slot),
+                    timestamp,
+                    self.slots.len()
+                );
                 if self.slots.is_empty() {
                     let is_tap = self
                         .first_down
@@ -272,8 +360,14 @@ impl TouchSwipeGestureTracker {
                     self.reset_internal();
                     if is_tap {
                         debug!("touch_swipe: tap detected ({fingers} fingers)");
+                        gesture_debug!(self, "tap: {} fingers (max simultaneous)", fingers);
                         Some(GestureEvent::Tap { fingers, timestamp })
                     } else {
+                        gesture_debug!(
+                            self,
+                            "cancel: {} fingers lifted too slowly for a tap",
+                            fingers
+                        );
                         Some(GestureEvent::Cancel)
                     }
                 } else {
@@ -299,7 +393,7 @@ impl TouchSwipeGestureTracker {
         self.first_down = None;
         self.recognize_started = None;
         self.max_slots = 0;
-        // min_fingers is intentionally preserved across resets.
+        // min_fingers and debug_log are intentionally preserved across resets.
     }
 
     /// Compute the centroid of the currently tracked slots.
@@ -368,6 +462,15 @@ impl TouchSwipeGestureTracker {
                 "touch_swipe: hold-swipe recognized as {:?}, delta ({dx:.1}, {dy:.1})",
                 self.direction
             );
+            gesture_debug!(
+                self,
+                "recognized: HOLD-swipe fingers={} direction={:?} delta=({:.1},{:.1}) t={:?}",
+                self.tracked_slots.len(),
+                self.direction,
+                dx,
+                dy,
+                timestamp
+            );
             return Some(GestureEvent::HoldSwipe {
                 direction: self.direction,
                 delta_x: dx,
@@ -380,6 +483,16 @@ impl TouchSwipeGestureTracker {
         trace!(
             "touch_swipe: gesture recognized as {:?}, delta ({dx:.1}, {dy:.1})",
             self.direction
+        );
+
+        gesture_debug!(
+            self,
+            "recognized: swipe fingers={} direction={:?} delta=({:.1},{:.1}) t={:?}",
+            self.tracked_slots.len(),
+            self.direction,
+            dx,
+            dy,
+            timestamp
         );
 
         Some(GestureEvent::Begin {
@@ -410,7 +523,7 @@ mod tests {
 
     #[test]
     fn no_gesture_with_fewer_than_three_fingers() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         assert!(tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0)).is_none());
         assert!(tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0)).is_none());
         // Move them a lot — still no gesture.
@@ -425,7 +538,7 @@ mod tests {
 
     #[test]
     fn gesture_begins_after_threshold_with_three_fingers() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -455,7 +568,7 @@ mod tests {
 
     #[test]
     fn vertical_direction_detected() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -476,7 +589,7 @@ mod tests {
 
     #[test]
     fn phase_accessors_track_finger_count() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         assert!(tracker.is_idle());
 
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
@@ -502,7 +615,7 @@ mod tests {
 
     #[test]
     fn hold_swipe_detected_after_slow_threshold_crossing() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -539,7 +652,7 @@ mod tests {
 
     #[test]
     fn hold_swipe_vertical_carries_sign() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -565,7 +678,7 @@ mod tests {
 
     #[test]
     fn threshold_crossed_before_hold_threshold_is_quick_swipe() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -580,7 +693,7 @@ mod tests {
 
     #[test]
     fn hold_clock_starts_at_the_last_finger_landing() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         // Third finger lands late: the hold clock must start here, not at 0.
@@ -596,7 +709,7 @@ mod tests {
 
     #[test]
     fn hold_without_movement_lifts_to_cancel_not_tap() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -609,7 +722,7 @@ mod tests {
 
     #[test]
     fn updates_emit_centroid_delta() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -636,7 +749,7 @@ mod tests {
 
     #[test]
     fn gesture_ends_on_tracked_slot_lift() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -655,7 +768,7 @@ mod tests {
 
     #[test]
     fn extra_finger_ignored_during_active_gesture() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -678,7 +791,7 @@ mod tests {
 
     #[test]
     fn tap_detected_when_fingers_lift_quickly() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(10));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(20));
@@ -694,7 +807,7 @@ mod tests {
 
     #[test]
     fn slow_touch_sequence_cancels_instead_of_tap() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -708,7 +821,7 @@ mod tests {
 
     #[test]
     fn tap_below_finger_count_ignored() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(10));
 
@@ -719,7 +832,7 @@ mod tests {
 
     #[test]
     fn tap_reports_max_finger_count() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(10));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(20));
@@ -737,7 +850,7 @@ mod tests {
 
     #[test]
     fn reset_clears_state() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -754,14 +867,14 @@ mod tests {
 
     #[test]
     fn motion_on_unknown_slot_ignored() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         let ev = tracker.touch_motion(slot(99), pt(0.0, 0.0), ts(10));
         assert!(ev.is_none());
     }
 
     #[test]
     fn four_fingers_down_before_recognition() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 100.0), ts(0));
@@ -783,7 +896,7 @@ mod tests {
 
     #[test]
     fn begin_delta_reflects_cumulative_movement() {
-        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS);
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
         tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
         tracker.touch_down(slot(1), pt(200.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(300.0, 100.0), ts(0));
