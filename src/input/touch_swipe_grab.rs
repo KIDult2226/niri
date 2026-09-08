@@ -1,15 +1,17 @@
 use std::time::Duration;
 
+use smithay::desktop::Window;
 use smithay::input::touch::{
     DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, OrientationEvent, ShapeEvent,
     TouchGrab, TouchInnerHandle, UpEvent,
 };
 use smithay::input::SeatHandler;
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, Serial};
+use smithay::utils::{IsAlive, Logical, Point, Serial};
 
 use crate::input::touch_swipe_tracker::{GestureEvent, SwipeDirection, TouchSwipeGestureTracker};
 use crate::niri::State;
+use crate::utils::ResizeEdge;
 use niri_config::Action;
 
 /// Gesture state for a 3-finger touchscreen swipe outside the overview.
@@ -24,7 +26,10 @@ enum GestureState {
     ViewOffset,
     /// Vertical swipe — drives `workspace_switch_gesture_*`.
     WorkspaceSwitch,
-    /// Discrete gesture (4+-finger vertical swipe): swallow events and run the pending
+    /// Horizontal swipe in column-resize mode — drives
+    /// `Layout::interactive_resize_*` on the focused window.
+    ColumnResize,
+    /// Discrete gesture (bound quick flick): swallow events and run the pending
     /// action when the gesture completes.
     Discrete,
 }
@@ -34,6 +39,13 @@ pub struct TouchSwipeGrab {
     output: Output,
     tracker: TouchSwipeGestureTracker,
     gesture: GestureState,
+    /// Whether horizontal swipes should resize the focused window's width
+    /// (`touchscreen-swipe horizontal-swipe "resize-column"`).
+    resize_mode: bool,
+    /// Window being resized in `GestureState::ColumnResize`.
+    resize_window: Option<Window>,
+    /// Cumulative horizontal delta of the resize gesture, from its start.
+    resize_dx: f64,
     /// Action to run when a discrete gesture completes.
     pending_action: Option<Action>,
 }
@@ -43,6 +55,7 @@ impl TouchSwipeGrab {
         start_data: TouchGrabStartData<State>,
         output: Output,
         tracker: TouchSwipeGestureTracker,
+        resize_mode: bool,
     ) -> Self {
         let gesture = if tracker.is_active() {
             match tracker.direction() {
@@ -58,6 +71,32 @@ impl TouchSwipeGrab {
             output,
             tracker,
             gesture,
+            resize_mode,
+            resize_window: None,
+            resize_dx: 0.,
+            pending_action: None,
+        }
+    }
+
+    /// A horizontal swipe in column-resize mode: the caller has already begun
+    /// the interactive resize and applied `initial_delta_x`; the grab feeds
+    /// the remaining (incremental) deltas into `Layout::interactive_resize_*`
+    /// and ends the resize when the gesture completes.
+    pub fn new_column_resize(
+        start_data: TouchGrabStartData<State>,
+        output: Output,
+        tracker: TouchSwipeGestureTracker,
+        window: Window,
+        initial_delta_x: f64,
+    ) -> Self {
+        Self {
+            start_data,
+            output,
+            tracker,
+            gesture: GestureState::ColumnResize,
+            resize_mode: true,
+            resize_window: Some(window),
+            resize_dx: initial_delta_x,
             pending_action: None,
         }
     }
@@ -75,6 +114,9 @@ impl TouchSwipeGrab {
             output,
             tracker,
             gesture: GestureState::Discrete,
+            resize_mode: false,
+            resize_window: None,
+            resize_dx: 0.,
             pending_action: Some(action),
         }
     }
@@ -103,13 +145,20 @@ impl TouchSwipeGrab {
             } => {
                 match direction {
                     SwipeDirection::Horizontal => {
-                        data.niri
-                            .layout
-                            .view_offset_gesture_begin(&self.output, None, false);
-                        self.gesture = GestureState::ViewOffset;
-                        data.niri
-                            .layout
-                            .view_offset_gesture_update(-delta_x, timestamp, false);
+                        let mut began_resize = false;
+                        if self.resize_mode {
+                            began_resize = self.begin_column_resize(data, delta_x);
+                        }
+
+                        if !began_resize {
+                            data.niri
+                                .layout
+                                .view_offset_gesture_begin(&self.output, None, false);
+                            self.gesture = GestureState::ViewOffset;
+                            data.niri
+                                .layout
+                                .view_offset_gesture_update(-delta_x, timestamp, false);
+                        }
                     }
                     SwipeDirection::Vertical => {
                         data.niri
@@ -140,6 +189,18 @@ impl TouchSwipeGrab {
                         .layout
                         .workspace_switch_gesture_update(-delta_y, timestamp, false)
                         .is_some(),
+                    GestureState::ColumnResize => {
+                        let Some(window) = self.resize_window.as_ref().filter(|w| w.alive())
+                        else {
+                            // The window went away; stop the gesture.
+                            return true;
+                        };
+                        self.resize_dx += delta_x;
+                        data.niri.layout.interactive_resize_update(
+                            window,
+                            Point::from((self.resize_dx, 0.)),
+                        )
+                    }
                 };
 
                 if ongoing {
@@ -166,6 +227,11 @@ impl TouchSwipeGrab {
                     GestureState::WorkspaceSwitch => {
                         data.niri.layout.workspace_switch_gesture_end(Some(false));
                     }
+                    GestureState::ColumnResize => {
+                        if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
+                            data.niri.layout.interactive_resize_end(window);
+                        }
+                    }
                 }
                 data.niri.queue_redraw_all();
                 return true;
@@ -182,6 +248,11 @@ impl TouchSwipeGrab {
                     GestureState::WorkspaceSwitch => {
                         data.niri.layout.workspace_switch_gesture_end(None);
                     }
+                    GestureState::ColumnResize => {
+                        if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
+                            data.niri.layout.interactive_resize_end(window);
+                        }
+                    }
                 }
                 data.niri.queue_redraw_all();
                 return true;
@@ -189,6 +260,33 @@ impl TouchSwipeGrab {
         }
 
         false
+    }
+
+    /// Begin a live column resize on the focused window, applying the gesture's
+    /// cumulative `delta_x` so far. Returns false when there is nothing to
+    /// resize (no focused window, or the layout refused); the caller then
+    /// falls back to the animated view-offset gesture.
+    fn begin_column_resize(&mut self, data: &mut State, delta_x: f64) -> bool {
+        let Some(window) = data.niri.layout.focus().map(|m| m.window.clone()) else {
+            return false;
+        };
+
+        if !data
+            .niri
+            .layout
+            .interactive_resize_begin(window.clone(), ResizeEdge::RIGHT)
+        {
+            return false;
+        }
+
+        self.gesture = GestureState::ColumnResize;
+        self.resize_window = Some(window.clone());
+        self.resize_dx = delta_x;
+        data.niri
+            .layout
+            .interactive_resize_update(&window, Point::from((delta_x, 0.)));
+
+        true
     }
 
     fn on_ungrab(&mut self, data: &mut State) {
@@ -199,6 +297,11 @@ impl TouchSwipeGrab {
             }
             GestureState::WorkspaceSwitch => {
                 data.niri.layout.workspace_switch_gesture_end(Some(false));
+            }
+            GestureState::ColumnResize => {
+                if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
+                    data.niri.layout.interactive_resize_end(window);
+                }
             }
         }
         data.niri.queue_redraw_all();

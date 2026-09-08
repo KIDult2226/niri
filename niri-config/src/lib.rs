@@ -49,7 +49,7 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::{Gestures, ShowTouchPoints, TouchscreenSwipe};
+pub use crate::gestures::{Gestures, HorizontalSwipe, ShowTouchPoints, TouchscreenSwipe};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -720,6 +720,32 @@ mod tests {
     }
 
     #[test]
+    fn gestures_horizontal_swipe_mode() {
+        use crate::HorizontalSwipe;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::ResizeColumn
+        );
+
+        // Default: horizontal swipes move the view.
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::MoveView
+        );
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -932,6 +958,9 @@ mod tests {
                 dnd-edge-view-scroll {
                     trigger-width 10
                     max-speed 50
+                }
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
                 }
                 touchscreen-edge-swipe {
                     bottom { toggle-overview; }
@@ -1736,6 +1765,7 @@ mod tests {
                 touchscreen_swipe: TouchscreenSwipe {
                     off: false,
                     fingers: 3,
+                    horizontal_swipe: ResizeColumn,
                     tap: Some(
                         MaximizeColumn,
                     ),

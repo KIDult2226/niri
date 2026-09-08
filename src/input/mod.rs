@@ -4603,7 +4603,58 @@ impl State {
                                     return;
                                 }
 
-                                let grab = TouchSwipeGrab::new(start_data, output.clone(), tracker);
+                                // Column-resize mode: a horizontal swipe drives a
+                                // live interactive resize of the focused window
+                                // instead of the animated view scroll.
+                                let resize_mode = direction == SwipeDirection::Horizontal
+                                    && touchscreen_swipe.horizontal_swipe
+                                        == niri_config::HorizontalSwipe::ResizeColumn;
+
+                                if resize_mode {
+                                    let window =
+                                        self.niri.layout.focus().map(|m| m.window.clone());
+                                    if let Some(window) = window {
+                                        if self.niri.layout.interactive_resize_begin(
+                                            window.clone(),
+                                            ResizeEdge::RIGHT,
+                                        ) {
+                                            if self.niri.config.borrow().gestures.debug_log {
+                                                info!(
+                                                    "gesture-debug: column resize begin (horizontal swipe)"
+                                                );
+                                            }
+                                            let grab = TouchSwipeGrab::new_column_resize(
+                                                start_data,
+                                                output.clone(),
+                                                tracker,
+                                                window.clone(),
+                                                delta_x,
+                                            );
+                                            let serial = SERIAL_COUNTER.next_serial();
+                                            // Unset any existing implicit grab before
+                                            // setting ours.
+                                            handle.unset_grab(self);
+                                            handle.set_grab(self, grab, serial);
+                                            self.niri.layout.interactive_resize_update(
+                                                &window,
+                                                Point::from((delta_x, 0.)),
+                                            );
+                                            self.niri.queue_redraw_all();
+                                            self.niri.touch_edge_swipe_tracker.reset();
+                                            return;
+                                        }
+                                    }
+                                    // Nothing to resize (no focused window or the
+                                    // layout refused): fall back to the animated
+                                    // view-offset gesture below.
+                                }
+
+                                let grab = TouchSwipeGrab::new(
+                                    start_data,
+                                    output.clone(),
+                                    tracker,
+                                    resize_mode,
+                                );
                                 let serial = SERIAL_COUNTER.next_serial();
                                 // Unset any existing implicit grab before setting ours.
                                 handle.unset_grab(self);
