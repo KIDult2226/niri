@@ -262,6 +262,7 @@ impl TouchGrab<State> for EdgeSwipeGrab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::utils::Size;
 
     fn slot(id: u32) -> TouchSlot {
         TouchSlot::from(Some(id))
@@ -272,7 +273,7 @@ mod tests {
     }
 
     fn geom(x: f64, y: f64, w: f64, h: f64) -> Rectangle<f64, Logical> {
-        Rectangle::new((x, y), (w, h))
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
     }
 
     #[test]
