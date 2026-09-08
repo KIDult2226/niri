@@ -82,6 +82,27 @@ pub enum ShowTouchPoints {
     Gestures,
 }
 
+/// What a quick horizontal touchscreen swipe does.
+///
+/// ```kdl
+/// gestures {
+///     touchscreen-swipe {
+///         horizontal-swipe "move-view"       // animated view scroll (default)
+///         horizontal-swipe "resize-column"   // resize the focused window's
+///                                           // width, tracking the fingers
+///     }
+/// }
+/// ```
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HorizontalSwipe {
+    #[default]
+    MoveView,
+    /// The swipe tracks the focused window's width 1:1: dragging right widens
+    /// (tiled: the focused column; floating: the focused window), the width
+    /// stays where the fingers left it.
+    ResizeColumn,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DndEdgeViewScroll {
     pub trigger_width: f64,
@@ -168,6 +189,9 @@ pub struct HotCorners {
 pub struct TouchscreenSwipe {
     pub off: bool,
     pub fingers: u8,
+    /// What a quick horizontal swipe does: move the view (animated scroll,
+    /// default) or resize the focused window's width, tracking the fingers.
+    pub horizontal_swipe: HorizontalSwipe,
     /// Action performed on a quick multi-finger tap: all fingers down and up
     /// within a short window, without enough movement to become a swipe.
     pub tap: Option<Action>,
@@ -190,6 +214,7 @@ impl Default for TouchscreenSwipe {
         Self {
             off: false,
             fingers: 3,
+            horizontal_swipe: HorizontalSwipe::default(),
             tap: Some(Action::MaximizeColumn),
             tap_4: None,
             swipe_4_down: None,
@@ -205,6 +230,8 @@ pub struct TouchscreenSwipePart {
     pub off: bool,
     #[knuffel(child, unwrap(argument))]
     pub fingers: Option<u8>,
+    #[knuffel(child, unwrap(argument))]
+    pub horizontal_swipe: Option<HorizontalSwipe>,
     #[knuffel(child)]
     pub tap: Option<TouchscreenTap>,
     #[knuffel(child)]
@@ -223,6 +250,9 @@ impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
             self.off = true;
         }
         merge_clone!((self, part), fingers);
+        if let Some(horizontal_swipe) = part.horizontal_swipe {
+            self.horizontal_swipe = horizontal_swipe;
+        }
         if let Some(tap) = &part.tap {
             self.tap = Some(tap.action.clone());
         }
