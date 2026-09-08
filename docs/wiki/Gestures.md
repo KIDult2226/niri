@@ -77,6 +77,16 @@ The gesture uses the same continuous carousel animation as the touchpad.
 
 Move the view horizontally with three-finger horizontal swipes on the touchscreen.
 
+#### Column Resize
+
+<sup>Since: 26.04</sup>
+
+With `touchscreen-swipe { horizontal-swipe "resize-column" }`, horizontal
+swipes resize the focused window's width instead of moving the view: the width
+tracks the fingers 1:1 while swiping and stays where they leave it.
+
+See [`touchscreen-swipe`](./Configuration:-Gestures.md#touchscreen-swipe).
+
 #### Edge Swipes
 
 <sup>Since: 26.04</sup>
