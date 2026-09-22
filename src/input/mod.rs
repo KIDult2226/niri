@@ -4399,10 +4399,12 @@ impl State {
                 || self.niri.window_mru_ui.is_open()
                 || self.niri.layout.is_overview_open();
             if !touchscreen_swipe.off && !dominated {
-                // Four-or-more-finger taps get their own action when configured.
-                let action = if fingers >= 4 {
+                let fingers_cfg = usize::from(touchscreen_swipe.fingers);
+                // Taps with one finger more than `fingers` get their own
+                // action when configured.
+                let action = if fingers > fingers_cfg {
                     touchscreen_swipe
-                        .tap_4
+                        .tap_more
                         .clone()
                         .or(touchscreen_swipe.tap.clone())
                 } else {
@@ -4532,9 +4534,12 @@ impl State {
                                     .touchscreen_swipe
                                     .clone();
 
+                                let fingers_cfg = usize::from(touchscreen_swipe.fingers);
+
                                 // Discrete actions: a held swipe resolves to its
-                                // `hold` direction binding; a quick 4+-finger
-                                // vertical swipe to swipe-4-up/down.
+                                // `hold` direction binding; a quick vertical
+                                // swipe with one finger more than `fingers` to
+                                // swipe-more-up/down.
                                 let discrete_action = if is_hold {
                                     let hold = &touchscreen_swipe.hold;
                                     match direction {
@@ -4553,12 +4558,13 @@ impl State {
                                             }
                                         }
                                     }
-                                } else if fingers >= 4 && direction == SwipeDirection::Vertical
+                                } else if fingers > fingers_cfg
+                                    && direction == SwipeDirection::Vertical
                                 {
                                     if delta_y > 0.0 {
-                                        touchscreen_swipe.swipe_4_down.clone()
+                                        touchscreen_swipe.swipe_more_down.clone()
                                     } else {
-                                        touchscreen_swipe.swipe_4_up.clone()
+                                        touchscreen_swipe.swipe_more_up.clone()
                                     }
                                 } else {
                                     None
@@ -4571,7 +4577,6 @@ impl State {
                                     );
                                 }
 
-                                let fingers_cfg = touchscreen_swipe.fingers as usize;
                                 let debug_log_cfg =
                                     self.niri.config.borrow().gestures.debug_log;
                                 let tracker = std::mem::replace(
