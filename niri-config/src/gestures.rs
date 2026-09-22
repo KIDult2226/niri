@@ -195,14 +195,17 @@ pub struct TouchscreenSwipe {
     /// Action performed on a quick multi-finger tap: all fingers down and up
     /// within a short window, without enough movement to become a swipe.
     pub tap: Option<Action>,
-    /// Action for taps involving four or more fingers; overrides `tap` for those.
-    pub tap_4: Option<Action>,
-    /// Discrete action for a vertical swipe with four or more fingers
-    /// (downward). When unset, such swipes drive the workspace carousel.
-    pub swipe_4_down: Option<Action>,
-    /// Discrete action for a vertical swipe with four or more fingers
-    /// (upward). When unset, such swipes drive the workspace carousel.
-    pub swipe_4_up: Option<Action>,
+    /// Action for taps with more fingers than `fingers` (4 by default);
+    /// overrides `tap` for those.
+    pub tap_more: Option<Action>,
+    /// Discrete action for a vertical swipe with more fingers than `fingers`
+    /// (downward; 4 by default). When unset, such swipes drive the workspace
+    /// carousel.
+    pub swipe_more_down: Option<Action>,
+    /// Discrete action for a vertical swipe with more fingers than `fingers`
+    /// (upward; 4 by default). When unset, such swipes drive the workspace
+    /// carousel.
+    pub swipe_more_up: Option<Action>,
     /// Discrete actions for held swipes: fingers resting still for a moment
     /// before moving past the swipe threshold. A direction left unset falls
     /// back to the animated swipe for that direction.
@@ -216,10 +219,75 @@ impl Default for TouchscreenSwipe {
             fingers: 3,
             horizontal_swipe: HorizontalSwipe::default(),
             tap: Some(Action::MaximizeColumn),
-            tap_4: None,
-            swipe_4_down: None,
-            swipe_4_up: None,
+            tap_more: None,
+            swipe_more_down: None,
+            swipe_more_up: None,
             hold: TouchscreenSwipeHold::default(),
+        }
+    }
+}
+
+/// The base finger count for touchscreen swipe gestures: 3 or 4.
+///
+/// A newtype so the parser can reject anything else at decode time: below 3
+/// clashes with standard touchscreen behavior, and above 4 the second
+/// gesture tier (`tap-more`, `swipe-more-*`) needs more fingers than one
+/// hand comfortably provides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FingerCount(pub u8);
+
+impl Default for FingerCount {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl MergeWith<FingerCount> for u8 {
+    fn merge_with(&mut self, part: &FingerCount) {
+        *self = part.0;
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for FingerCount {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        if let Some(type_name) = &type_name {
+            ctx.emit_error(DecodeError::unexpected(
+                type_name,
+                "type name",
+                "no type name expected for this node",
+            ));
+        }
+    }
+
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        match &**val {
+            knuffel::ast::Literal::Int(ref value) => match value.try_into() {
+                Ok(v) if (3..=4).contains(&v) => Ok(Self(v)),
+                Ok(_) => {
+                    ctx.emit_error(DecodeError::conversion(
+                        val,
+                        "fingers must be 3 or 4",
+                    ));
+                    Ok(Self::default())
+                }
+                Err(e) => {
+                    ctx.emit_error(DecodeError::conversion(val, e));
+                    Ok(Self::default())
+                }
+            },
+            _ => {
+                ctx.emit_error(DecodeError::unsupported(
+                    val,
+                    "Unsupported value, only whole numbers are recognized",
+                ));
+                Ok(Self::default())
+            }
         }
     }
 }
@@ -229,17 +297,17 @@ pub struct TouchscreenSwipePart {
     #[knuffel(child)]
     pub off: bool,
     #[knuffel(child, unwrap(argument))]
-    pub fingers: Option<u8>,
+    pub fingers: Option<FingerCount>,
     #[knuffel(child, unwrap(argument))]
     pub horizontal_swipe: Option<HorizontalSwipe>,
     #[knuffel(child)]
     pub tap: Option<TouchscreenTap>,
     #[knuffel(child)]
-    pub tap_4: Option<TouchscreenTap>,
+    pub tap_more: Option<TouchscreenTap>,
     #[knuffel(child)]
-    pub swipe_4_down: Option<TouchscreenTap>,
+    pub swipe_more_down: Option<TouchscreenTap>,
     #[knuffel(child)]
-    pub swipe_4_up: Option<TouchscreenTap>,
+    pub swipe_more_up: Option<TouchscreenTap>,
     #[knuffel(child)]
     pub hold: Option<TouchscreenSwipeHoldPart>,
 }
@@ -249,21 +317,21 @@ impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
         if part.off {
             self.off = true;
         }
-        merge_clone!((self, part), fingers);
+        merge!((self, part), fingers);
         if let Some(horizontal_swipe) = part.horizontal_swipe {
             self.horizontal_swipe = horizontal_swipe;
         }
         if let Some(tap) = &part.tap {
             self.tap = Some(tap.action.clone());
         }
-        if let Some(tap_4) = &part.tap_4 {
-            self.tap_4 = Some(tap_4.action.clone());
+        if let Some(tap_more) = &part.tap_more {
+            self.tap_more = Some(tap_more.action.clone());
         }
-        if let Some(a) = &part.swipe_4_down {
-            self.swipe_4_down = Some(a.action.clone());
+        if let Some(a) = &part.swipe_more_down {
+            self.swipe_more_down = Some(a.action.clone());
         }
-        if let Some(a) = &part.swipe_4_up {
-            self.swipe_4_up = Some(a.action.clone());
+        if let Some(a) = &part.swipe_more_up {
+            self.swipe_more_up = Some(a.action.clone());
         }
         if let Some(hold) = &part.hold {
             self.hold.merge_with(hold);
