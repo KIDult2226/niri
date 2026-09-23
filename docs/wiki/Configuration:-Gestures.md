@@ -37,6 +37,8 @@ gestures {
         // tap-more { toggle-overview; }
         // swipe-more-down { close-window; }
         // swipe-more-up { spawn-sh "on-screen-keyboard"; }
+        // swipe-more-left { focus-column-left; }
+        // swipe-more-right { focus-column-right; }
         // hold {
         //     left { move-column-left; }
         //     right { move-column-right; }
@@ -178,6 +180,10 @@ The options are:
 - `swipe-more-down` / `swipe-more-up`: discrete action for a quick vertical
   swipe with one finger more than `fingers` (4 by default). Unset, such swipes
   drive the workspace carousel.
+- `swipe-more-left` / `swipe-more-right`: discrete action for a quick horizontal
+  swipe with one finger more than `fingers` (4 by default). Unset, such swipes
+  keep the `horizontal-swipe` behavior (move the view, or resize the focused
+  column).
 - `hold { left/right/up/down { ... } }`: discrete actions for held swipes:
   fingers resting still for a moment (~400ms) before swiping. A direction left
   unset falls back to the animated swipe.
