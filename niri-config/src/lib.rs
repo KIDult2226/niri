@@ -762,6 +762,8 @@ mod tests {
                     tap { focus-column-left; }
                     tap-more { toggle-overview; }
                     swipe-more-down { close-window; }
+                    swipe-more-left { focus-column-left; }
+                    swipe-more-right { focus-column-right; }
                 }
             }
             "#,
@@ -772,6 +774,8 @@ mod tests {
         assert_eq!(swipe.tap_more, Some(Action::ToggleOverview));
         assert_eq!(swipe.swipe_more_down, Some(Action::CloseWindow));
         assert_eq!(swipe.swipe_more_up, None);
+        assert_eq!(swipe.swipe_more_left, Some(Action::FocusColumnLeft));
+        assert_eq!(swipe.swipe_more_right, Some(Action::FocusColumnRight));
 
         // Anything outside 3..=4 is a hard parse error.
         for text in [
@@ -1823,6 +1827,8 @@ mod tests {
                     tap_more: None,
                     swipe_more_down: None,
                     swipe_more_up: None,
+                    swipe_more_left: None,
+                    swipe_more_right: None,
                     hold: TouchscreenSwipeHold {
                         left: None,
                         right: None,

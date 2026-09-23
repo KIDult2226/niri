@@ -4537,9 +4537,9 @@ impl State {
                                 let fingers_cfg = usize::from(touchscreen_swipe.fingers);
 
                                 // Discrete actions: a held swipe resolves to its
-                                // `hold` direction binding; a quick vertical
-                                // swipe with one finger more than `fingers` to
-                                // swipe-more-up/down.
+                                // `hold` direction binding; a quick swipe with
+                                // one finger more than `fingers` to the
+                                // swipe-more-* node of its direction.
                                 let discrete_action = if is_hold {
                                     let hold = &touchscreen_swipe.hold;
                                     match direction {
@@ -4558,13 +4558,22 @@ impl State {
                                             }
                                         }
                                     }
-                                } else if fingers > fingers_cfg
-                                    && direction == SwipeDirection::Vertical
-                                {
-                                    if delta_y > 0.0 {
-                                        touchscreen_swipe.swipe_more_down.clone()
-                                    } else {
-                                        touchscreen_swipe.swipe_more_up.clone()
+                                } else if fingers > fingers_cfg {
+                                    match direction {
+                                        SwipeDirection::Vertical => {
+                                            if delta_y > 0.0 {
+                                                touchscreen_swipe.swipe_more_down.clone()
+                                            } else {
+                                                touchscreen_swipe.swipe_more_up.clone()
+                                            }
+                                        }
+                                        SwipeDirection::Horizontal => {
+                                            if delta_x < 0.0 {
+                                                touchscreen_swipe.swipe_more_left.clone()
+                                            } else {
+                                                touchscreen_swipe.swipe_more_right.clone()
+                                            }
+                                        }
                                     }
                                 } else {
                                     None

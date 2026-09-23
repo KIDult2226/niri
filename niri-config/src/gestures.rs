@@ -206,6 +206,14 @@ pub struct TouchscreenSwipe {
     /// (upward; 4 by default). When unset, such swipes drive the workspace
     /// carousel.
     pub swipe_more_up: Option<Action>,
+    /// Discrete action for a horizontal swipe with more fingers than `fingers`
+    /// (leftward; 4 by default). When unset, such swipes keep the base
+    /// horizontal-swipe behavior (move-view or resize-column).
+    pub swipe_more_left: Option<Action>,
+    /// Discrete action for a horizontal swipe with more fingers than `fingers`
+    /// (rightward; 4 by default). When unset, such swipes keep the base
+    /// horizontal-swipe behavior (move-view or resize-column).
+    pub swipe_more_right: Option<Action>,
     /// Discrete actions for held swipes: fingers resting still for a moment
     /// before moving past the swipe threshold. A direction left unset falls
     /// back to the animated swipe for that direction.
@@ -222,6 +230,8 @@ impl Default for TouchscreenSwipe {
             tap_more: None,
             swipe_more_down: None,
             swipe_more_up: None,
+            swipe_more_left: None,
+            swipe_more_right: None,
             hold: TouchscreenSwipeHold::default(),
         }
     }
@@ -309,6 +319,10 @@ pub struct TouchscreenSwipePart {
     #[knuffel(child)]
     pub swipe_more_up: Option<TouchscreenTap>,
     #[knuffel(child)]
+    pub swipe_more_left: Option<TouchscreenTap>,
+    #[knuffel(child)]
+    pub swipe_more_right: Option<TouchscreenTap>,
+    #[knuffel(child)]
     pub hold: Option<TouchscreenSwipeHoldPart>,
 }
 
@@ -332,6 +346,12 @@ impl MergeWith<TouchscreenSwipePart> for TouchscreenSwipe {
         }
         if let Some(a) = &part.swipe_more_up {
             self.swipe_more_up = Some(a.action.clone());
+        }
+        if let Some(a) = &part.swipe_more_left {
+            self.swipe_more_left = Some(a.action.clone());
+        }
+        if let Some(a) = &part.swipe_more_right {
+            self.swipe_more_right = Some(a.action.clone());
         }
         if let Some(hold) = &part.hold {
             self.hold.merge_with(hold);
