@@ -119,13 +119,11 @@ pub fn source_managed_window<'a>(
     niri: &'a Niri,
     source: &ImageCaptureSource,
 ) -> Option<&'a Mapped> {
-    let surface = source
-        .user_data()
-        .get::<Weak<WlSurface>>()
-        .and_then(|surface| surface.upgrade().ok())?;
+    let id = source_mapped_id(source)?;
     niri.layout
-        .find_managed_window_and_output(&surface)
-        .map(|(mapped, _)| mapped)
+        .managed_windows()
+        .find(|(_, mapped)| mapped.id() == id)
+        .map(|(_, mapped)| mapped)
 }
 
 /// Whether a live window source is temporarily unavailable because it is minimized.
