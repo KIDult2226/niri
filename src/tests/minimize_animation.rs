@@ -27,12 +27,24 @@ fn setup(extra: &str) -> Fixture {
 }
 
 fn setup_with_effect(extra: &str, effect: &str) -> Fixture {
-    let config = Config::parse_mem(&format!(r#"
+    setup_with_timing(
+        extra,
+        effect,
+        "window-minimize { duration-ms 1000; curve \"linear\"; }",
+    )
+}
+
+fn setup_with_timing(extra: &str, effect: &str, timing: &str) -> Fixture {
+    let config = Config::parse_mem(&format!(
+        r#"
         layout {{ gaps 0; border {{ off; }}; focus-ring {{ off; }}; shadow {{ off; }}; }}
         hotkey-overlay {{ skip-at-startup; }}
-        animations {{ window-open {{ off; }}; window-minimize {{ duration-ms 1000; curve "linear"; }}; window-minimize-effect "{effect}"; }}
+        animations {{ window-open {{ off; }}; {timing}
+ window-minimize-effect "{effect}"; }}
         {extra}
-    "#)).unwrap();
+    "#
+    ))
+    .unwrap();
     let mut f = Fixture::with_config(config);
     f.niri_state().backend.headless().add_renderer().unwrap();
     f.add_output(1, (800, 600));
@@ -685,5 +697,478 @@ fn egl_genie_deforms_all_edges_and_restores_in_reverse() {
         f.niri_complete_animations();
         assert!(elements(&mut f, &output).is_empty());
         assert!(red_pixels(&mut f, &output, RenderTarget::Output) > 10000);
+    }
+}
+
+/// Optional deterministic exports, sampled every 10 ms: play numbered frames at 100 fps.
+/// Quarter-time stills are separate and must not be inserted into the playback sequence.
+#[test]
+#[ignore = "set NIRI_TEST_ANIMATION_FRAMES to export preset comparisons"]
+fn egl_export_genie_preset_sequence() {
+    assert!(std::env::var_os("NIRI_TEST_ANIMATION_FRAMES").is_some());
+    for (name, timing, duration) in [
+        (
+            "A",
+            "window-minimize { duration-ms 280; curve \"ease-out-cubic\"; }",
+            280_u64,
+        ),
+        (
+            "B",
+            "window-minimize { duration-ms 550; curve \"linear\"; }",
+            550,
+        ),
+        ("default", "", 550),
+    ] {
+        let mut f = setup_with_timing("window-rule { open-floating true; }", "genie", timing);
+        let client = f.add_client();
+        let (surface, id) = window(&mut f, client, [u32::MAX, 0, 0]);
+        stamp(&mut f, client, &surface, 25, 25, [u32::MAX; 3]);
+        stamp(&mut f, client, &surface, 175, 130, [0, 0, u32::MAX]);
+        f.niri_complete_animations();
+        set_time(f.niri(), Duration::ZERO);
+        let output = f.niri_output(1);
+        let owner = Rc::new(());
+        let win = f.niri().find_window_by_id(id).unwrap();
+        f.niri().layout.set_window_animation_targets(
+            &owner,
+            vec![AnimationTarget {
+                id: win,
+                output: output.clone(),
+                rect: Rectangle::new((500., 552.).into(), (40., 40.).into()),
+                edge: DockEdge::Bottom,
+                layer: None,
+            }],
+        );
+        for phase in ["minimize", "restore"] {
+            let base = if phase == "minimize" {
+                f.niri_state().minimize_window(Some(id));
+                0
+            } else {
+                assert!(f.niri_state().restore_window(Some(id), None, true));
+                (duration + 100) * 1000
+            };
+            let mut times: Vec<_> = (0..=duration + 100)
+                .step_by(10)
+                .map(|ms| ms * 1000)
+                .collect();
+            times.extend([duration * 250, duration * 500, duration * 750]);
+            times.sort_unstable();
+            times.dedup();
+            for us in times {
+                set_time(f.niri(), Duration::from_micros(base + us));
+                f.niri().advance_animations();
+                let frame = pixels(&mut f, &output, RenderTarget::Output);
+                if us % 10000 == 0 {
+                    save_frame(&format!("{name}-{phase}-{:04}", us / 10000), &frame);
+                }
+                for quarter in 1..=3 {
+                    if us == duration * 250 * quarter {
+                        save_frame(&format!("{name}-{phase}-quarter{quarter}"), &frame);
+                    }
+                }
+            }
+            assert!(elements(&mut f, &output).is_empty());
+        }
+    }
+}
+
+#[test]
+fn egl_effect_presets_use_elapsed_time_and_hand_back_to_live_window() {
+    for (effect, duration) in [("scale", 280_u64), ("genie", 550)] {
+        for scale in [1., 1.25] {
+            for edge in [
+                DockEdge::Left,
+                DockEdge::Right,
+                DockEdge::Top,
+                DockEdge::Bottom,
+            ] {
+                let mut f = setup_with_timing(&format!(
+                    "window-rule {{ open-floating true; }}\noutput \"headless-1\" {{ scale {scale}; }}"
+                ), effect, ""); // Deliberately no window-minimize block.
+                let client = f.add_client();
+                let (surface, id) = window(&mut f, client, [u32::MAX, 0, 0]);
+                f.niri_complete_animations();
+                set_time(f.niri(), Duration::ZERO);
+                let output = f.niri_output(1);
+                let size = output_size(&output);
+                let loc = match edge {
+                    DockEdge::Left => (8., size.h - 100.),
+                    DockEdge::Right => (size.w - 48., 100.),
+                    DockEdge::Top => (100., 8.),
+                    DockEdge::Bottom => (size.w - 150., size.h - 48.),
+                };
+                let owner = Rc::new(());
+                let win = f.niri().find_window_by_id(id).unwrap();
+                f.niri().layout.set_window_animation_targets(
+                    &owner,
+                    vec![AnimationTarget {
+                        id: win.clone(),
+                        output: output.clone(),
+                        rect: Rectangle::new(loc.into(), (40., 40.).into()),
+                        edge,
+                        layer: None,
+                    }],
+                );
+                assert!(f.niri_state().minimize_window(Some(id)));
+                let mut previous = pixels(&mut f, &output, RenderTarget::Output);
+                for quarter in 1..=3 {
+                    set_time(f.niri(), Duration::from_micros(duration * 250 * quarter));
+                    f.niri().advance_animations();
+                    assert_eq!(elements(&mut f, &output).len(), 1);
+                    let frame = pixels(&mut f, &output, RenderTarget::Output);
+                    assert_ne!(frame, previous, "{effect} {edge:?} at {quarter}/4 elapsed");
+                    previous = frame;
+                }
+                set_time(f.niri(), Duration::from_millis(duration - 1));
+                f.niri().advance_animations();
+                assert_eq!(elements(&mut f, &output).len(), 1);
+                set_time(f.niri(), Duration::from_millis(duration + 1));
+                f.niri().advance_animations();
+                assert!(elements(&mut f, &output).is_empty());
+                assert_eq!(red_pixels(&mut f, &output, RenderTarget::Output), 0);
+                assert!(f.niri_state().restore_window(Some(id), None, true));
+                // Change the real client after the restore snapshot: it must stay hidden
+                // until handoff, then the new buffer must replace the old snapshot.
+                let w = f.client(client).window(&surface);
+                let green = w
+                    .spbm
+                    .create_u32_rgba_buffer(0, u32::MAX, 0, u32::MAX, &w.qh, ());
+                w.surface.attach(Some(&green), 0, 0);
+                w.commit();
+                f.double_roundtrip(client);
+                let green_pixels = |frame: &[u8]| {
+                    frame
+                        .chunks_exact(4)
+                        .filter(|p| p[1] > 180 && p[0] < 80 && p[2] < 80)
+                        .count()
+                };
+                for quarter in 1..=3 {
+                    set_time(
+                        f.niri(),
+                        Duration::from_micros((duration + 1) * 1000 + duration * 250 * quarter),
+                    );
+                    f.niri().advance_animations();
+                    assert_eq!(elements(&mut f, &output).len(), 1);
+                    assert_eq!(
+                        green_pixels(&pixels(&mut f, &output, RenderTarget::Output)),
+                        0
+                    );
+                }
+                set_time(f.niri(), Duration::from_millis(2 * duration + 2));
+                f.niri().advance_animations();
+                assert!(elements(&mut f, &output).is_empty());
+                assert!(green_pixels(&pixels(&mut f, &output, RenderTarget::Output)) > 10000);
+                assert_eq!(f.niri().find_window_by_id(id).unwrap(), win);
+                // Rapid reversal and output reconfiguration must reveal the live tile.
+                assert!(f.niri_state().minimize_window(Some(id)));
+                assert!(f.niri_state().restore_window(Some(id), None, true));
+                assert_eq!(elements(&mut f, &output).len(), 1);
+                output.change_current_state(None, Some(Transform::_180), None, None);
+                f.niri().advance_animations();
+                assert!(elements(&mut f, &output).is_empty());
+                assert!(green_pixels(&pixels(&mut f, &output, RenderTarget::Output)) > 10000);
+            }
+        }
+    }
+}
+
+#[test]
+fn genie_preset_keeps_global_slowdown_and_off() {
+    use crate::animation::{Animation, Clock};
+    let config =
+        Config::parse_mem("animations { window-minimize-effect \"genie\"; slowdown 2.0; }\n")
+            .unwrap();
+    let mut clock = Clock::with_time(Duration::ZERO);
+    clock.set_rate(1. / config.animations.slowdown);
+    let anim = Animation::new(
+        clock.clone(),
+        0.,
+        1.,
+        0.,
+        config.animations.window_minimize().0,
+    );
+    for (ms, expected) in [(275, 0.25), (550, 0.5), (825, 0.75), (1100, 1.)] {
+        clock.set_unadjusted(Duration::from_millis(ms));
+        assert!((anim.clamped_value() - expected).abs() < 1e-6);
+    }
+    assert!(anim.is_done());
+    clock.set_complete_instantly(true);
+    let anim = Animation::new(
+        clock.clone(),
+        0.,
+        1.,
+        0.,
+        config.animations.window_minimize().0,
+    );
+    assert!(anim.is_done());
+}
+
+#[test]
+fn egl_genie_fallback_keeps_scale_opacity() {
+    let capture = |effect| {
+        let mut f = setup_with_timing(
+            "window-rule { open-floating true; }",
+            effect,
+            "window-minimize { duration-ms 550; curve \"linear\"; }",
+        );
+        let client = f.add_client();
+        let (_, id) = window(&mut f, client, [u32::MAX, 0, 0]);
+        f.niri_complete_animations();
+        set_time(f.niri(), Duration::ZERO);
+        let output = f.niri_output(1);
+        let owner = Rc::new(());
+        let win = f.niri().find_window_by_id(id).unwrap();
+        f.niri().layout.set_window_animation_targets(
+            &owner,
+            vec![AnimationTarget {
+                id: win,
+                output: output.clone(),
+                // Behind the floating window for a bottom-edge hint: Genie falls back.
+                rect: Rectangle::new((500., 8.).into(), (40., 40.).into()),
+                edge: DockEdge::Bottom,
+                layer: None,
+            }],
+        );
+        let mut frames = Vec::new();
+        for base in [0, 551] {
+            if base == 0 {
+                f.niri_state().minimize_window(Some(id));
+            } else {
+                assert!(f.niri_state().restore_window(Some(id), None, true));
+            }
+            for ms in [0, 10, 50, 275, 510, 549, 551] {
+                set_time(f.niri(), Duration::from_millis(base + ms));
+                f.niri().advance_animations();
+                frames.push(pixels(&mut f, &output, RenderTarget::Output));
+            }
+        }
+        frames
+    };
+    assert!(capture("genie") == capture("scale"));
+}
+
+#[test]
+fn egl_genie_feeds_content_through_a_stationary_neck() {
+    for edge in [
+        DockEdge::Bottom,
+        DockEdge::Top,
+        DockEdge::Right,
+        DockEdge::Left,
+    ] {
+        let mut f = setup_with_timing("window-rule { open-floating true; }", "genie", "");
+        let client = f.add_client();
+        let (surface, id) = window(&mut f, client, [u32::MAX, 0, 0]);
+        let (far, near, target, mouth, section) = match edge {
+            DockEdge::Bottom => ((110, 20), (110, 140), (500., 552.), 572., 532),
+            DockEdge::Top => ((110, 140), (110, 20), (120., 8.), -28., -68),
+            DockEdge::Right => ((20, 80), (200, 80), (752., 120.), 772., 732),
+            DockEdge::Left => ((200, 80), (20, 80), (8., 440.), -28., -68),
+        };
+        stamp(&mut f, client, &surface, far.0, far.1, [u32::MAX; 3]);
+        stamp(&mut f, client, &surface, near.0, near.1, [0, 0, u32::MAX]);
+        f.niri_complete_animations();
+        set_time(f.niri(), Duration::ZERO);
+        let output = f.niri_output(1);
+        let owner = Rc::new(());
+        let win = f.niri().find_window_by_id(id).unwrap();
+        f.niri().layout.set_window_animation_targets(
+            &owner,
+            vec![AnimationTarget {
+                id: win,
+                output: output.clone(),
+                rect: Rectangle::new(target.into(), (40., 40.).into()),
+                edge,
+                layer: None,
+            }],
+        );
+        f.niri_state().minimize_window(Some(id));
+        let axis = |i: usize| match edge {
+            DockEdge::Bottom => (i / 800) as i32,
+            DockEdge::Top => -(i as i32 / 800),
+            DockEdge::Right => (i % 800) as i32,
+            DockEdge::Left => -(i as i32 % 800),
+        };
+        let mut neck = None;
+        for ms in [330, 385, 440] {
+            // 60%, 70%, 80% of the real default duration.
+            set_time(f.niri(), Duration::from_millis(ms));
+            f.niri().advance_animations();
+            let frame = pixels(&mut f, &output, RenderTarget::Output);
+            let colored = |p: &[u8]| p[0] > 180 || p[2] > 180;
+            assert!(frame
+                .chunks_exact(4)
+                .enumerate()
+                .all(|(i, p)| !colored(p) || f64::from(axis(i)) <= mouth + 1.));
+            if ms < 440 {
+                let slice: Vec<_> = frame
+                    .chunks_exact(4)
+                    .enumerate()
+                    .filter(|(i, _)| axis(*i) == section)
+                    .map(|(_, p)| colored(p))
+                    .collect();
+                assert!(slice.iter().any(|v| *v));
+                let bounds = (
+                    slice.iter().position(|v| *v),
+                    slice.iter().rposition(|v| *v),
+                );
+                if let Some(previous) = neck {
+                    assert_eq!(bounds, previous, "moving neck: {edge:?}");
+                } else {
+                    neck = Some(bounds);
+                }
+            } else {
+                assert!(
+                    frame
+                        .chunks_exact(4)
+                        .any(|p| p[0] > 220 && p[1] > 220 && p[2] > 220),
+                    "trailing content lost: {edge:?}"
+                );
+                assert!(
+                    !frame
+                        .chunks_exact(4)
+                        .any(|p| p[2] > 180 && p[0] < 80 && p[1] < 80),
+                    "leading content not absorbed: {edge:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Larger, patterned real client buffers make the funnel and content flow visible.
+#[test]
+#[ignore = "set NIRI_TEST_ANIMATION_FRAMES to export a large-window sequence"]
+fn egl_export_genie_funnel_sequence() {
+    assert!(std::env::var_os("NIRI_TEST_ANIMATION_FRAMES").is_some());
+    let mut f = setup_with_timing("window-rule { open-floating true; }", "genie", "");
+    let client = f.add_client();
+    let (surface, id) = window(&mut f, client, [0x20202020, 0x70707070, 0xd0d0d0d0]);
+    let w = f.client(client).window(&surface);
+    w.set_size(560, 380);
+    w.ack_last_and_commit();
+    f.double_roundtrip(client);
+    for y in (20..360).step_by(40) {
+        for x in (20..540).step_by(40) {
+            stamp(
+                &mut f,
+                client,
+                &surface,
+                x,
+                y,
+                if y < 60 {
+                    [u32::MAX; 3]
+                } else if x < 100 {
+                    [0x99999999, 0xcccccccc, u32::MAX]
+                } else {
+                    [0xdddddddd, 0xeeeeeeee, u32::MAX]
+                },
+            );
+        }
+    }
+    f.niri_complete_animations();
+    set_time(f.niri(), Duration::ZERO);
+    let output = f.niri_output(1);
+    let owner = Rc::new(());
+    let win = f.niri().find_window_by_id(id).unwrap();
+    f.niri().layout.move_floating_window(
+        Some(&win),
+        niri_ipc::PositionChange::SetFixed(120.),
+        niri_ipc::PositionChange::SetFixed(100.),
+        false,
+    );
+    assert_eq!(
+        tile_rect(&mut f, id),
+        Rectangle::new((120., 100.).into(), (560., 380.).into())
+    );
+    f.niri().layout.set_window_animation_targets(
+        &owner,
+        vec![AnimationTarget {
+            id: win,
+            output: output.clone(),
+            rect: Rectangle::new((380., 552.).into(), (40., 40.).into()),
+            edge: DockEdge::Bottom,
+            layer: None,
+        }],
+    );
+    for phase in ["minimize", "restore"] {
+        let base = if phase == "minimize" {
+            f.niri_state().minimize_window(Some(id));
+            0
+        } else {
+            assert!(f.niri_state().restore_window(Some(id), None, true));
+            650
+        };
+        for ms in (0..=650).step_by(10) {
+            set_time(f.niri(), Duration::from_millis(base + ms));
+            f.niri().advance_animations();
+            save_frame(
+                &format!("large-{phase}-{:04}", ms / 10),
+                &pixels(&mut f, &output, RenderTarget::Output),
+            );
+        }
+        assert!(elements(&mut f, &output).is_empty());
+    }
+}
+
+#[test]
+fn egl_genie_first_frame_preserves_texture_padding_when_overlapping_dock() {
+    for edge in [
+        DockEdge::Bottom,
+        DockEdge::Top,
+        DockEdge::Right,
+        DockEdge::Left,
+    ] {
+        let mut f = setup_with_timing("window-rule { open-floating true; }", "genie", "");
+        let client = f.add_client();
+        let (surface, id) = window(&mut f, client, [u32::MAX, 0, 0]);
+        let w = f.client(client).window(&surface);
+        w.set_size(760, 560);
+        w.xdg_surface.set_window_geometry(0, 0, 760, 560);
+        w.ack_last_and_commit();
+        f.double_roundtrip(client);
+        // Subsurfaces extend beyond the main geometry, just as snapshot padding can.
+        stamp(&mut f, client, &surface, -12, -12, [u32::MAX; 3]);
+        stamp(&mut f, client, &surface, 752, 552, [u32::MAX; 3]);
+        let win = f.niri().find_window_by_id(id).unwrap();
+        f.niri().layout.move_floating_window(
+            Some(&win),
+            niri_ipc::PositionChange::SetFixed(20.),
+            niri_ipc::PositionChange::SetFixed(20.),
+            false,
+        );
+        f.niri_complete_animations();
+        set_time(f.niri(), Duration::ZERO);
+        let output = f.niri_output(1);
+        let target = match edge {
+            DockEdge::Bottom => (380., 552.),
+            DockEdge::Top => (380., 8.),
+            DockEdge::Right => (752., 240.),
+            DockEdge::Left => (8., 240.),
+        };
+        let owner = Rc::new(());
+        f.niri().layout.set_window_animation_targets(
+            &owner,
+            vec![AnimationTarget {
+                id: win,
+                output: output.clone(),
+                rect: Rectangle::new(target.into(), (40., 40.).into()),
+                edge,
+                layer: None,
+            }],
+        );
+        let before = pixels(&mut f, &output, RenderTarget::Output);
+        let white = |p: &[u8]| p[0] > 220 && p[1] > 220 && p[2] > 220;
+        assert!(white(&before[(10 * 800 + 10) * 4..][..4]));
+        assert!(white(&before[(590 * 800 + 790) * 4..][..4]));
+        f.niri_state().minimize_window(Some(id));
+        let first = pixels(&mut f, &output, RenderTarget::Output);
+        save_frame(&format!("overlap-{edge:?}-before"), &before);
+        save_frame(&format!("overlap-{edge:?}-first"), &first);
+        assert!(
+            before
+                .chunks_exact(4)
+                .map(|p| (is_red(p), white(p)))
+                .eq(first.chunks_exact(4).map(|p| (is_red(p), white(p)))),
+            "{edge:?}"
+        );
     }
 }
