@@ -885,7 +885,7 @@ fn genie_preset_keeps_global_slowdown_and_off() {
         0.,
         1.,
         0.,
-        config.animations.window_minimize().0,
+        config.animations.window_minimize.0,
     );
     for (ms, expected) in [(275, 0.25), (550, 0.5), (825, 0.75), (1100, 1.)] {
         clock.set_unadjusted(Duration::from_millis(ms));
@@ -898,7 +898,7 @@ fn genie_preset_keeps_global_slowdown_and_off() {
         0.,
         1.,
         0.,
-        config.animations.window_minimize().0,
+        config.animations.window_minimize.0,
     );
     assert!(anim.is_done());
 }
