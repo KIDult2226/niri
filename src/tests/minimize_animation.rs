@@ -1202,7 +1202,11 @@ fn egl_genie_scaled_output_keeps_snapshot_in_logical_coordinates() {
                     count += 1;
                 }
             }
-            assert!(count > 0);
+            assert!(
+                count > 0,
+                "scale {scale}: no red pixels in {} bytes (width {width})",
+                frame.len()
+            );
             bounds
         };
         let size = output_size(&output);
