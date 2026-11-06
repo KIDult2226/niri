@@ -442,7 +442,7 @@ impl<W: LayoutElement> Layout<W> {
             0.,
             1.,
             0.,
-            self.options.animations.window_minimize.0,
+            self.options.animations.window_minimize().0,
         );
         if anim.is_done() || snapshot.size.w <= 0. || snapshot.size.h <= 0. {
             return None;
