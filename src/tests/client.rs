@@ -725,22 +725,15 @@ impl Dispatch<WlRegistry, ()> for State {
                         Some(registry.bind(name, min(version, 3), qh, ()));
                 } else if interface == ExtSessionLockManagerV1::interface().name {
                     state.session_lock_manager = Some(registry.bind(name, 1, qh, ()));
-                } else if interface == WlSeat::interface().name {
-                    state.seat = Some(registry.bind(
-                        name,
-                        min(version, WlSeat::interface().version),
-                        qh,
-                        (),
-                    ));
                 } else if interface == WlOutput::interface().name {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
                     state.outputs.insert(output, String::new());
                 } else if interface == WlSeat::interface().name {
                     let version = min(version, WlSeat::interface().version);
-                    state
-                        .seats
-                        .insert(registry.bind(name, version, qh, ()), Seat::default());
+                    let seat: WlSeat = registry.bind(name, version, qh, ());
+                    state.seat = Some(seat.clone());
+                    state.seats.insert(seat, Seat::default());
                 } else if interface == ZwpKeyboardShortcutsInhibitManagerV1::interface().name {
                     let version = min(
                         version,
