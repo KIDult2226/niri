@@ -53,7 +53,6 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
-use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
 use crate::utils::id::IdCounter;
@@ -1154,8 +1153,6 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
         }
     }
 }
-
-wayland_client::delegate_noop!(State: ignore WlSeat);
 
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(
