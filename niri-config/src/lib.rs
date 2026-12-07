@@ -49,7 +49,7 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::Gestures;
+pub use crate::gestures::{Gestures, HorizontalSwipe, ShowTouchPoints, TouchscreenSwipe};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -646,6 +646,70 @@ mod tests {
         assert_eq!(config.input.keyboard.repeat_rate, 25);
     }
 
+    #[test]
+    fn gestures_debug_log() {
+        let parsed = do_parse(
+            r#"
+            gestures {
+                debug-log
+            }
+            "#,
+        );
+        assert!(parsed.gestures.debug_log);
+
+        // Off by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.debug_log);
+    }
+
+    #[test]
+    fn gestures_edge_and_corner_swipe_actions() {
+        use crate::binds::Action;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                    left { focus-column-left; }
+                }
+                touchscreen-corner-swipe {
+                    top-left { focus-column-right; }
+                    bottom-right { spawn "foo" "bar"; }
+                }
+            }
+            "#,
+        );
+        let gestures = &parsed.gestures;
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.left,
+            Some(Action::FocusColumnLeft)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.top_left,
+            Some(Action::FocusColumnRight)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.bottom_right,
+            Some(Action::Spawn(vec!["foo".to_string(), "bar".to_string()]))
+        );
+
+        // Unbound zones stay None; the other node stays entirely unbound.
+        assert_eq!(gestures.touchscreen_edge_swipe.top, None);
+        assert_eq!(gestures.touchscreen_edge_swipe.right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.top_right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.bottom_left, None);
+
+        // Both nodes are inert by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
+        assert!(!parsed.gestures.touchscreen_corner_swipe.any_bound());
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -1146,6 +1210,87 @@ mod tests {
     }
 
     #[test]
+    fn gestures_horizontal_swipe_mode() {
+        use crate::HorizontalSwipe;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::ResizeColumn
+        );
+
+        // Default: horizontal swipes move the view.
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::MoveView
+        );
+    }
+
+    #[test]
+    fn gestures_touchscreen_swipe_fingers() {
+        use crate::binds::Action;
+
+        // Default is 3.
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(parsed.gestures.touchscreen_swipe.fingers, 3);
+
+        // 4 is accepted, and the second-tier nodes keep parsing with it.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 4
+                    tap { focus-column-left; }
+                    tap-more { toggle-overview; }
+                    swipe-more-down { close-window; }
+                    swipe-more-left { focus-column-left; }
+                    swipe-more-right { focus-column-right; }
+                }
+            }
+            "#,
+        );
+        let swipe = &parsed.gestures.touchscreen_swipe;
+        assert_eq!(swipe.fingers, 4);
+        assert_eq!(swipe.tap, Some(Action::FocusColumnLeft));
+        assert_eq!(swipe.tap_more, Some(Action::ToggleOverview));
+        assert_eq!(swipe.swipe_more_down, Some(Action::CloseWindow));
+        assert_eq!(swipe.swipe_more_up, None);
+        assert_eq!(swipe.swipe_more_left, Some(Action::FocusColumnLeft));
+        assert_eq!(swipe.swipe_more_right, Some(Action::FocusColumnRight));
+
+        // Anything outside 3..=4 is a hard parse error.
+        for text in [
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 2
+                }
+            }
+            "#,
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 5
+                }
+            }
+            "#,
+        ] {
+            let err = Config::parse_mem(text).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("fingers must be 3 or 4"), "{msg}");
+        }
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -1362,6 +1507,17 @@ mod tests {
                     trigger-width 10
                     max-speed 50
                 }
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
+                }
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                }
+                touchscreen-corner-swipe {
+                    bottom-right { spawn-sh "foo"; }
+                }
+                show-touch-points "gestures"
+                debug-log
             }
 
             environment {
@@ -2190,6 +2346,45 @@ mod tests {
                     bottom_left: false,
                     bottom_right: false,
                 },
+                touchscreen_swipe: TouchscreenSwipe {
+                    off: false,
+                    fingers: 3,
+                    horizontal_swipe: ResizeColumn,
+                    tap: Some(
+                        MaximizeColumn,
+                    ),
+                    tap_more: None,
+                    swipe_more_down: None,
+                    swipe_more_up: None,
+                    swipe_more_left: None,
+                    swipe_more_right: None,
+                    hold: TouchscreenSwipeHold {
+                        left: None,
+                        right: None,
+                        up: None,
+                        down: None,
+                    },
+                },
+                touchscreen_edge_swipe: TouchscreenEdgeSwipe {
+                    bottom: Some(
+                        ToggleOverview,
+                    ),
+                    top: None,
+                    left: None,
+                    right: None,
+                },
+                touchscreen_corner_swipe: TouchscreenCornerSwipe {
+                    top_left: None,
+                    top_right: None,
+                    bottom_left: None,
+                    bottom_right: Some(
+                        SpawnSh(
+                            "foo",
+                        ),
+                    ),
+                },
+                show_touch_points: Gestures,
+                debug_log: true,
             },
             overview: Overview {
                 zoom: 0.5,

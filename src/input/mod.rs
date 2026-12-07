@@ -8,7 +8,7 @@ use calloop::RegistrationToken;
 use input::event::gesture::GestureEventCoordinates as _;
 use niri_config::{
     Action, Bind, Binds, BoundAction, Config, Key, ModKey, Modifiers, MruDirection, MruFilter,
-    MruScope, SwitchBinds, Trigger, WorkspaceReference,
+    MruScope, ShowTouchPoints, SwitchBinds, Trigger, WorkspaceReference,
 };
 use niri_ipc::LayoutSwitchTarget;
 use smithay::backend::input::{
@@ -32,7 +32,8 @@ use smithay::input::pointer::{
 use smithay::input::tablet::tool::GrabStartData as TabletToolGrabStartData;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
 use smithay::input::touch::{
-    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent, UpEvent,
+    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent, TouchDownGrab,
+    UpEvent,
 };
 use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
@@ -43,7 +44,10 @@ use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
+use touch_edge_swipe::{EdgeSwipeGrab, SwipeZone};
 use touch_overview_grab::TouchOverviewGrab;
+use touch_swipe_grab::TouchSwipeGrab;
+use touch_swipe_tracker::{GestureEvent, SwipeDirection};
 
 use self::move_grab::MoveGrab;
 use self::pick_color_grab::PickColorGrab;
@@ -74,7 +78,10 @@ pub mod scroll_swipe_gesture;
 pub mod scroll_tracker;
 pub mod spatial_movement_grab;
 pub mod swipe_tracker;
+pub mod touch_edge_swipe;
 pub mod touch_overview_grab;
+pub mod touch_swipe_grab;
+pub mod touch_swipe_tracker;
 
 use backend_ext::{NiriInputBackend as InputBackend, NiriInputDevice as _};
 
@@ -329,8 +336,52 @@ impl State {
                 tablet_seat.clear_tools();
             }
         }
-        if device.has_capability(DeviceCapability::Touch) && self.niri.touch.is_empty() {
-            self.niri.seat.remove_touch();
+        if device.has_capability(DeviceCapability::Touch) {
+            // The device can vanish mid-gesture (e.g. a USB touchscreen
+            // crash-looping and re-enumerating). No lifts or cancels will
+            // ever arrive for its slots, so without this the gesture state
+            // wedges for the rest of the session: touch_input_suspended
+            // never clears (every touch of the re-enumerated device is
+            // swallowed), a gesture grab stays installed on the touch
+            // handle, and touches already delivered to clients stay stuck
+            // (apps then ignore taps and clicks until restarted). End what
+            // the client sees with synthetic lifts, drop any grabs, and
+            // reset the trackers. Must run before the seat touch removal
+            // below, which destroys the handle.
+            if let Some(handle) = self.niri.seat.get_touch() {
+                // While one of our grabs is active nothing is client-visible;
+                // handle.cancel() below releases the grab instead (same
+                // reasoning as on_touch_cancel).
+                if !handle.is_grabbed() {
+                    let time = InputTime::now();
+                    for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        handle.up(
+                            self,
+                            &UpEvent {
+                                slot,
+                                serial,
+                                time,
+                            },
+                        );
+                    }
+                    handle.frame(self);
+                }
+                handle.cancel(self);
+            }
+            self.niri.touch_swipe_tracker.reset();
+            self.niri.touch_edge_swipe_tracker.reset();
+            self.niri.touch_input_suspended = false;
+            if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+                && !self.niri.touch_points.is_empty()
+            {
+                self.niri.touch_points.cancel();
+                self.niri.queue_redraw_all();
+            }
+
+            if self.niri.touch.is_empty() {
+                self.niri.seat.remove_touch();
+            }
         }
     }
 
@@ -4802,6 +4853,14 @@ impl State {
         self.compute_absolute_location(evt, self.niri.output_for_touch())
     }
 
+    /// Refresh the touch tracker's debug flag from the live config
+    /// (`gestures { debug-log }`). Called on every touch event so toggling
+    /// the option takes effect without a re-login.
+    fn sync_touch_debug_log(&mut self) {
+        let debug_log = self.niri.config.borrow().gestures.debug_log;
+        self.niri.touch_swipe_tracker.set_debug_log(debug_log);
+    }
+
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -4812,6 +4871,124 @@ impl State {
         let slot = evt.slot();
 
         self.niri.cancel_interrupted_release_binds();
+
+        self.sync_touch_debug_log();
+
+        // Touch point visualization (pure observer; never consumes events).
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off {
+            let min_fingers =
+                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
+            self.niri.touch_points.down(slot, pos, min_fingers);
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let output = output.clone();
+                self.niri.queue_redraw(&output);
+            }
+        }
+
+        // Always feed touchscreen swipe gesture tracker — we need to track all
+        // fingers even when smithay has an implicit touch grab on the surface.
+        self.niri
+            .touch_swipe_tracker
+            .touch_down(slot, pos, Duration::from_micros(evt.time().micros()));
+
+        // Gesture ownership: once enough fingers for a touchscreen gesture are
+        // down, the compositor owns the whole sequence until the last finger
+        // lifts. Clients have already seen the earlier fingers — cancel those
+        // touches so apps abort any pinch/drag they started — and stop
+        // delivering new ones. This keeps e.g. a browser's pinch-zoom from
+        // reacting to the start of a 3-finger swipe, or a terminal from
+        // drag-selecting under a hold-swipe.
+        let gestures_enabled =
+            !self.niri.config.borrow().gestures.touchscreen_swipe.off;
+        // Smithay installs an implicit TouchDownGrab on every delivered
+        // touch-down (it keeps the touch focused on the grabbed surface until
+        // all points release), so `is_grabbed()` is true whenever the first
+        // fingers of a gesture landed on an app window — the common case.
+        // That implicit grab does not own the stream the way our grabs do:
+        // treat it as "no grab" here. Without this, the ownership latch
+        // could never fire over app surfaces: every finger of the gesture
+        // streamed to the client, and their lifts then died inside the
+        // gesture grab — stuck touches in apps (browsers pinch-zoomed from a
+        // single finger after any 3-finger swipe).
+        let no_real_grab = !handle.is_grabbed()
+            || handle
+                .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
+                .unwrap_or(false);
+        if gestures_enabled
+            && !self.niri.touch_input_suspended
+            && no_real_grab
+            && (self.niri.touch_swipe_tracker.is_recognizing()
+                || self.niri.touch_swipe_tracker.is_active())
+        {
+            debug!("touch: multi-finger gesture owns the touch stream");
+            if self.niri.config.borrow().gestures.debug_log {
+                info!(
+                    "gesture-debug: gesture owns the touch stream (client touches cancelled)"
+                );
+            }
+            // Drop the implicit grab if any: the synthetic lifts below end
+            // the touches the client already saw, and suspension takes over
+            // delivery from here.
+            handle.unset_grab(self);
+            self.niri.touch_input_suspended = true;
+            // End the touches the client already sees (the first fingers
+            // that landed) with synthetic lift events — a clean, universal
+            // end for in-progress app gestures such as pinch-zoom and text
+            // selection. TouchHandle::cancel() cannot be used here: smithay
+            // skips slots whose events were already frame-flushed, so it
+            // would send nothing.
+            for tracked_slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                let serial = SERIAL_COUNTER.next_serial();
+                handle.up(
+                    self,
+                    &UpEvent {
+                        slot: tracked_slot,
+                        serial,
+                        time: evt.time(),
+                    },
+                );
+            }
+            handle.frame(self);
+            self.niri.touch_edge_swipe_tracker.reset();
+        }
+
+        if self.niri.touch_input_suspended {
+            // The gesture owns this sequence: swallow delivery to surfaces.
+            self.niri.pointer_visibility = PointerVisibility::Disabled;
+            return;
+        }
+
+        // Feed the edge/corner swipe tracker (e.g. launcher gesture).
+        let edge_swipe_bound = {
+            let gestures = &self.niri.config.borrow().gestures;
+            gestures.touchscreen_edge_swipe.any_bound()
+                || gestures.touchscreen_corner_swipe.any_bound()
+        };
+        if edge_swipe_bound
+            && !self.niri.screenshot_ui.is_open()
+            && !self.niri.window_mru_ui.is_open()
+        {
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let geom = self
+                    .niri
+                    .global_space
+                    .output_geometry(output)
+                    .unwrap()
+                    .to_f64();
+                let zone = self
+                    .niri
+                    .touch_edge_swipe_tracker
+                    .touch_down(slot, pos, geom);
+                if self.niri.config.borrow().gestures.debug_log {
+                    info!(
+                        "gesture-debug: edge-swipe candidate down slot={} pos=({:.0},{:.0}) zone={zone:?}",
+                        i32::from(slot),
+                        pos.x,
+                        pos.y,
+                    );
+                }
+            }
+        }
 
         let serial = SERIAL_COUNTER.next_serial();
 
@@ -4938,23 +5115,98 @@ impl State {
         };
         let slot = evt.slot();
 
-        if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
-            if capture {
-                self.confirm_screenshot(true);
-            } else {
-                self.niri.queue_redraw_all();
+        self.sync_touch_debug_log();
+
+        // Touch point visualization: the dot remembers its position, so the
+        // (positionless) up event just starts its fade-out.
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            self.niri.touch_points.up(slot);
+            self.niri.queue_redraw_all();
+        }
+
+        // Always feed touchscreen swipe gesture tracker; run the tap action on a
+        // quick multi-finger tap.
+        let timestamp = Duration::from_micros(evt.time().micros());
+        if let Some(GestureEvent::Tap { fingers, .. }) =
+            self.niri.touch_swipe_tracker.touch_up(slot, timestamp)
+        {
+            let touchscreen_swipe = self
+                .niri
+                .config
+                .borrow()
+                .gestures
+                .touchscreen_swipe
+                .clone();
+            let dominated = self.niri.screenshot_ui.is_open()
+                || self.niri.window_mru_ui.is_open()
+                || self.niri.layout.is_overview_open();
+            if !touchscreen_swipe.off && !dominated {
+                let fingers_cfg = usize::from(touchscreen_swipe.fingers);
+                // Taps with one finger more than `fingers` get their own
+                // action when configured.
+                let action = if fingers > fingers_cfg {
+                    touchscreen_swipe
+                        .tap_more
+                        .clone()
+                        .or(touchscreen_swipe.tap.clone())
+                } else {
+                    touchscreen_swipe.tap.clone()
+                };
+                if self.niri.config.borrow().gestures.debug_log {
+                    info!(
+                        "gesture-debug: tap dispatch: fingers={} action={:?}",
+                        fingers, action
+                    );
+                }
+                if let Some(action) = action {
+                    self.do_action(action, false, evt.time());
+                }
             }
         }
 
-        let serial = SERIAL_COUNTER.next_serial();
-        handle.up(
-            self,
-            &UpEvent {
-                slot,
-                serial,
-                time: evt.time(),
-            },
-        )
+        // Bottom-edge swipe tracker.
+        self.niri.touch_edge_swipe_tracker.touch_up(slot);
+
+        // The last finger lifted: the gesture no longer owns the touch
+        // stream, resume normal client delivery.
+        if self.niri.touch_input_suspended && self.niri.touch_swipe_tracker.is_idle() {
+            debug!("touch: multi-finger gesture ended, resuming client input");
+            self.niri.touch_input_suspended = false;
+        }
+
+        if !self.niri.touch_input_suspended {
+            if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
+                if capture {
+                    self.confirm_screenshot(true);
+                } else {
+                    self.niri.queue_redraw_all();
+                }
+            }
+
+            let serial = SERIAL_COUNTER.next_serial();
+            handle.up(
+                self,
+                &UpEvent {
+                    slot,
+                    serial,
+                    time: evt.time(),
+                },
+            );
+        }
+
+        // Run a deferred discrete-gesture action now that all grab callbacks
+        // (and the seat's touch lock) have returned.
+        if let Some(action) = self.niri.pending_touch_action.take() {
+            if self.niri.config.borrow().gestures.debug_log {
+                info!(
+                    "gesture-debug: discrete gesture completed, action={:?}",
+                    action
+                );
+            }
+            self.do_action(action, false, evt.time());
+        }
     }
     fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
@@ -4964,6 +5216,306 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        self.sync_touch_debug_log();
+
+        // Touch point visualization (pure observer; never consumes events).
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            let min_fingers =
+                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
+            self.niri.touch_points.motion(slot, pos, min_fingers);
+            if let Some((output, _)) = self.niri.output_under(pos) {
+                let output = output.clone();
+                self.niri.queue_redraw(&output);
+            }
+        }
+
+        // Always feed touchscreen swipe gesture tracker — even during smithay's
+        // implicit surface touch grab, we need all finger positions to detect
+        // 3-finger swipe gestures.
+        {
+            let timestamp = Duration::from_micros(evt.time().micros());
+            if let Some(gesture_ev) = self
+                .niri
+                .touch_swipe_tracker
+                .touch_motion(slot, pos, timestamp)
+            {
+                // A HoldSwipe is a threshold crossing after the fingers
+                // lingered still for a moment. When the dominant direction
+                // has a `hold` binding it runs as a discrete action; without
+                // one it falls through to the animated gesture below.
+                let is_hold = matches!(gesture_ev, GestureEvent::HoldSwipe { .. });
+                if let GestureEvent::Begin {
+                    direction,
+                    delta_x,
+                    delta_y,
+                    fingers,
+                    timestamp: ts,
+                }
+                | GestureEvent::HoldSwipe {
+                    direction,
+                    delta_x,
+                    delta_y,
+                    fingers,
+                    timestamp: ts,
+                } = gesture_ev
+                {
+                    let ts_swipe_off = self.niri.config.borrow().gestures.touchscreen_swipe.off;
+                    if !ts_swipe_off {
+                        let dominated = self.niri.screenshot_ui.is_open()
+                            || self.niri.window_mru_ui.is_open()
+                            || self.niri.layout.is_overview_open();
+                        if !dominated {
+                            if let Some((output, _)) = self.niri.output_under(pos) {
+                                let output = output.clone();
+                                let touchscreen_swipe = self
+                                    .niri
+                                    .config
+                                    .borrow()
+                                    .gestures
+                                    .touchscreen_swipe
+                                    .clone();
+
+                                let fingers_cfg = usize::from(touchscreen_swipe.fingers);
+
+                                // Discrete actions: a held swipe resolves to its
+                                // `hold` direction binding; a quick swipe with
+                                // one finger more than `fingers` to the
+                                // swipe-more-* node of its direction.
+                                let discrete_action = if is_hold {
+                                    let hold = &touchscreen_swipe.hold;
+                                    match direction {
+                                        SwipeDirection::Horizontal => {
+                                            if delta_x < 0.0 {
+                                                hold.left.clone()
+                                            } else {
+                                                hold.right.clone()
+                                            }
+                                        }
+                                        SwipeDirection::Vertical => {
+                                            if delta_y < 0.0 {
+                                                hold.up.clone()
+                                            } else {
+                                                hold.down.clone()
+                                            }
+                                        }
+                                    }
+                                } else if fingers > fingers_cfg {
+                                    match direction {
+                                        SwipeDirection::Vertical => {
+                                            if delta_y > 0.0 {
+                                                touchscreen_swipe.swipe_more_down.clone()
+                                            } else {
+                                                touchscreen_swipe.swipe_more_up.clone()
+                                            }
+                                        }
+                                        SwipeDirection::Horizontal => {
+                                            if delta_x < 0.0 {
+                                                touchscreen_swipe.swipe_more_left.clone()
+                                            } else {
+                                                touchscreen_swipe.swipe_more_right.clone()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if self.niri.config.borrow().gestures.debug_log {
+                                    info!(
+                                        "gesture-debug: swipe dispatch: fingers={} hold={} direction={:?} discrete={:?}",
+                                        fingers, is_hold, direction, discrete_action
+                                    );
+                                }
+
+                                let debug_log_cfg =
+                                    self.niri.config.borrow().gestures.debug_log;
+                                let tracker = std::mem::replace(
+                                    &mut self.niri.touch_swipe_tracker,
+                                    crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
+                                        fingers_cfg, debug_log_cfg,
+                                    ),
+                                );
+                                let start_data = TouchGrabStartData {
+                                    focus: None,
+                                    slot,
+                                    location: pos,
+                                };
+
+                                // The gesture grab owns the stream from here and
+                                // does its own swallowing (passes null focus), so
+                                // input suspension is no longer needed.
+                                self.niri.touch_input_suspended = false;
+
+                                if let Some(action) = discrete_action {
+                                    let grab = TouchSwipeGrab::new_discrete(
+                                        start_data, output, tracker, action,
+                                    );
+                                    let serial = SERIAL_COUNTER.next_serial();
+                                    // Unset any existing implicit grab before setting ours.
+                                    handle.unset_grab(self);
+                                    handle.set_grab(self, grab, serial);
+                                    self.niri.touch_edge_swipe_tracker.reset();
+                                    return;
+                                }
+
+                                // Column-resize mode: a horizontal swipe drives a
+                                // live interactive resize of the focused window
+                                // instead of the animated view scroll.
+                                let resize_mode = direction == SwipeDirection::Horizontal
+                                    && touchscreen_swipe.horizontal_swipe
+                                        == niri_config::HorizontalSwipe::ResizeColumn;
+
+                                if resize_mode {
+                                    let window =
+                                        self.niri.layout.focus().map(|m| m.window.clone());
+                                    if let Some(window) = window {
+                                        if self.niri.layout.interactive_resize_begin(
+                                            window.clone(),
+                                            ResizeEdge::RIGHT,
+                                        ) {
+                                            if self.niri.config.borrow().gestures.debug_log {
+                                                info!(
+                                                    "gesture-debug: column resize begin (horizontal swipe)"
+                                                );
+                                            }
+                                            let grab = TouchSwipeGrab::new_column_resize(
+                                                start_data,
+                                                output.clone(),
+                                                tracker,
+                                                window.clone(),
+                                                delta_x,
+                                            );
+                                            let serial = SERIAL_COUNTER.next_serial();
+                                            // Unset any existing implicit grab before
+                                            // setting ours.
+                                            handle.unset_grab(self);
+                                            handle.set_grab(self, grab, serial);
+                                            self.niri.layout.interactive_resize_update(
+                                                &window,
+                                                Point::from((delta_x, 0.)),
+                                            );
+                                            self.niri.queue_redraw_all();
+                                            self.niri.touch_edge_swipe_tracker.reset();
+                                            return;
+                                        }
+                                    }
+                                    // Nothing to resize (no focused window or the
+                                    // layout refused): fall back to the animated
+                                    // view-offset gesture below.
+                                }
+
+                                let grab = TouchSwipeGrab::new(
+                                    start_data,
+                                    output.clone(),
+                                    tracker,
+                                    resize_mode,
+                                );
+                                let serial = SERIAL_COUNTER.next_serial();
+                                // Unset any existing implicit grab before setting ours.
+                                handle.unset_grab(self);
+                                handle.set_grab(self, grab, serial);
+
+                                match direction {
+                                    SwipeDirection::Horizontal => {
+                                        self.niri
+                                            .layout
+                                            .view_offset_gesture_begin(&output, None, false);
+                                        self.niri
+                                            .layout
+                                            .view_offset_gesture_update(-delta_x, ts, false);
+                                    }
+                                    SwipeDirection::Vertical => {
+                                        self.niri
+                                            .layout
+                                            .workspace_switch_gesture_begin(&output, false);
+                                        self.niri
+                                            .layout
+                                            .workspace_switch_gesture_update(-delta_y, ts, false);
+                                    }
+                                }
+                                self.niri.queue_redraw_all();
+                                self.niri.touch_edge_swipe_tracker.reset();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Edge/corner swipe (e.g. launcher gesture).
+        if !self.niri.touch_input_suspended {
+            if let Some(zone) = self.niri.touch_edge_swipe_tracker.touch_motion(slot, pos) {
+                let dominated =
+                    self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
+                if dominated {
+                    self.niri.touch_edge_swipe_tracker.reset();
+                } else {
+                    let action = touchscreen_edge_swipe_action(&self.niri.config.borrow(), zone);
+
+                    if let Some(action) = action {
+                        if self.niri.config.borrow().gestures.debug_log {
+                            info!(
+                                "gesture-debug: edge-swipe trigger zone={zone:?} action={action:?}"
+                            );
+                        }
+
+                        // do_action() cancels active touches, releasing any grabs;
+                        // run it before installing the swallow grab below.
+                        self.do_action(action, false, evt.time());
+
+                        // Swallow the rest of this gesture so surfaces under the finger
+                        // don't receive a stray drag. End the touch the client has
+                        // already seen with a synthetic lift first — the grab will
+                        // swallow the real one (TouchHandle::cancel is unreliable,
+                        // see the gesture-ownership handling in on_touch_down). The
+                        // lift needs its frame now too: the grab swallows every
+                        // later one, so the client would never process it.
+                        let up_serial = SERIAL_COUNTER.next_serial();
+                        handle.up(
+                            self,
+                            &UpEvent {
+                                slot,
+                                serial: up_serial,
+                                time: evt.time(),
+                            },
+                        );
+                        handle.frame(self);
+
+                        let start_data = TouchGrabStartData {
+                            focus: None,
+                            slot,
+                            location: pos,
+                        };
+                        let grab = EdgeSwipeGrab::new(start_data, slot);
+                        let serial = SERIAL_COUNTER.next_serial();
+                        handle.unset_grab(self);
+                        handle.set_grab(self, grab, serial);
+
+                        // We're using touch, hide the pointer.
+                        self.niri.pointer_visibility = PointerVisibility::Disabled;
+                        return;
+                    } else {
+                        // Unbound zone: no grab, no action. The tracker drops this
+                        // stroke and delivery continues below — the passive model
+                        // never consumed anything, so the surface just sees a
+                        // normal drag.
+                        if self.niri.config.borrow().gestures.debug_log {
+                            info!("gesture-debug: edge-swipe trigger zone={zone:?} unbound");
+                        }
+                        self.niri.touch_edge_swipe_tracker.reset();
+                    }
+                }
+            }
+        }
+
+        if self.niri.touch_input_suspended {
+            // The gesture owns this sequence: swallow delivery to surfaces.
+            return;
+        }
 
         if let Some(output) = self.niri.screenshot_ui.selection_output().cloned() {
             let geom = self.niri.global_space.output_geometry(&output).unwrap();
@@ -5007,6 +5559,39 @@ impl State {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
+
+        // TouchHandle::cancel() cannot be used to end the touches the client
+        // already sees: smithay skips slots whose events were frame-flushed
+        // (all of them, after any frame), so it would send nothing and the
+        // touches would stay stuck in the client — and after a hardware
+        // cancel no lifts will ever come for them. End them with synthetic
+        // lifts instead. (While one of our grabs is active nothing is
+        // client-visible; the handle.cancel() below releases the grab.)
+        if !handle.is_grabbed() {
+            let time = InputTime::now();
+            for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                let serial = SERIAL_COUNTER.next_serial();
+                handle.up(
+                    self,
+                    &UpEvent {
+                        slot,
+                        serial,
+                        time,
+                    },
+                );
+            }
+            handle.frame(self);
+        }
+
+        // Reset the pre-grab tracker so stale state doesn't carry over.
+        self.niri.touch_swipe_tracker.reset();
+        self.niri.touch_input_suspended = false;
+        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
+            && !self.niri.touch_points.is_empty()
+        {
+            self.niri.touch_points.cancel();
+            self.niri.queue_redraw_all();
+        }
         handle.cancel(self);
     }
 
@@ -5578,6 +6163,21 @@ fn should_record_release_bind(
     bind.has_release()
         && (!is_locked || bind_allowed_when_locked(bind, true))
         && (!is_in_screenshot || bind_allowed_during_screenshot(bind, true))
+}
+
+/// Action bound to a fired edge/corner swipe zone, if any.
+fn touchscreen_edge_swipe_action(config: &Config, zone: SwipeZone) -> Option<Action> {
+    let gestures = &config.gestures;
+    match zone {
+        SwipeZone::Bottom => gestures.touchscreen_edge_swipe.bottom.clone(),
+        SwipeZone::Top => gestures.touchscreen_edge_swipe.top.clone(),
+        SwipeZone::Left => gestures.touchscreen_edge_swipe.left.clone(),
+        SwipeZone::Right => gestures.touchscreen_edge_swipe.right.clone(),
+        SwipeZone::TopLeft => gestures.touchscreen_corner_swipe.top_left.clone(),
+        SwipeZone::TopRight => gestures.touchscreen_corner_swipe.top_right.clone(),
+        SwipeZone::BottomLeft => gestures.touchscreen_corner_swipe.bottom_left.clone(),
+        SwipeZone::BottomRight => gestures.touchscreen_corner_swipe.bottom_right.clone(),
+    }
 }
 
 fn allowed_during_screenshot(action: &Action) -> bool {
@@ -6629,4 +7229,40 @@ mod tests {
             false
         ));
     }
+    #[test]
+    fn edge_swipe_zone_action_lookup() {
+        let config = niri_config::Config::parse_mem(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                    left { focus-column-left; }
+                }
+                touchscreen-corner-swipe {
+                    top-left { focus-column-right; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            touchscreen_edge_swipe_action(&config, SwipeZone::Bottom),
+            Some(Action::ToggleOverview)
+        );
+        assert_eq!(
+            touchscreen_edge_swipe_action(&config, SwipeZone::Left),
+            Some(Action::FocusColumnLeft)
+        );
+        assert_eq!(
+            touchscreen_edge_swipe_action(&config, SwipeZone::TopLeft),
+            Some(Action::FocusColumnRight)
+        );
+        assert_eq!(touchscreen_edge_swipe_action(&config, SwipeZone::Top), None);
+        assert_eq!(
+            touchscreen_edge_swipe_action(&config, SwipeZone::BottomRight),
+            None
+        );
+    }
+
 }
