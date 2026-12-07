@@ -4891,67 +4891,6 @@ impl State {
             .touch_swipe_tracker
             .touch_down(slot, pos, Duration::from_micros(evt.time().micros()));
 
-        // Gesture ownership: once enough fingers for a touchscreen gesture are
-        // down, the compositor owns the whole sequence until the last finger
-        // lifts. Clients have already seen the earlier fingers — cancel those
-        // touches so apps abort any pinch/drag they started — and stop
-        // delivering new ones. This keeps e.g. a browser's pinch-zoom from
-        // reacting to the start of a 3-finger swipe, or a terminal from
-        // drag-selecting under a hold-swipe.
-        let gestures_enabled =
-            !self.niri.config.borrow().gestures.touchscreen_swipe.off;
-        // Smithay installs an implicit TouchDownGrab on every delivered
-        // touch-down (it keeps the touch focused on the grabbed surface until
-        // all points release), so `is_grabbed()` is true whenever the first
-        // fingers of a gesture landed on an app window — the common case.
-        // That implicit grab does not own the stream the way our grabs do:
-        // treat it as "no grab" here. Without this, the ownership latch
-        // could never fire over app surfaces: every finger of the gesture
-        // streamed to the client, and their lifts then died inside the
-        // gesture grab — stuck touches in apps (browsers pinch-zoomed from a
-        // single finger after any 3-finger swipe).
-        let no_real_grab = !handle.is_grabbed()
-            || handle
-                .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
-                .unwrap_or(false);
-        if gestures_enabled
-            && !self.niri.touch_input_suspended
-            && no_real_grab
-            && (self.niri.touch_swipe_tracker.is_recognizing()
-                || self.niri.touch_swipe_tracker.is_active())
-        {
-            debug!("touch: multi-finger gesture owns the touch stream");
-            if self.niri.config.borrow().gestures.debug_log {
-                info!(
-                    "gesture-debug: gesture owns the touch stream (client touches cancelled)"
-                );
-            }
-            // Drop the implicit grab if any: the synthetic lifts below end
-            // the touches the client already saw, and suspension takes over
-            // delivery from here.
-            handle.unset_grab(self);
-            self.niri.touch_input_suspended = true;
-            // End the touches the client already sees (the first fingers
-            // that landed) with synthetic lift events — a clean, universal
-            // end for in-progress app gestures such as pinch-zoom and text
-            // selection. TouchHandle::cancel() cannot be used here: smithay
-            // skips slots whose events were already frame-flushed, so it
-            // would send nothing.
-            for tracked_slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
-                let serial = SERIAL_COUNTER.next_serial();
-                handle.up(
-                    self,
-                    &UpEvent {
-                        slot: tracked_slot,
-                        serial,
-                        time: evt.time(),
-                    },
-                );
-            }
-            handle.frame(self);
-            self.niri.touch_edge_swipe_tracker.reset();
-        }
-
         if self.niri.touch_input_suspended {
             // The gesture owns this sequence: swallow delivery to surfaces.
             self.niri.pointer_visibility = PointerVisibility::Disabled;
@@ -5242,6 +5181,32 @@ impl State {
                 .touch_swipe_tracker
                 .touch_motion(slot, pos, timestamp)
             {
+                // Only a recognised gesture (not merely 3+ resting fingers)
+                // takes the stream away from clients. Cancel the touches the
+                // clients already saw so they do not stay grabbed.
+                if matches!(gesture_ev, GestureEvent::Begin { .. } | GestureEvent::HoldSwipe { .. }) {
+                    let no_real_grab = !handle.is_grabbed()
+                        || handle
+                            .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
+                            .unwrap_or(false);
+                    if no_real_grab {
+                        debug!("touch: gesture recognised, taking the touch stream");
+                        handle.unset_grab(self);
+                        for tracked_slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                            let serial = SERIAL_COUNTER.next_serial();
+                            handle.up(
+                                self,
+                                &UpEvent {
+                                    slot: tracked_slot,
+                                    serial,
+                                    time: evt.time(),
+                                },
+                            );
+                        }
+                        handle.frame(self);
+                        self.niri.touch_edge_swipe_tracker.reset();
+                    }
+                }
                 // A HoldSwipe is a threshold crossing after the fingers
                 // lingered still for a moment. When the dominant direction
                 // has a `hold` binding it runs as a discrete action; without
@@ -5364,9 +5329,15 @@ impl State {
                                 // Column-resize mode: a horizontal swipe drives a
                                 // live interactive resize of the focused window
                                 // instead of the animated view scroll.
+                                // Three-finger horizontal swipes follow the
+                                // configured mode (default: move the view).
+                                // Four-finger horizontal swipes always resize
+                                // the focused column, so the two finger counts
+                                // no longer do the same thing.
                                 let resize_mode = direction == SwipeDirection::Horizontal
-                                    && touchscreen_swipe.horizontal_swipe
-                                        == niri_config::HorizontalSwipe::ResizeColumn;
+                                    && (touchscreen_swipe.horizontal_swipe
+                                        == niri_config::HorizontalSwipe::ResizeColumn
+                                        || fingers > fingers_cfg);
 
                                 if resize_mode {
                                     let window =
