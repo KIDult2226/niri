@@ -2031,6 +2031,22 @@ pub enum Event {
         /// If the window is focused, all other windows are no longer focused.
         window: Window,
     },
+    /// A toplevel window is being initially configured, before its first buffer.
+    ///
+    /// The tile position and size are a prediction for the window's eventual tile
+    /// on the target workspace, so a shell can start a launch placeholder early.
+    WindowPending {
+        /// The toplevel's app ID.
+        app_id: String,
+        /// ID of the target workspace.
+        workspace_id: u64,
+        /// Name of the target output.
+        output: String,
+        /// Predicted tile position in the workspace view.
+        tile_pos: [f64; 2],
+        /// Predicted tile size.
+        tile_size: [f64; 2],
+    },
     /// A toplevel window was closed.
     WindowClosed {
         /// Id of the removed window.

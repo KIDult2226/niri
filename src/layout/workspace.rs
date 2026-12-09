@@ -956,6 +956,18 @@ impl<W: LayoutElement> Workspace<W> {
         size
     }
 
+    pub fn preview_new_window_rect(
+        &self,
+        width: f64,
+        height: f64,
+        is_floating: bool,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if is_floating {
+            return None;
+        }
+        Some(self.scrolling.preview_new_column_rect(width, height))
+    }
+
     pub fn configure_new_window(
         &self,
         window: &Window,
