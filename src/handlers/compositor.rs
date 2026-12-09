@@ -255,21 +255,38 @@ impl CompositorHandler for State {
                     }
 
                     if let Some(output) = output {
-                        if placeholder_launch.is_some() {
-                            let origin = placeholder_launch
-                                .and_then(|placeholder| placeholder.origin)
-                                .and_then(|global| {
-                                    let out_geo = self
-                                        .niri
-                                        .global_space
-                                        .output_geometry(&output)?;
-                                    let tile_loc =
-                                        self.niri.layout.window_tile_location(surface)?;
-                                    Some(global - out_geo.loc.to_f64() - tile_loc)
-                                });
-                            self.niri.layout.start_placeholder_launch_for_window(&window, origin);
+                        let placeholder_origin = placeholder_launch
+                            .and_then(|placeholder| placeholder.origin)
+                            .and_then(|global| {
+                                let out_geo = self
+                                    .niri
+                                    .global_space
+                                    .output_geometry(&output)?;
+                                let pos = global - out_geo.loc.to_f64();
+                                let margin = 64.;
+                                (pos.x >= -margin
+                                    && pos.x <= out_geo.size.w as f64 + margin
+                                    && pos.y >= -margin
+                                    && pos.y <= out_geo.size.h as f64 + margin)
+                                    .then_some(pos)
+                            });
+
+                        if let Some(icon_size) =
+                            placeholder_launch.and_then(|placeholder| placeholder.icon_size)
+                        {
+                            self.niri
+                                .layout
+                                .set_open_icon_size_for_window(&window, icon_size);
+                        }
+
+                        if placeholder_launch.is_some_and(|placeholder| placeholder.shell_placeholder)
+                        {
+                            self.niri
+                                .layout
+                                .start_placeholder_launch_for_window(&window, placeholder_origin);
                         } else {
-                            let origin = self.niri.open_animation_origin(&output, surface);
+                            let origin = placeholder_origin
+                                .or_else(|| self.niri.open_animation_origin(&output, surface));
                             self.niri
                                 .layout
                                 .start_open_animation_for_window(&window, origin);

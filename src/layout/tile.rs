@@ -83,9 +83,11 @@ pub struct Tile<W: LayoutElement> {
 
     /// The animation upon opening a window.
     open_animation: Option<OpenAnimation>,
-    /// Launch point captured for the opening animation, relative to the tile.
-    /// Kept after the animation ends so the close animation can return there.
+    /// Launch point captured for the opening animation, in output-local logical
+    /// coordinates. Kept after the animation ends so the close animation can return there.
     open_origin: Option<Point<f64, Logical>>,
+    /// Logical icon size of the launch source (defaults to 48px).
+    open_icon_size: f64,
 
     /// The animation of the window resizing.
     resize_animation: Option<ResizeAnimation>,
@@ -211,6 +213,7 @@ impl<W: LayoutElement> Tile<W> {
             floating_preset_height_idx: None,
             open_animation: None,
             open_origin: None,
+            open_icon_size: 48.0,
             resize_animation: None,
             move_x_animation: None,
             move_y_animation: None,
@@ -582,9 +585,19 @@ impl<W: LayoutElement> Tile<W> {
         offset
     }
 
+    pub fn set_open_icon_size(&mut self, icon_size: f64) {
+        if icon_size.is_finite() && icon_size > 0. {
+            self.open_icon_size = icon_size;
+        }
+    }
+
+    pub fn open_icon_size(&self) -> f64 {
+        self.open_icon_size
+    }
+
     pub fn start_open_animation(&mut self, origin: Option<Point<f64, Logical>>) {
         self.open_origin = origin;
-        self.open_animation = Some(OpenAnimation::new(
+        self.open_animation = Some(OpenAnimation::new_with_icon_size(
             Animation::new(
                 self.clock.clone(),
                 0.,
@@ -593,6 +606,7 @@ impl<W: LayoutElement> Tile<W> {
                 self.options.animations.window_open.anim,
             ),
             origin,
+            self.open_icon_size,
         ));
     }
 
@@ -1387,10 +1401,22 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn render<R: NiriRenderer>(
         &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_inner_or_animated(ctx, location, xray_pos, focus_ring, true, push);
+    }
+
+    fn render_inner_or_animated<R: NiriRenderer>(
+        &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
         xray_pos: XrayPos,
         focus_ring: bool,
+        apply_open_anim: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         if ctx.target.should_hide(self.window.rules().block_out_from) {
@@ -1412,54 +1438,59 @@ impl<W: LayoutElement> Tile<W> {
         let mut pushed = false;
         self.window().set_offscreen_data(None);
 
-        if let Some(open) = &self.open_animation {
-            let mut ctx = ctx.as_gles();
-            let mut elements = Vec::new();
-            self.render_inner(
-                ctx.r(),
-                Point::new(0., 0.),
-                xray_pos,
-                focus_ring,
-                &mut |elem| elements.push(elem),
-            );
-            match open.render(
-                ctx.renderer,
-                &elements,
-                self.animated_tile_size(),
-                location,
-                scale,
-                tile_alpha,
-            ) {
-                Ok((elem, data)) => {
-                    self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
-                    pushed = true;
-                }
-                Err(err) => {
-                    warn!("error rendering window opening animation: {err:?}");
+        if apply_open_anim {
+            if let Some(open) = &self.open_animation {
+                let mut ctx = ctx.as_gles();
+                let mut elements = Vec::new();
+                self.render_inner(
+                    ctx.r(),
+                    Point::new(0., 0.),
+                    xray_pos,
+                    focus_ring,
+                    &mut |elem| elements.push(elem),
+                );
+                match open.render(
+                    ctx.renderer,
+                    &elements,
+                    self.animated_tile_size(),
+                    location,
+                    scale,
+                    tile_alpha,
+                ) {
+                    Ok((elem, data)) => {
+                        self.window().set_offscreen_data(Some(data));
+                        push(elem.into());
+                        pushed = true;
+                    }
+                    Err(err) => {
+                        warn!("error rendering window opening animation: {err:?}");
+                    }
                 }
             }
-        } else if let Some(alpha) = &self.alpha_animation {
-            let mut ctx = ctx.as_gles();
-            let mut elements = Vec::new();
-            self.render_inner(
-                ctx.r(),
-                Point::new(0., 0.),
-                xray_pos,
-                focus_ring,
-                &mut |elem| elements.push(elem),
-            );
-            match alpha.offscreen.render(ctx.renderer, scale, &elements) {
-                Ok((elem, _sync, data)) => {
-                    let offset = elem.offset();
-                    let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
+        }
+        if !pushed {
+            if let Some(alpha) = &self.alpha_animation {
+                let mut ctx = ctx.as_gles();
+                let mut elements = Vec::new();
+                self.render_inner(
+                    ctx.r(),
+                    Point::new(0., 0.),
+                    xray_pos,
+                    focus_ring,
+                    &mut |elem| elements.push(elem),
+                );
+                match alpha.offscreen.render(ctx.renderer, scale, &elements) {
+                    Ok((elem, _sync, data)) => {
+                        let offset = elem.offset();
+                        let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
 
-                    self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
-                    pushed = true;
-                }
-                Err(err) => {
-                    warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                        self.window().set_offscreen_data(Some(data));
+                        push(elem.into());
+                        pushed = true;
+                    }
+                    Err(err) => {
+                        warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                    }
                 }
             }
         }
@@ -1494,7 +1525,7 @@ impl<W: LayoutElement> Tile<W> {
         let _span = tracy_client::span!("Tile::render_snapshot");
 
         let mut contents = Vec::new();
-        self.render(
+        self.render_inner_or_animated(
             RenderCtx {
                 target: RenderTarget::Output,
                 renderer,
@@ -1502,6 +1533,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| contents.push(elem),
         );
@@ -1545,7 +1577,7 @@ impl<W: LayoutElement> Tile<W> {
                 xray.backdrop[output_idx] = screencast_backdrop.clone().unwrap();
 
                 let mut contents = Vec::new();
-                self.render(
+                self.render_inner_or_animated(
                     RenderCtx {
                         target: RenderTarget::Output,
                         renderer,
@@ -1553,6 +1585,7 @@ impl<W: LayoutElement> Tile<W> {
                     },
                     Point::from((0., 0.)),
                     xray_pos,
+                    false,
                     false,
                     &mut |elem| contents.push(elem),
                 );
@@ -1565,7 +1598,7 @@ impl<W: LayoutElement> Tile<W> {
 
         // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
         let mut blocked_out_contents = Vec::new();
-        self.render(
+        self.render_inner_or_animated(
             RenderCtx {
                 target: RenderTarget::Screencast,
                 renderer,
@@ -1573,6 +1606,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| blocked_out_contents.push(elem),
         );

@@ -1125,7 +1125,13 @@ impl XdgForeignHandler for State {
 #[derive(Deserialize)]
 struct LaunchHintFile {
     app_id: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     origin: [f64; 2],
+    #[serde(default)]
+    icon_size: Option<f64>,
+    #[serde(default)]
+    shell_placeholder: bool,
     created: u64,
 }
 
@@ -1144,21 +1150,39 @@ fn launch_hint_dir() -> Option<std::path::PathBuf> {
 fn parse_placeholder_env(env: &[u8]) -> Option<PlaceholderLaunch> {
     let mut marked = false;
     let mut origin = None;
+    let mut icon_size = None;
+    let mut shell_placeholder = false;
     for entry in env.split(|b| *b == 0) {
         if entry == b"DMS_LAUNCH_PLACEHOLDER=1" {
             marked = true;
+            shell_placeholder = true;
         } else if let Some(value) = entry.strip_prefix(b"DMS_LAUNCH_ORIGIN=") {
             if let Ok(text) = std::str::from_utf8(value) {
                 let mut parts = text.split(',');
                 if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
                     if let (Ok(x), Ok(y)) = (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
-                        origin = Some(Point::from((x, y)));
+                        if x.is_finite() && y.is_finite() {
+                            marked = true;
+                            origin = Some(Point::from((x, y)));
+                        }
+                    }
+                }
+            }
+        } else if let Some(value) = entry.strip_prefix(b"DMS_LAUNCH_ICON_SIZE=") {
+            if let Ok(text) = std::str::from_utf8(value) {
+                if let Ok(size) = text.trim().parse::<f64>() {
+                    if size.is_finite() && size > 0. {
+                        icon_size = Some(size);
                     }
                 }
             }
         }
     }
-    marked.then_some(PlaceholderLaunch { origin })
+    marked.then_some(PlaceholderLaunch {
+        origin,
+        icon_size,
+        shell_placeholder,
+    })
 }
 
 impl State {
@@ -1223,10 +1247,14 @@ impl State {
             }
 
             let hint_id = normalize_launch_app_id(&hint.app_id);
-            let matched = hint_id == app_id
-                || (!hint_id.is_empty()
-                    && !app_id.is_empty()
-                    && (hint_id.contains(&app_id) || app_id.contains(&hint_id)));
+            let hint_matches = |candidate: &str| {
+                let c = normalize_launch_app_id(candidate);
+                c == app_id
+                    || (!c.is_empty()
+                        && !app_id.is_empty()
+                        && (c.contains(&app_id) || app_id.contains(&c)))
+            };
+            let matched = hint_matches(&hint_id) || hint.aliases.iter().any(|a| hint_matches(a));
             if matched {
                 exact = Some((path, hint));
                 break;
@@ -1244,6 +1272,8 @@ impl State {
         let _ = std::fs::remove_file(path);
         Some(PlaceholderLaunch {
             origin: Some(Point::from((hint.origin[0], hint.origin[1]))),
+            icon_size: hint.icon_size.filter(|s| s.is_finite() && *s > 0.),
+            shell_placeholder: hint.shell_placeholder,
         })
     }
 }
@@ -1268,7 +1298,10 @@ impl State {
             self.niri.is_at_startup,
         );
 
-        let placeholder_launch = unmapped.placeholder_launch.is_some();
+        let shell_placeholder = unmapped
+            .placeholder_launch
+            .as_ref()
+            .is_some_and(|p| p.shell_placeholder);
         let Unmapped { window, state, .. } = unmapped;
 
         let InitialConfigureState::NotConfigured {
@@ -1390,29 +1423,30 @@ impl State {
                 &rules,
             );
 
-            if placeholder_launch && toplevel.parent().is_none() {
+            if shell_placeholder && toplevel.parent().is_none() {
                 if let Some(size) = toplevel.with_pending_state(|state| state.size) {
-                if let Some(rect) = ws.preview_new_window_rect(
-                    size.w as f64,
-                    size.h as f64,
-                    is_floating,
-                ) {
-                    let app_id = with_toplevel_role(toplevel, |role| {
-                        role.app_id.clone().unwrap_or_default()
-                    });
-                    let output = mon
-                        .map(|mon| mon.output().name().to_string())
-                        .unwrap_or_default();
-                    if let Some(ipc) = self.niri.ipc_server.as_ref() {
-                        ipc.send_event(Event::WindowPending {
-                            app_id,
-                            workspace_id: ws.id().get(),
-                            output,
-                            tile_pos: [rect.loc.x, rect.loc.y],
-                            tile_size: [rect.size.w, rect.size.h],
+                    if let Some(rect) = ws.preview_new_window_rect(
+                        size.w as f64,
+                        size.h as f64,
+                        is_floating,
+                        &rules,
+                    ) {
+                        let app_id = with_toplevel_role(toplevel, |role| {
+                            role.app_id.clone().unwrap_or_default()
                         });
+                        let output = mon
+                            .map(|mon| mon.output().name().to_string())
+                            .unwrap_or_default();
+                        if let Some(ipc) = self.niri.ipc_server.as_ref() {
+                            ipc.send_event(Event::WindowPending {
+                                app_id,
+                                workspace_id: ws.id().get(),
+                                output,
+                                tile_pos: [rect.loc.x, rect.loc.y],
+                                tile_size: [rect.size.w, rect.size.h],
+                            });
+                        }
                     }
-                }
                 }
             }
         }

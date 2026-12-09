@@ -563,6 +563,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .unwrap();
 
         let open_origin = tile.open_origin();
+        let open_icon_size = tile.open_icon_size();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
@@ -570,7 +571,13 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let tile_size = tile.tile_size();
 
         self.start_close_animation_for_tile(
-            renderer, snapshot, tile_size, tile_pos, blocker, open_origin,
+            renderer,
+            snapshot,
+            tile_size,
+            tile_pos,
+            blocker,
+            open_origin,
+            open_icon_size,
         );
     }
 
@@ -612,6 +619,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
+        open_icon_size: f64,
     ) {
         let anim = Animation::new(
             self.clock.clone(),
@@ -639,13 +647,23 @@ impl<W: LayoutElement> FloatingSpace<W> {
             open_origin,
         );
         match res {
-            Ok(closing) => {
+            Ok(mut closing) => {
+                closing.set_icon_size(open_icon_size);
                 self.closing_windows.push(closing);
             }
             Err(err) => {
                 warn!("error creating a closing window animation: {err:?}");
             }
         }
+    }
+
+    pub fn preview_new_tile_rect(&self, width: f64, height: f64) -> Option<Rectangle<f64, Logical>> {
+        if width <= 0. || height <= 0. {
+            return None;
+        }
+        let size = Size::from((width, height));
+        let pos = center_preferring_top_left_in_area(self.working_area, size);
+        Some(Rectangle::new(pos, size))
     }
 
     pub fn toggle_window_width(&mut self, id: Option<&W::Id>, forwards: bool) {
@@ -698,6 +716,14 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.tiles[idx].floating_preset_width_idx = Some(preset_idx);
 
         self.interactive_resize_end(Some(&id));
+    }
+
+    pub fn set_open_icon_size(&mut self, id: &W::Id, icon_size: f64) -> bool {
+        let Some(idx) = self.idx_of(id) else {
+            return false;
+        };
+        self.tiles[idx].set_open_icon_size(icon_size);
+        true
     }
 
     pub fn start_placeholder_launch(

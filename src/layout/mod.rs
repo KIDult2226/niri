@@ -4950,6 +4950,14 @@ impl<W: LayoutElement> Layout<W> {
         self.toggle_overview();
     }
 
+    pub fn set_open_icon_size_for_window(&mut self, window: &W::Id, icon_size: f64) {
+        for ws in self.workspaces_mut() {
+            if ws.set_open_icon_size(window, icon_size) {
+                return;
+            }
+        }
+    }
+
     pub fn start_placeholder_launch_for_window(
         &mut self,
         window: &W::Id,
@@ -5093,6 +5101,7 @@ impl<W: LayoutElement> Layout<W> {
                 let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
                 let open_origin = move_.tile.open_origin();
+                let open_icon_size = move_.tile.open_icon_size();
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5113,6 +5122,7 @@ impl<W: LayoutElement> Layout<W> {
                     tile_pos,
                     blocker,
                     open_origin,
+                    open_icon_size,
                 );
                 return;
             }

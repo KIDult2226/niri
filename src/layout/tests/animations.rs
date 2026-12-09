@@ -1253,3 +1253,145 @@ fn move_window_to_new_workspace_below_without_focus() {
     3 on ws2 at x:   0 y:1584
     ");
 }
+
+#[test]
+fn preview_new_window_rect_matches_settled_layout_geometry() {
+    use niri_config::{CenterFocusedColumn, OutputName, PresetSize};
+    use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+
+    for center_mode in [
+        CenterFocusedColumn::Never,
+        CenterFocusedColumn::Always,
+        CenterFocusedColumn::OnOverflow,
+    ] {
+        for always_center_single_column in [false, true] {
+            let mut options = Options::default();
+            options.layout.gaps = 12.;
+            options.layout.border.off = false;
+            options.layout.border.width = 4.;
+            options.layout.center_focused_column = center_mode;
+            options.layout.always_center_single_column = always_center_single_column;
+
+            let mut layout = Layout::with_options(Clock::with_time(Duration::ZERO), options);
+            let output = Output::new(
+                "output1".to_string(),
+                PhysicalProperties {
+                    size: Size::from((1920, 1080)),
+                    subpixel: Subpixel::Unknown,
+                    make: String::new(),
+                    model: String::new(),
+                    serial_number: String::new(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: Size::from((1920, 1080)),
+                    refresh: 60000,
+                }),
+                None,
+                None,
+                None,
+            );
+            output.user_data().insert_if_missing(|| OutputName {
+                connector: "output1".to_string(),
+                make: None,
+                model: None,
+                serial: None,
+            });
+            layout.add_output(output, None);
+
+            let prop = Some(PresetSize::Proportion(0.5));
+            let rules = ResolvedWindowRules::default();
+
+            for id in 1..=3usize {
+                let ws = layout.active_workspace().unwrap();
+                let requested = ws.new_window_size(
+                    prop,
+                    None,
+                    false,
+                    &rules,
+                    (Size::from((0, 0)), Size::from((0, 0))),
+                );
+                let preview = ws
+                    .preview_new_window_rect(requested.w as f64, requested.h as f64, false, &rules)
+                    .expect("determined column width produces preview rect");
+
+                let mut params = TestWindowParams::new(id);
+                params.bbox = Rectangle::from_size(Size::from((requested.w, requested.h)));
+                let win = TestWindow::new(params);
+                layout.add_window(
+                    win,
+                    AddWindowTarget::Auto,
+                    prop,
+                    None,
+                    false,
+                    false,
+                    ActivateWindow::Yes,
+                );
+                layout.refresh(true);
+                layout.clock.set_complete_instantly(true);
+                layout.advance_animations();
+                layout.clock.set_complete_instantly(false);
+
+                let mut actual_pos = None;
+                let mut actual_size = None;
+                layout.with_windows(|w, _, _, ipc| {
+                    if *w.id() == id {
+                        actual_pos = ipc.tile_pos_in_workspace_view;
+                        actual_size = Some(ipc.tile_size);
+                    }
+                });
+
+                let pos = actual_pos.unwrap();
+                let size = actual_size.unwrap();
+                assert!(
+                    (preview.loc.x - pos.0).abs() < 1e-6 && (preview.loc.y - pos.1).abs() < 1e-6,
+                    "pos mismatch for id={id} center={center_mode:?} single={always_center_single_column}: preview={:?} actual={pos:?}",
+                    preview.loc
+                );
+                assert!(
+                    (preview.size.w - size.0).abs() < 1e-6
+                        && (preview.size.h - size.1).abs() < 1e-6,
+                    "size mismatch for id={id}: preview={:?} actual={size:?}",
+                    preview.size
+                );
+            }
+
+            let ws = layout.active_workspace().unwrap();
+            assert!(ws.preview_new_window_rect(0., 0., false, &rules).is_none());
+            assert!(ws.preview_new_window_rect(0., 0., true, &rules).is_none());
+
+            // Fixed-size floating window prediction must match centered FloatingSpace placement.
+            let floating_preview = ws
+                .preview_new_window_rect(600., 400., true, &rules)
+                .expect("fixed floating size produces preview rect");
+            let mut fparams = TestWindowParams::new(99);
+            fparams.is_floating = true;
+            fparams.bbox = Rectangle::from_size(Size::from((600, 400)));
+            layout.add_window(
+                TestWindow::new(fparams),
+                AddWindowTarget::Auto,
+                Some(PresetSize::Fixed(600)),
+                Some(PresetSize::Fixed(400)),
+                false,
+                true,
+                ActivateWindow::Yes,
+            );
+            layout.refresh(true);
+            let mut f_pos = None;
+            let mut f_size = None;
+            layout.with_windows(|w, _, _, ipc| {
+                if *w.id() == 99 {
+                    f_pos = ipc.tile_pos_in_workspace_view;
+                    f_size = Some(ipc.tile_size);
+                }
+            });
+            let f_pos = f_pos.unwrap();
+            let f_size = f_size.unwrap();
+            assert!((floating_preview.loc.x - f_pos.0).abs() < 1e-6);
+            assert!((floating_preview.loc.y - f_pos.1).abs() < 1e-6);
+            assert!((floating_preview.size.w - f_size.0).abs() < 1e-6);
+            assert!((floating_preview.size.h - f_size.1).abs() < 1e-6);
+        }
+    }
+}

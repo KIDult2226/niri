@@ -3808,8 +3808,8 @@ impl Niri {
             return None;
         }
 
-        let tile_loc = self.layout.window_tile_location(wl_surface)?;
-        Some(pos_within_output - tile_loc)
+        let _ = wl_surface;
+        Some(pos_within_output)
     }
 
     fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {

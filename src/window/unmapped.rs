@@ -7,12 +7,17 @@ use smithay::wayland::xdg_activation::XdgActivationTokenData;
 
 use super::ResolvedWindowRules;
 
-/// Launch hint from the shell: the window is covered by a shell-managed
-/// placeholder, so the compositor must not run its own open animation.
+/// Launch hint from the shell: carries the icon origin/size and whether the
+/// shell is driving its own pre-map placeholder overlay instead of compositor
+/// OpenMorph.
 #[derive(Debug, Clone, Copy)]
 pub struct PlaceholderLaunch {
-    /// Global logical point the launch came from, for close symmetry.
+    /// Global logical point the launch came from.
     pub origin: Option<Point<f64, Logical>>,
+    /// Logical size of the launch icon in pixels, if provided by the shell.
+    pub icon_size: Option<f64>,
+    /// True when the shell manages a pre-map placeholder card.
+    pub shell_placeholder: bool,
 }
 
 #[derive(Debug)]

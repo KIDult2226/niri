@@ -38,8 +38,8 @@ use crate::render_helpers::RenderCtx;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
-    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size, send_scale_transform,
-    ResizeEdge,
+    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size,
+    round_logical_in_physical_max1, send_scale_transform, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
 
@@ -961,11 +961,20 @@ impl<W: LayoutElement> Workspace<W> {
         width: f64,
         height: f64,
         is_floating: bool,
+        rules: &ResolvedWindowRules,
     ) -> Option<Rectangle<f64, Logical>> {
+        let border = self.options.layout.border.merged_with(&rules.border);
+        let bw = if border.off {
+            0.
+        } else {
+            round_logical_in_physical_max1(self.scale.fractional_scale(), border.width) * 2.
+        };
+        let tile_w = if width > 0. { width + bw } else { 0. };
+        let tile_h = if height > 0. { height + bw } else { 0. };
         if is_floating {
-            return None;
+            return self.floating.preview_new_tile_rect(tile_w, tile_h);
         }
-        Some(self.scrolling.preview_new_column_rect(width, height))
+        self.scrolling.preview_new_column_rect(tile_w, tile_h)
     }
 
     pub fn configure_new_window(
@@ -1888,6 +1897,7 @@ impl<W: LayoutElement> Workspace<W> {
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
+        open_icon_size: f64,
     ) {
         self.floating.start_close_animation_for_tile(
             renderer,
@@ -1896,7 +1906,13 @@ impl<W: LayoutElement> Workspace<W> {
             tile_pos,
             blocker,
             open_origin,
+            open_icon_size,
         );
+    }
+
+    pub fn set_open_icon_size(&mut self, id: &W::Id, icon_size: f64) -> bool {
+        self.scrolling.set_open_icon_size(id, icon_size)
+            || self.floating.set_open_icon_size(id, icon_size)
     }
 
     pub fn start_placeholder_launch(
