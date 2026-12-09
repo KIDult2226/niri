@@ -2205,6 +2205,7 @@ mod tests {
                         ),
                     },
                     custom_shader: None,
+                    from_pointer: false,
                 },
                 window_close: WindowCloseAnim {
                     anim: Animation {

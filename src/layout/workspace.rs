@@ -1880,8 +1880,13 @@ impl<W: LayoutElement> Workspace<W> {
             .start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
-        self.scrolling.start_open_animation(id) || self.floating.start_open_animation(id)
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        self.scrolling.start_open_animation(id, origin)
+            || self.floating.start_open_animation(id, origin)
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {

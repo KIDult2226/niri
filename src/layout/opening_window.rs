@@ -22,6 +22,7 @@ pub struct OpenAnimation {
     anim: Animation,
     random_seed: f32,
     buffer: OffscreenBuffer,
+    origin: Option<Point<f64, Logical>>,
 }
 
 niri_render_elements! {
@@ -32,11 +33,12 @@ niri_render_elements! {
 }
 
 impl OpenAnimation {
-    pub fn new(anim: Animation) -> Self {
+    pub fn new(anim: Animation, origin: Option<Point<f64, Logical>>) -> Self {
         Self {
             anim,
             random_seed: fastrand::f32(),
             buffer: OffscreenBuffer::default(),
+            origin,
         }
     }
 
@@ -85,7 +87,14 @@ impl OpenAnimation {
             let area_size = Vec2::new(area.size.w as f32, area.size.h as f32);
 
             let geo_loc = Vec2::new(location.x as f32, location.y as f32);
+            let origin = self
+                .origin
+                .unwrap_or_else(|| geo_size.to_point().downscale(2.));
             let geo_size = Vec2::new(geo_size.w as f32, geo_size.h as f32);
+            let origin_normalized = Vec2::new(
+                origin.x as f32 / geo_size.x,
+                origin.y as f32 / geo_size.y,
+            );
 
             let input_to_geo = Mat3::from_scale(area_size / geo_size)
                 * Mat3::from_translation((area_loc - geo_loc) / area_size);
@@ -110,6 +119,7 @@ impl OpenAnimation {
                     Uniform::new("niri_progress", progress as f32),
                     Uniform::new("niri_clamped_progress", clamped_progress as f32),
                     Uniform::new("niri_random_seed", self.random_seed),
+                    Uniform::new("niri_open_origin", origin_normalized.to_array()),
                 ]),
                 HashMap::from([(String::from("niri_tex"), texture.clone())]),
                 Kind::Unspecified,
@@ -124,7 +134,9 @@ impl OpenAnimation {
 
         let elem = elem.with_alpha(clamped_progress as f32 * alpha);
 
-        let center = geo_size.to_point().downscale(2.);
+        let center = self
+            .origin
+            .unwrap_or_else(|| geo_size.to_point().downscale(2.));
         let elem = RescaleRenderElement::from_element(
             elem,
             center.to_physical_precise_round(scale),

@@ -348,6 +348,7 @@ fn compile_open_program(
             UniformName::new("niri_progress", UniformType::_1f),
             UniformName::new("niri_clamped_progress", UniformType::_1f),
             UniformName::new("niri_random_seed", UniformType::_1f),
+            UniformName::new("niri_open_origin", UniformType::_2f),
         ],
         &["niri_tex"],
     )
