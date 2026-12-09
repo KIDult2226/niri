@@ -280,10 +280,7 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for FingerCount {
             knuffel::ast::Literal::Int(ref value) => match value.try_into() {
                 Ok(v) if (3..=4).contains(&v) => Ok(Self(v)),
                 Ok(_) => {
-                    ctx.emit_error(DecodeError::conversion(
-                        val,
-                        "fingers must be 3 or 4",
-                    ));
+                    ctx.emit_error(DecodeError::conversion(val, "fingers must be 3 or 4"));
                     Ok(Self::default())
                 }
                 Err(e) => {
