@@ -65,6 +65,12 @@ uniform float niri_clamped_progress;
 // Random float in [0; 1), consistent for the duration of the animation.
 uniform float niri_random_seed;
 
+// Normalized position of the animation origin within the window geometry,
+// in the same coordinate space as coords_geo. (0, 0) is the top-left corner
+// and (1, 1) is the bottom-right corner. It is (0.5, 0.5) when from-pointer is
+// off or when there is no recent pointer/touch press.
+uniform vec2 niri_open_origin;
+
 // Now let's look at some examples. You can copy everything below this line
 // into your custom-shader to experiment.
 
@@ -100,6 +106,19 @@ vec4 default_open(vec3 coords_geo, vec3 size_geo) {
     vec4 color = texture2D(niri_tex, coords_tex.st);
 
     // Make the window opaque.
+    color *= niri_clamped_progress;
+
+    return color;
+}
+
+// Example: scale up from niri_open_origin instead of the window center.
+// Equivalent to the built-in animation with `from-pointer` enabled.
+vec4 from_origin(vec3 coords_geo, vec3 size_geo) {
+    float scale = max(0.0, (niri_progress / 2.0 + 0.5));
+    coords_geo.xy = (coords_geo.xy - niri_open_origin) / scale + niri_open_origin;
+
+    vec3 coords_tex = niri_geo_to_tex * coords_geo;
+    vec4 color = texture2D(niri_tex, coords_tex.st);
     color *= niri_clamped_progress;
 
     return color;

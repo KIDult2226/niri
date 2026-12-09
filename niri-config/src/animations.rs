@@ -242,6 +242,9 @@ fn parse_custom_shader_path<S: knuffel::traits::ErrorSpan>(
 pub struct WindowOpenAnim {
     pub anim: Animation,
     pub custom_shader: Option<String>,
+    /// Anchor the open animation at the last pointer/touch press instead of the
+    /// window center.
+    pub from_pointer: bool,
 }
 
 impl Default for WindowOpenAnim {
@@ -255,6 +258,7 @@ impl Default for WindowOpenAnim {
                 }),
             },
             custom_shader: None,
+            from_pointer: false,
         }
     }
 }
@@ -468,8 +472,16 @@ where
     ) -> Result<Self, DecodeError<S>> {
         let default = Self::default().anim;
         let mut custom_shader = None;
+        let mut from_pointer = false;
         let anim = Animation::decode_node(node, ctx, default, |child, ctx| {
-            if &**child.node_name == "custom-shader" {
+            if &**child.node_name == "from-pointer" {
+                from_pointer = if child.arguments.is_empty() {
+                    true
+                } else {
+                    parse_arg_node("from-pointer", child, ctx)?
+                };
+                Ok(true)
+            } else if &**child.node_name == "custom-shader" {
                 custom_shader = if child.properties.contains_key("path") {
                     Some(parse_custom_shader_path(child, ctx)?)
                 } else {
@@ -484,6 +496,7 @@ where
         Ok(Self {
             anim,
             custom_shader,
+            from_pointer,
         })
     }
 }

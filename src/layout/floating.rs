@@ -689,12 +689,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.interactive_resize_end(Some(&id));
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
         let Some(idx) = self.idx_of(id) else {
             return false;
         };
 
-        self.tiles[idx].start_open_animation();
+        self.tiles[idx].start_open_animation(origin);
         true
     }
 

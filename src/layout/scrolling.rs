@@ -1572,10 +1572,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
         self.columns
             .iter_mut()
-            .any(|col| col.start_open_animation(id))
+            .any(|col| col.start_open_animation(id, origin))
     }
 
     pub fn focus_left(&mut self) -> bool {
@@ -5517,10 +5521,14 @@ impl<W: LayoutElement> Column<W> {
         Rectangle::new(self.tiles_origin(), area_size)
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
         for tile in &mut self.tiles {
             if tile.window().id() == id {
-                tile.start_open_animation();
+                tile.start_open_animation(origin);
 
                 // Animate the appearance of the tab indicator.
                 if self.display_mode == ColumnDisplay::Tabbed

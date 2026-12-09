@@ -1490,6 +1490,31 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
+    pub fn window_tile_location(&self, wl_surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        if self.overview_progress.is_some() {
+            return None;
+        }
+
+        if let Some(InteractiveMoveState::Moving(m)) = &self.interactive_move {
+            if m.tile.window().is_wl_surface(wl_surface) {
+                return Some(m.tile_render_location(1.));
+            }
+        }
+
+        match &self.monitor_set {
+            MonitorSet::Normal { monitors, .. } => {
+                for mon in monitors {
+                    if let Some(loc) = mon.window_tile_location(wl_surface) {
+                        return Some(loc);
+                    }
+                }
+            }
+            MonitorSet::NoOutputs { .. } => (),
+        }
+
+        None
+    }
+
     pub fn find_window_and_output_mut(
         &mut self,
         wl_surface: &WlSurface,
@@ -4899,7 +4924,11 @@ impl<W: LayoutElement> Layout<W> {
         self.toggle_overview();
     }
 
-    pub fn start_open_animation_for_window(&mut self, window: &W::Id) {
+    pub fn start_open_animation_for_window(
+        &mut self,
+        window: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.tile.window().id() == window {
                 return;
@@ -4907,7 +4936,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         for ws in self.workspaces_mut() {
-            if ws.start_open_animation(window) {
+            if ws.start_open_animation(window, origin) {
                 return;
             }
         }

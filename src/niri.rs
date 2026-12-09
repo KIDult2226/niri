@@ -245,6 +245,9 @@ pub struct Niri {
 
     pub start_time: Instant,
 
+    /// Last pointer or touch press, used to anchor window-open animations.
+    pub last_pointer_press: Cell<Option<(Point<f64, Logical>, Instant)>>,
+
     /// Whether the at-startup=true window rules are active.
     pub is_at_startup: bool,
 
@@ -3170,6 +3173,7 @@ impl Niri {
             display_handle,
             is_session_instance,
             start_time: Instant::now(),
+            last_pointer_press: Cell::new(None),
             is_at_startup: true,
             clock: animation_clock,
 
@@ -3769,6 +3773,40 @@ impl Niri {
                 .to_f64();
 
         Some((output, pos_within_output))
+    }
+
+    /// Origin for a window-open animation, relative to the window's top-left.
+    ///
+    /// Uses the last pointer/touch press when it is recent and on the window's
+    /// output, so apps launched from the dock, app drawer, or desktop icons grow
+    /// out of the point that was clicked. Returns `None` to fall back to the
+    /// window center.
+    pub fn open_animation_origin(
+        &self,
+        output: &Output,
+        wl_surface: &WlSurface,
+    ) -> Option<Point<f64, Logical>> {
+        if !self.config.borrow().animations.window_open.from_pointer {
+            return None;
+        }
+
+        let (pos, time) = self.last_pointer_press.get()?;
+        if time.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+
+        let output_geo = self.global_space.output_geometry(output)?;
+        let pos_within_output = pos - output_geo.loc.to_f64();
+        if pos_within_output.x < 0.
+            || pos_within_output.y < 0.
+            || pos_within_output.x >= output_geo.size.w as f64
+            || pos_within_output.y >= output_geo.size.h as f64
+        {
+            return None;
+        }
+
+        let tile_loc = self.layout.window_tile_location(wl_surface)?;
+        Some(pos_within_output - tile_loc)
     }
 
     fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {

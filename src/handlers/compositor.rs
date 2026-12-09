@@ -254,7 +254,10 @@ impl CompositorHandler for State {
                     }
 
                     if let Some(output) = output {
-                        self.niri.layout.start_open_animation_for_window(&window);
+                        let origin = self.niri.open_animation_origin(&output, surface);
+                        self.niri
+                            .layout
+                            .start_open_animation_for_window(&window, origin);
 
                         let new_focus = self.niri.layout.focus().map(|m| &m.window);
                         if new_focus == Some(&window) {

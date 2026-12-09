@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
@@ -3343,6 +3343,12 @@ impl State {
 
         let button_state = event.state();
 
+        if ButtonState::Pressed == button_state {
+            self.niri
+                .last_pointer_press
+                .set(Some((pointer.current_location(), Instant::now())));
+        }
+
         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
 
         let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
@@ -4869,6 +4875,10 @@ impl State {
             return;
         };
         let slot = evt.slot();
+
+        self.niri
+            .last_pointer_press
+            .set(Some((pos, Instant::now())));
 
         self.niri.cancel_interrupted_release_binds();
 

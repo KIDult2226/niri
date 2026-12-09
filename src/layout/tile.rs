@@ -578,14 +578,17 @@ impl<W: LayoutElement> Tile<W> {
         offset
     }
 
-    pub fn start_open_animation(&mut self) {
-        self.open_animation = Some(OpenAnimation::new(Animation::new(
-            self.clock.clone(),
-            0.,
-            1.,
-            0.,
-            self.options.animations.window_open.anim,
-        )));
+    pub fn start_open_animation(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.open_animation = Some(OpenAnimation::new(
+            Animation::new(
+                self.clock.clone(),
+                0.,
+                1.,
+                0.,
+                self.options.animations.window_open.anim,
+            ),
+            origin,
+        ));
     }
 
     pub fn resize_animation(&self) -> Option<&Animation> {
