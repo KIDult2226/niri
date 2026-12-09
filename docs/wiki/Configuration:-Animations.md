@@ -185,8 +185,13 @@ animations {
 
 Anchor the opening animation at the last pointer or touch press on the window's
 output, instead of the window center. Apps launched from a dock, app drawer, or
-desktop icon then grow out of the clicked point, similar to Android's window
-open transition.
+desktop icon then grow out of the clicked point.
+
+When the press is beyond one window edge (a dock icon, a desktop icon, a bar
+button), the window unfolds with a macOS-style genie funnel. Presses inside the
+window's final rect (app-drawer tiles, list rows) use a container transform from
+an icon-sized rect at the click to the full window. Both start at the press
+point, so the window visibly comes from the icon that was clicked.
 
 ```kdl
 animations {

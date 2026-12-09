@@ -10,7 +10,7 @@ use niri_ipc::{DockEdge, Reply};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Element;
 use smithay::output::Output;
-use smithay::utils::{Logical, Rectangle, Scale, Transform};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Transform};
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::animations::set_time;
@@ -1245,4 +1245,70 @@ fn egl_genie_scaled_output_keeps_snapshot_in_logical_coordinates() {
             "scale {scale}: landing y {y}"
         );
     }
+}
+
+#[test]
+#[ignore = "set NIRI_TEST_ANIMATION_FRAMES to export open morph frames"]
+fn egl_export_open_origin_sequence() {
+    let config = Config::parse_mem(
+        r#"
+        layout { gaps 0; border { off; }; focus-ring { off; }; shadow { off; }; }
+        hotkey-overlay { skip-at-startup; }
+        animations { window-open { duration-ms 1000; curve "linear"; from-pointer; }; }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (800, 600));
+
+    let client = f.add_client();
+    // Pretend the launch came from an icon below-left of the window.
+    f.niri()
+        .last_pointer_press
+        .set(Some((Point::from((100., 500.)), Instant::now())));
+    set_time(f.niri(), Duration::ZERO);
+    let (_surface, _id) = window(&mut f, client, [0, 0, u32::MAX]);
+
+    let output = f.niri_output(1);
+    let blue_bbox = |frame: &[u8]| -> Option<(usize, usize, usize, usize)> {
+        let mut bbox: Option<(usize, usize, usize, usize)> = None;
+        for (i, p) in frame.chunks_exact(4).enumerate() {
+            if p[2] > 128 && p[2] > p[0] + 40 && p[2] > p[1] + 40 {
+                let x = i % 800;
+                let y = i / 800;
+                bbox = Some(match bbox {
+                    None => (x, y, x, y),
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                });
+            }
+        }
+        bbox
+    };
+
+    let mut start = None;
+    let mut end = None;
+    for ms in [0u64, 50, 100, 200, 350, 500, 750, 999] {
+        set_time(f.niri(), Duration::from_millis(ms));
+        f.niri().advance_animations();
+        let frame = pixels(&mut f, &output, RenderTarget::Output);
+        if ms == 50 {
+            start = blue_bbox(&frame);
+        } else if ms == 999 {
+            end = blue_bbox(&frame);
+        }
+        save_frame(&format!("open-{ms:04}"), &frame);
+    }
+
+    // The first visible frame is still at the dock/desktop icon, not already
+    // halfway to the window's center.
+    let (x0, y0, x1, y1) = start.expect("no blue pixels at 50 ms");
+    assert!(((x0 + x1) as f64 / 2. - 100.).abs() < 30., "start x {x0}..{x1}");
+    assert!(((y0 + y1) as f64 / 2. - 500.).abs() < 30., "start y {y0}..{y1}");
+    assert!(x1 - x0 < 100, "start already too wide: {x0}..{x1}");
+
+    // The last frame is the real window rect.
+    let (x0, y0, x1, y1) = end.expect("no blue pixels at 999 ms");
+    assert!(x0 <= 2 && y0 <= 2, "end origin {x0},{y0}");
+    assert!(x1 >= 237 && y1 >= 177, "end size {x0},{y0}..{x1},{y1}");
 }
