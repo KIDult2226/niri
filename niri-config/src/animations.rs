@@ -276,7 +276,7 @@ impl Default for WindowCloseAnim {
                 off: false,
                 kind: Kind::Easing(EasingParams {
                     duration_ms: 150,
-                    curve: Curve::EaseOutQuad,
+                    curve: Curve::EaseOutExpo,
                 }),
             },
             custom_shader: None,

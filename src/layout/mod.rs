@@ -107,6 +107,7 @@ pub mod insert_hint_element;
 pub mod minimize_animation;
 mod minimized;
 pub mod monitor;
+pub mod open_morph;
 pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;

@@ -132,24 +132,26 @@ impl OpenAnimation {
 
         if self.origin.is_some()
             && Shaders::get(renderer)
-                .program(ProgramType::Genie)
+                .program(ProgramType::OpenMorph)
                 .is_some()
         {
             if let Some(elem) =
-                self.render_genie(&elem, location, geo_size, scale, alpha, clamped_progress)
+                self.render_morph(&elem, location, geo_size, scale, alpha, clamped_progress)
             {
                 data.id = elem.id().clone();
                 return Ok((elem.into(), data));
             }
         }
 
+        // Kept only as a fallback for renderers without the OpenMorph shader.
+        // Genie must never be the default launch animation.
         if self.origin.is_some()
             && Shaders::get(renderer)
-                .program(ProgramType::OpenMorph)
+                .program(ProgramType::Genie)
                 .is_some()
         {
             if let Some(elem) =
-                self.render_morph(&elem, location, geo_size, scale, alpha, clamped_progress)
+                self.render_genie(&elem, location, geo_size, scale, alpha, clamped_progress)
             {
                 data.id = elem.id().clone();
                 return Ok((elem.into(), data));
@@ -288,13 +290,7 @@ impl OpenAnimation {
         );
 
         let p = progress.clamp(0., 1.);
-        let current = Rectangle::new(
-            icon.loc + (window.loc - icon.loc).upscale(p),
-            Size::from((
-                icon.size.w + (window.size.w - icon.size.w) * p,
-                icon.size.h + (window.size.h - icon.size.h) * p,
-            )),
-        );
+        let current = super::open_morph::morph_rect(icon, window, p);
 
         let texture_rect = [
             (offset.x / geo_size.w) as f32,
@@ -330,7 +326,7 @@ impl OpenAnimation {
         // Show the icon-sized frame almost immediately instead of fading the
         // transition in at the window's final size.
         let fade = (p / 0.04).clamp(0., 1.) as f32;
-        let corner_radius = (10. * (1. - p)) as f32;
+        let corner_radius = super::open_morph::corner_radius(p);
         let uniform_rect = |r: Rectangle<f64, Logical>| {
             [
                 r.loc.x as f32,
