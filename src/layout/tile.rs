@@ -83,6 +83,9 @@ pub struct Tile<W: LayoutElement> {
 
     /// The animation upon opening a window.
     open_animation: Option<OpenAnimation>,
+    /// Launch point captured for the opening animation, relative to the tile.
+    /// Kept after the animation ends so the close animation can return there.
+    open_origin: Option<Point<f64, Logical>>,
 
     /// The animation of the window resizing.
     resize_animation: Option<ResizeAnimation>,
@@ -207,6 +210,7 @@ impl<W: LayoutElement> Tile<W> {
             floating_preset_width_idx: None,
             floating_preset_height_idx: None,
             open_animation: None,
+            open_origin: None,
             resize_animation: None,
             move_x_animation: None,
             move_y_animation: None,
@@ -579,6 +583,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn start_open_animation(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.open_origin = origin;
         self.open_animation = Some(OpenAnimation::new(
             Animation::new(
                 self.clock.clone(),
@@ -589,6 +594,10 @@ impl<W: LayoutElement> Tile<W> {
             ),
             origin,
         ));
+    }
+
+    pub fn open_origin(&self) -> Option<Point<f64, Logical>> {
+        self.open_origin
     }
 
     pub fn resize_animation(&self) -> Option<&Animation> {

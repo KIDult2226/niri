@@ -5054,6 +5054,7 @@ impl<W: LayoutElement> Layout<W> {
                 };
                 let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
+                let open_origin = move_.tile.open_origin();
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5067,7 +5068,14 @@ impl<W: LayoutElement> Layout<W> {
                 let ws = &mut mon.workspaces[idx];
 
                 let tile_pos = tile_pos - ws_geo.loc;
-                ws.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+                ws.start_close_animation_for_tile(
+                    renderer,
+                    snapshot,
+                    tile_size,
+                    tile_pos,
+                    blocker,
+                    open_origin,
+                );
                 return;
             }
         }

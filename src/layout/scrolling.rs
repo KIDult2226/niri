@@ -1486,6 +1486,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             .find(|(tile, _)| tile.window().id() == window)
             .unwrap();
 
+        let open_origin = tile.open_origin();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
@@ -1533,7 +1534,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             tile_pos.x -= offset;
         }
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(
+            renderer, snapshot, tile_size, tile_pos, blocker, open_origin,
+        );
     }
 
     fn start_close_animation_for_tile(
@@ -1543,6 +1546,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
+        open_origin: Option<Point<f64, Logical>>,
     ) {
         let anim = Animation::new(
             self.clock.clone(),
@@ -1560,7 +1564,14 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let scale = Scale::from(self.scale);
         let res = ClosingWindow::new(
-            renderer, snapshot, scale, tile_size, tile_pos, blocker, anim,
+            renderer,
+            snapshot,
+            scale,
+            tile_size,
+            tile_pos,
+            blocker,
+            anim,
+            open_origin,
         );
         match res {
             Ok(closing) => {

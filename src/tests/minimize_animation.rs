@@ -1254,7 +1254,10 @@ fn egl_export_open_origin_sequence() {
         r#"
         layout { gaps 0; border { off; }; focus-ring { off; }; shadow { off; }; }
         hotkey-overlay { skip-at-startup; }
-        animations { window-open { duration-ms 1000; curve "linear"; from-pointer; }; }
+        animations {
+            window-open { duration-ms 1000; curve "linear"; from-pointer; };
+            window-close { duration-ms 1000; curve "linear"; };
+        }
         "#,
     )
     .unwrap();
@@ -1268,7 +1271,7 @@ fn egl_export_open_origin_sequence() {
         .last_pointer_press
         .set(Some((Point::from((100., 500.)), Instant::now())));
     set_time(f.niri(), Duration::ZERO);
-    let (_surface, _id) = window(&mut f, client, [0, 0, u32::MAX]);
+    let (surface, _id) = window(&mut f, client, [0, 0, u32::MAX]);
 
     let output = f.niri_output(1);
     let blue_bbox = |frame: &[u8]| -> Option<(usize, usize, usize, usize)> {
@@ -1311,4 +1314,33 @@ fn egl_export_open_origin_sequence() {
     let (x0, y0, x1, y1) = end.expect("no blue pixels at 999 ms");
     assert!(x0 <= 2 && y0 <= 2, "end origin {x0},{y0}");
     assert!(x1 >= 237 && y1 >= 177, "end size {x0},{y0}..{x1},{y1}");
+
+    // Closing must fold the same window back into the launch point.
+    f.niri_complete_animations();
+    set_time(f.niri(), Duration::ZERO);
+    f.client(client).window(&surface).xdg_toplevel.destroy();
+    f.double_roundtrip(client);
+
+    let mut close_start = None;
+    let mut close_end = None;
+    for ms in [0u64, 50, 100, 200, 350, 500, 750, 900] {
+        set_time(f.niri(), Duration::from_millis(ms));
+        f.niri().advance_animations();
+        let frame = pixels(&mut f, &output, RenderTarget::Output);
+        if ms == 0 {
+            close_start = blue_bbox(&frame);
+        } else if ms == 900 {
+            close_end = blue_bbox(&frame);
+        }
+        save_frame(&format!("close-{ms:04}"), &frame);
+    }
+
+    let (x0, y0, x1, y1) = close_start.expect("no blue pixels at close start");
+    assert!(x0 <= 2 && y0 <= 2, "close start origin {x0},{y0}");
+    assert!(x1 >= 237 && y1 >= 177, "close start size {x0},{y0}..{x1},{y1}");
+
+    let (x0, y0, x1, y1) = close_end.expect("no blue pixels at close end");
+    assert!(((x0 + x1) as f64 / 2. - 100.).abs() < 30., "close end x {x0}..{x1}");
+    assert!(((y0 + y1) as f64 / 2. - 500.).abs() < 30., "close end y {y0}..{y1}");
+    assert!(x1 - x0 < 100, "close end too wide: {x0}..{x1}");
 }
