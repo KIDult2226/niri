@@ -23,6 +23,7 @@ pub struct OpenAnimation {
     random_seed: f32,
     buffer: OffscreenBuffer,
     origin: Option<Point<f64, Logical>>,
+    icon_size: f64,
 }
 
 niri_render_elements! {
@@ -34,11 +35,24 @@ niri_render_elements! {
 
 impl OpenAnimation {
     pub fn new(anim: Animation, origin: Option<Point<f64, Logical>>) -> Self {
+        Self::new_with_icon_size(anim, origin, 48.0)
+    }
+
+    pub fn new_with_icon_size(
+        anim: Animation,
+        origin: Option<Point<f64, Logical>>,
+        icon_size: f64,
+    ) -> Self {
         Self {
             anim,
             random_seed: fastrand::f32(),
             buffer: OffscreenBuffer::default(),
             origin,
+            icon_size: if icon_size.is_finite() && icon_size > 0. {
+                icon_size
+            } else {
+                48.0
+            },
         }
     }
 
@@ -135,9 +149,16 @@ impl OpenAnimation {
                 .program(ProgramType::OpenMorph)
                 .is_some()
         {
-            if let Some(elem) =
-                self.render_morph(&elem, location, geo_size, scale, alpha, clamped_progress)
-            {
+            let (morph_t, bounce_scale) = self.anim.morph_progress();
+            if let Some(elem) = self.render_morph(
+                &elem,
+                location,
+                geo_size,
+                scale,
+                alpha,
+                morph_t,
+                bounce_scale,
+            ) {
                 data.id = elem.id().clone();
                 return Ok((elem.into(), data));
             }
@@ -150,23 +171,27 @@ impl OpenAnimation {
                 .program(ProgramType::Genie)
                 .is_some()
         {
+            let (morph_t, _) = self.anim.morph_progress();
             if let Some(elem) =
-                self.render_genie(&elem, location, geo_size, scale, alpha, clamped_progress)
+                self.render_genie(&elem, location, geo_size, scale, alpha, morph_t)
             {
                 data.id = elem.id().clone();
                 return Ok((elem.into(), data));
             }
         }
 
-        let elem = elem.with_alpha(clamped_progress as f32 * alpha);
+        let (morph_t, bounce_scale) = self.anim.morph_progress();
+        let e = super::open_morph::emphasized(morph_t);
+        let elem = elem.with_alpha(morph_t as f32 * alpha);
 
         let center = self
             .origin
+            .map(|origin| origin - location)
             .unwrap_or_else(|| geo_size.to_point().downscale(2.));
         let elem = RescaleRenderElement::from_element(
             elem,
             center.to_physical_precise_round(scale),
-            (progress / 2. + 0.5).max(0.),
+            ((0.8 + 0.2 * e) * bounce_scale).max(0.),
         );
 
         let elem = RelocateRenderElement::from_element(
@@ -196,8 +221,8 @@ impl OpenAnimation {
         let offset = elem.offset();
 
         let window = Rectangle::new(location, geo_size);
-        let icon_size = 48.0;
-        let center = location + origin;
+        let icon_size = self.icon_size;
+        let center = origin;
         let target = Rectangle::new(
             Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
             Size::from((icon_size, icon_size)),
@@ -275,6 +300,7 @@ impl OpenAnimation {
         scale: Scale<f64>,
         alpha: f32,
         progress: f64,
+        bounce_scale: f64,
     ) -> Option<ShaderRenderElement> {
         let origin = self.origin?;
         let texture = elem.texture();
@@ -282,15 +308,15 @@ impl OpenAnimation {
         let offset = elem.offset();
 
         let window = Rectangle::new(location, geo_size);
-        let icon_size = 48.0;
-        let center = location + origin;
+        let icon_size = self.icon_size;
+        let center = origin;
         let icon = Rectangle::new(
             Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
             Size::from((icon_size, icon_size)),
         );
 
         let p = progress.clamp(0., 1.);
-        let current = super::open_morph::morph_rect(icon, window, p);
+        let current = super::open_morph::morph_rect_with_bounce(icon, window, p, bounce_scale);
 
         let texture_rect = [
             (offset.x / geo_size.w) as f32,
@@ -299,7 +325,7 @@ impl OpenAnimation {
             (texture_size.h / geo_size.h) as f32,
         ];
 
-        let mut area = icon.merge(window);
+        let mut area = icon.merge(window).merge(current);
         let pad = Point::from((
             offset
                 .x
@@ -325,7 +351,7 @@ impl OpenAnimation {
 
         // Show the icon-sized frame almost immediately instead of fading the
         // transition in at the window's final size.
-        let fade = (p / 0.04).clamp(0., 1.) as f32;
+        let fade = (p / 0.08).clamp(0., 1.) as f32;
         let corner_radius = super::open_morph::corner_radius(p);
         let uniform_rect = |r: Rectangle<f64, Logical>| {
             [

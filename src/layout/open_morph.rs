@@ -84,26 +84,48 @@ pub(crate) fn app_open_x(t: f64) -> f64 {
 /// the same function with `1 - progress`, which makes open and close exactly
 /// time-symmetric.
 pub(crate) fn morph_rect(
-    icon: Rectangle<f64, Logical>,
-    window: Rectangle<f64, Logical>,
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
     progress: f64,
 ) -> Rectangle<f64, Logical> {
-    let tx = app_open_x(progress);
-    let ty = emphasized(progress);
-    Rectangle::new(
-        Point::from((
-            icon.loc.x + (window.loc.x - icon.loc.x) * tx,
-            icon.loc.y + (window.loc.y - icon.loc.y) * ty,
-        )),
-        Size::from((
-            icon.size.w + (window.size.w - icon.size.w) * ty,
-            icon.size.h + (window.size.h - icon.size.h) * ty,
-        )),
-    )
+    let p = progress.clamp(0., 1.);
+    let tx = app_open_x(p);
+    let ty = emphasized(p);
+    let from_cx = from.loc.x + from.size.w * 0.5;
+    let from_cy = from.loc.y + from.size.h * 0.5;
+    let to_cx = to.loc.x + to.size.w * 0.5;
+    let to_cy = to.loc.y + to.size.h * 0.5;
+    let cx = from_cx + (to_cx - from_cx) * tx;
+    let cy = from_cy + (to_cy - from_cy) * ty;
+    let w = from.size.w + (to.size.w - from.size.w) * ty;
+    let h = from.size.h + (to.size.h - from.size.h) * ty;
+    Rectangle::new(Point::from((cx - w * 0.5, cy - h * 0.5)), Size::from((w, h)))
+}
+
+pub(crate) fn morph_rect_with_bounce(
+    from: Rectangle<f64, Logical>,
+    to: Rectangle<f64, Logical>,
+    progress: f64,
+    bounce_scale: f64,
+) -> Rectangle<f64, Logical> {
+    let mut rect = morph_rect(from, to, progress);
+    if (bounce_scale - 1.).abs() > 1e-6 {
+        let cx = rect.loc.x + rect.size.w * 0.5;
+        let cy = rect.loc.y + rect.size.h * 0.5;
+        rect.size.w = (rect.size.w * bounce_scale).max(1.);
+        rect.size.h = (rect.size.h * bounce_scale).max(1.);
+        rect.loc.x = cx - rect.size.w * 0.5;
+        rect.loc.y = cy - rect.size.h * 0.5;
+    }
+    rect
 }
 
 pub(crate) fn corner_radius(progress: f64) -> f32 {
     (14. * (1. - emphasized(progress))) as f32
+}
+
+pub(crate) fn closing_corner_radius(progress: f64) -> f32 {
+    (14. * emphasized(progress)) as f32
 }
 
 #[cfg(test)]
@@ -133,25 +155,73 @@ mod tests {
         let window = rect(100., 20., 800., 600.);
         assert_eq!(morph_rect(icon, window, 0.), icon);
         assert_eq!(morph_rect(icon, window, 1.), window);
+        assert_eq!(morph_rect(window, icon, 0.), window);
+        assert_eq!(morph_rect(window, icon, 1.), icon);
     }
 
     #[test]
-    fn closing_is_the_exact_time_reverse_of_opening() {
+    fn morph_interpolates_center_and_size_cleanly() {
+        let icon = rect(900., 1020., 48., 48.);
+        let window = rect(12., 12., 940., 1000.);
+        let p = 0.25;
+        let current = morph_rect(icon, window, p);
+        let cur_cx = current.loc.x + current.size.w * 0.5;
+        let cur_cy = current.loc.y + current.size.h * 0.5;
+        let icon_cx = icon.loc.x + icon.size.w * 0.5;
+        let icon_cy = icon.loc.y + icon.size.h * 0.5;
+        let win_cx = window.loc.x + window.size.w * 0.5;
+        let win_cy = window.loc.y + window.size.h * 0.5;
+        let expected_cx = icon_cx + (win_cx - icon_cx) * app_open_x(p);
+        let expected_cy = icon_cy + (win_cy - icon_cy) * emphasized(p);
+        assert!((cur_cx - expected_cx).abs() < 1e-9);
+        assert!((cur_cy - expected_cy).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_and_close_use_symmetric_forward_aosp_morph() {
         let icon = rect(40., 80., 48., 48.);
         let window = rect(100., 20., 800., 600.);
-        // closing_window.rs evaluates morph_rect(icon, window, 1 - p).
-        let closing = |p: f64| morph_rect(icon, window, 1. - p);
-        assert_eq!(closing(0.), window);
-        assert_eq!(closing(1.), icon);
-        for i in 0..=20 {
-            let p = i as f64 / 20.;
-            assert_eq!(closing(p), morph_rect(icon, window, 1. - p));
-        }
+        let open = |p: f64| morph_rect(icon, window, p);
+        let close = |p: f64| morph_rect(window, icon, p);
+        assert_eq!(open(0.), icon);
+        assert_eq!(open(1.), window);
+        assert_eq!(close(0.), window);
+        assert_eq!(close(1.), icon);
+        // Same ease-out spatial curve in opposite direction:
+        // half-way through, close has covered the same normalized fraction from window->icon
+        // as open covered from icon->window.
+        let o_mid = open(0.5);
+        let c_mid = close(0.5);
+        assert!(((o_mid.size.w - icon.size.w) / (window.size.w - icon.size.w)
+            - (window.size.w - c_mid.size.w) / (window.size.w - icon.size.w))
+            .abs()
+            < 1e-9);
+    }
+
+    #[test]
+    fn emphasized_is_continuous_across_segment_boundary() {
+        assert!((emphasized(0.166666) - 0.4).abs() < 1e-3);
+        assert!((emphasized(0.17) - 0.4).abs() < 0.05);
+        assert!(emphasized(0.17) >= emphasized(0.166666));
+    }
+
+    #[test]
+    fn bounce_scales_around_center_and_settles() {
+        let icon = rect(40., 80., 48., 48.);
+        let window = rect(100., 20., 800., 600.);
+        let b = morph_rect_with_bounce(icon, window, 1.0, 1.05);
+        assert!((b.size.w - window.size.w * 1.05).abs() < 1e-9);
+        let win_cx = window.loc.x + window.size.w * 0.5;
+        let b_cx = b.loc.x + b.size.w * 0.5;
+        assert!((b_cx - win_cx).abs() < 1e-9);
+        assert_eq!(morph_rect_with_bounce(icon, window, 1.0, 1.0), window);
     }
 
     #[test]
     fn corner_radius_matches_endpoints() {
         assert_eq!(corner_radius(0.), 14.);
         assert_eq!(corner_radius(1.), 0.);
+        assert_eq!(closing_corner_radius(0.), 0.);
+        assert_eq!(closing_corner_radius(1.), 14.);
     }
 }

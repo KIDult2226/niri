@@ -56,8 +56,11 @@ pub struct ClosingWindow {
     /// The closing animation.
     anim_state: AnimationState,
 
-    /// Launch point captured when the window opened, relative to the tile.
+    /// Launch point captured when the window opened, in output-local logical coordinates.
     open_origin: Option<Point<f64, Logical>>,
+
+    /// Logical size of the launch icon in pixels.
+    icon_size: f64,
 
     /// Random seed for the shader.
     random_seed: f32,
@@ -157,7 +160,14 @@ impl ClosingWindow {
             anim_state: AnimationState::new(blocker, anim),
             random_seed: fastrand::f32(),
             open_origin,
+            icon_size: 48.0,
         })
+    }
+
+    pub fn set_icon_size(&mut self, icon_size: f64) {
+        if icon_size.is_finite() && icon_size > 0. {
+            self.icon_size = icon_size;
+        }
     }
 
     pub fn advance_animations(&mut self) {
@@ -275,21 +285,23 @@ impl ClosingWindow {
             return Some(elem.into());
         }
 
+        let (morph_t, _) = anim.morph_progress();
         if let Some(elem) = self.render_origin(
             ctx.renderer,
             view_rect,
             scale,
             buffer,
             offset,
-            clamped_progress,
+            morph_t,
         ) {
             return Some(elem.into());
         }
 
+        let e = super::open_morph::emphasized(morph_t);
         let elem = TextureRenderElement::from_texture_buffer(
             buffer.clone(),
             Point::from((0., 0.)),
-            1. - clamped_progress as f32,
+            (1. - morph_t) as f32,
             None,
             None,
             Kind::Unspecified,
@@ -301,7 +313,7 @@ impl ClosingWindow {
         let elem = RescaleRenderElement::from_element(
             elem,
             (center - offset).to_physical_precise_round(scale),
-            ((1. - clamped_progress) / 5. + 0.8).max(0.),
+            (1. - 0.2 * e).max(0.),
         );
 
         let mut location = self.pos + offset;
@@ -329,8 +341,8 @@ impl ClosingWindow {
         let origin = self.open_origin?;
         let p = progress.clamp(0., 1.);
         let window = Rectangle::new(self.pos - view_rect.loc, self.geo_size);
-        let icon_size = 48.0;
-        let center = window.loc + origin;
+        let icon_size = self.icon_size;
+        let center = origin;
         let icon = Rectangle::new(
             Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
             Size::from((icon_size, icon_size)),
@@ -361,11 +373,10 @@ impl ClosingWindow {
             .is_some();
 
         if morph {
-            // Closing is the exact time reverse of opening: evaluate the same
-            // AOSP morph at 1 - p, so X/Y/size/radius land back on the origin.
-            let q = 1. - p;
-            let current = super::open_morph::morph_rect(icon, window, q);
-            let mut area = window.merge(icon);
+            // Closing uses the symmetric forward AOSP morph from window -> icon,
+            // matching opening's curve, timing, corner radius, and fade.
+            let current = super::open_morph::morph_rect_with_bounce(window, icon, p, 1.0);
+            let mut area = window.merge(icon).merge(current);
             let pad = Point::from((
                 buffer_offset
                     .x
@@ -387,8 +398,8 @@ impl ClosingWindow {
                 .to_physical_precise_up::<f64, i32>(scale.x)
                 .to_f64()
                 .to_logical(scale.x);
-            let alpha = ((1. - p) / 0.04).clamp(0., 1.) as f32;
-            let corner_radius = super::open_morph::corner_radius(q);
+            let alpha = ((1. - p) / 0.08).clamp(0., 1.) as f32;
+            let corner_radius = super::open_morph::closing_corner_radius(p);
             return Some(
                 ShaderRenderElement::new(
                     ProgramType::OpenMorph,
