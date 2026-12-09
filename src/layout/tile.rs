@@ -605,13 +605,11 @@ impl<W: LayoutElement> Tile<W> {
     /// fade the real window in after the card has expanded.
     pub fn start_placeholder_launch(&mut self, origin: Option<Point<f64, Logical>>) {
         self.open_origin = origin;
-        let config = niri_config::Animation {
-            off: false,
-            kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
-                duration_ms: 120,
-                curve: niri_config::animations::Curve::CubicBezier(1.0, 0.0, 0.4, 1.0),
-            }),
-        };
+        // The shell card owns the visual morph; niri only fades the real
+        // window in underneath it. Use the configured window-open timing so
+        // DMS's duration/slowdown and animations.off stay authoritative.
+        let mut config = self.options.animations.window_open.anim;
+        config.off = self.options.animations.off || config.off;
         self.animate_alpha(0., 1., config);
     }
 
