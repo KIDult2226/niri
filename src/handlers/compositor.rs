@@ -85,6 +85,7 @@ impl CompositorHandler for State {
                         state,
                         activation_token_data,
                         wants_minimized,
+                        placeholder_launch,
                     } = entry.remove();
 
                     window.on_commit();
@@ -254,10 +255,25 @@ impl CompositorHandler for State {
                     }
 
                     if let Some(output) = output {
-                        let origin = self.niri.open_animation_origin(&output, surface);
-                        self.niri
-                            .layout
-                            .start_open_animation_for_window(&window, origin);
+                        if placeholder_launch.is_some() {
+                            let origin = placeholder_launch
+                                .and_then(|placeholder| placeholder.origin)
+                                .and_then(|global| {
+                                    let out_geo = self
+                                        .niri
+                                        .global_space
+                                        .output_geometry(&output)?;
+                                    let tile_loc =
+                                        self.niri.layout.window_tile_location(surface)?;
+                                    Some(global - out_geo.loc.to_f64() - tile_loc)
+                                });
+                            self.niri.layout.start_placeholder_launch_for_window(&window, origin);
+                        } else {
+                            let origin = self.niri.open_animation_origin(&output, surface);
+                            self.niri
+                                .layout
+                                .start_open_animation_for_window(&window, origin);
+                        }
 
                         let new_focus = self.niri.layout.focus().map(|m| &m.window);
                         if new_focus == Some(&window) {

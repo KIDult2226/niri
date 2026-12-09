@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use calloop::Interest;
+use serde::Deserialize;
 use niri_config::PresetSize;
 use smithay::backend::input::InputTime;
 use smithay::desktop::{
@@ -43,8 +44,10 @@ use crate::layout::ActivateWindow;
 use crate::niri::{CastTarget, PopupGrabState, State};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
-    get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state, ResizeEdge,
+    get_credentials_for_surface, get_monotonic_time, output_matches_name, send_scale_transform,
+    update_tiled_state, with_toplevel_role, ResizeEdge,
 };
+use crate::window::unmapped::PlaceholderLaunch;
 use crate::window::{InitialConfigureState, ResolvedWindowRules, Unmapped, WindowRef};
 
 impl XdgShellHandler for State {
@@ -54,7 +57,9 @@ impl XdgShellHandler for State {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface().clone();
-        let unmapped = Unmapped::new(Window::new_wayland_window(surface));
+        let placeholder_launch = self.read_placeholder_launch(&wl_surface);
+        let mut unmapped = Unmapped::new(Window::new_wayland_window(surface));
+        unmapped.placeholder_launch = placeholder_launch;
         let existing = self.niri.unmapped_windows.insert(wl_surface, unmapped);
         assert!(existing.is_none());
     }
@@ -1116,14 +1121,139 @@ impl XdgForeignHandler for State {
     }
 }
 
+#[derive(Deserialize)]
+struct LaunchHintFile {
+    app_id: String,
+    origin: [f64; 2],
+    created: u64,
+}
+
+fn normalize_launch_app_id(id: &str) -> String {
+    id.trim()
+        .strip_suffix(".desktop")
+        .unwrap_or(id.trim())
+        .to_ascii_lowercase()
+}
+
+fn launch_hint_dir() -> Option<std::path::PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    Some(std::path::PathBuf::from(runtime).join("niri/launch-hints"))
+}
+
+fn parse_placeholder_env(env: &[u8]) -> Option<PlaceholderLaunch> {
+    let mut marked = false;
+    let mut origin = None;
+    for entry in env.split(|b| *b == 0) {
+        if entry == b"DMS_LAUNCH_PLACEHOLDER=1" {
+            marked = true;
+        } else if let Some(value) = entry.strip_prefix(b"DMS_LAUNCH_ORIGIN=") {
+            if let Ok(text) = std::str::from_utf8(value) {
+                let mut parts = text.split(',');
+                if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
+                    if let (Ok(x), Ok(y)) = (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
+                        origin = Some(Point::from((x, y)));
+                    }
+                }
+            }
+        }
+    }
+    marked.then_some(PlaceholderLaunch { origin })
+}
+
+impl State {
+    fn read_placeholder_launch(&mut self, surface: &WlSurface) -> Option<PlaceholderLaunch> {
+        let credentials = get_credentials_for_surface(surface)?;
+        let pid = u32::try_from(credentials.pid).ok()?;
+        if self.niri.consumed_placeholder_pids.contains(&pid) {
+            return None;
+        }
+
+        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let mut hint = parse_placeholder_env(&env)?;
+        self.niri.consumed_placeholder_pids.insert(pid);
+
+        if hint.origin.is_none() {
+            hint.origin = self.niri.last_pointer_press.get().and_then(|(pos, time)| {
+                (time.elapsed() < std::time::Duration::from_secs(5)).then_some(pos)
+            });
+        }
+        Some(hint)
+    }
+
+    fn take_launch_hint(&self, toplevel: &ToplevelSurface) -> Option<PlaceholderLaunch> {
+        let dir = launch_hint_dir()?;
+        let _ = std::fs::create_dir_all(&dir);
+        let app_id = with_toplevel_role(toplevel, |role| {
+            normalize_launch_app_id(role.app_id.as_deref().unwrap_or(""))
+        });
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
+
+        let mut exact = None;
+        let mut fallback: Option<(u64, std::path::PathBuf, LaunchHintFile)> = None;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(bytes) = std::fs::read(&path).ok() else {
+                continue;
+            };
+            let Ok(hint) = serde_json::from_slice::<LaunchHintFile>(&bytes) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if now.saturating_sub(hint.created) > 30_000 {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if !hint.origin.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+
+            let hint_id = normalize_launch_app_id(&hint.app_id);
+            let matched = hint_id == app_id
+                || (!hint_id.is_empty()
+                    && !app_id.is_empty()
+                    && (hint_id.contains(&app_id) || app_id.contains(&hint_id)));
+            if matched {
+                exact = Some((path, hint));
+                break;
+            }
+            if fallback
+                .as_ref()
+                .is_none_or(|(created, _, _)| hint.created > *created)
+            {
+                fallback = Some((hint.created, path, hint));
+            }
+        }
+
+        let (path, hint) = exact.or_else(|| fallback.map(|(_, path, hint)| (path, hint)))?;
+        let _ = std::fs::remove_file(path);
+        Some(PlaceholderLaunch {
+            origin: Some(Point::from((hint.origin[0], hint.origin[1]))),
+        })
+    }
+}
+
 impl State {
     pub fn send_initial_configure(&mut self, toplevel: &ToplevelSurface) {
         let _span = tracy_client::span!("State::send_initial_configure");
 
+        let launch_hint = self.take_launch_hint(toplevel);
         let Some(unmapped) = self.niri.unmapped_windows.get_mut(toplevel.wl_surface()) else {
             error!("window must be present in unmapped_windows in send_initial_configure()");
             return;
         };
+        if let Some(hint) = launch_hint {
+            unmapped.placeholder_launch = Some(hint);
+        }
 
         let config = self.niri.config.borrow();
         let rules = ResolvedWindowRules::compute(
@@ -1693,4 +1823,21 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
             state.niri.layout.clear_unmap_snapshot(&window);
         }
     })
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+
+    #[test]
+    fn parses_launch_placeholder_env() {
+        let env = b"FOO=1\0DMS_LAUNCH_PLACEHOLDER=1\0DMS_LAUNCH_ORIGIN=100.5,500\0";
+        let hint = parse_placeholder_env(env).expect("marker");
+        assert_eq!(hint.origin, Some(Point::from((100.5, 500.))));
+
+        let no_origin = parse_placeholder_env(b"DMS_LAUNCH_PLACEHOLDER=1\0").expect("marker");
+        assert_eq!(no_origin.origin, None);
+
+        assert!(parse_placeholder_env(b"OTHER=1\0").is_none());
+    }
 }

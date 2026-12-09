@@ -2,9 +2,18 @@ use niri_config::PresetSize;
 use smithay::desktop::Window;
 use smithay::output::Output;
 use smithay::wayland::shell::xdg::ToplevelSurface;
+use smithay::utils::{Logical, Point};
 use smithay::wayland::xdg_activation::XdgActivationTokenData;
 
 use super::ResolvedWindowRules;
+
+/// Launch hint from the shell: the window is covered by a shell-managed
+/// placeholder, so the compositor must not run its own open animation.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaceholderLaunch {
+    /// Global logical point the launch came from, for close symmetry.
+    pub origin: Option<Point<f64, Logical>>,
+}
 
 #[derive(Debug)]
 pub struct Unmapped {
@@ -14,6 +23,8 @@ pub struct Unmapped {
     pub activation_token_data: Option<XdgActivationTokenData>,
     /// A minimize request received before the first buffer was committed.
     pub wants_minimized: bool,
+    /// Set when the launcher is showing a placeholder for this window.
+    pub placeholder_launch: Option<PlaceholderLaunch>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -90,6 +101,7 @@ impl Unmapped {
             },
             activation_token_data: None,
             wants_minimized: false,
+            placeholder_launch: None,
         }
     }
 
