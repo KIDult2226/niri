@@ -1583,6 +1583,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
     }
 
+    pub fn start_placeholder_launch(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        for col in &mut self.columns {
+            for tile in &mut col.tiles {
+                if tile.window().id() == id {
+                    tile.start_placeholder_launch(origin);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn start_open_animation(
         &mut self,
         id: &W::Id,

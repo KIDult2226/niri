@@ -1887,6 +1887,15 @@ impl<W: LayoutElement> Workspace<W> {
         );
     }
 
+    pub fn start_placeholder_launch(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        self.scrolling.start_placeholder_launch(id, origin)
+            || self.floating.start_placeholder_launch(id, origin)
+    }
+
     pub fn start_open_animation(
         &mut self,
         id: &W::Id,

@@ -600,6 +600,21 @@ impl<W: LayoutElement> Tile<W> {
         self.open_origin
     }
 
+    /// Placeholder-managed launch: keep the origin for close symmetry, but
+    /// let the shell's launch card do the transition. Hide the first frames and
+    /// fade the real window in after the card has expanded.
+    pub fn start_placeholder_launch(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.open_origin = origin;
+        let config = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                duration_ms: 450,
+                curve: niri_config::animations::Curve::CubicBezier(1.0, 0.0, 0.4, 1.0),
+            }),
+        };
+        self.animate_alpha(0., 1., config);
+    }
+
     pub fn resize_animation(&self) -> Option<&Animation> {
         self.resize_animation.as_ref().map(|resize| &resize.anim)
     }

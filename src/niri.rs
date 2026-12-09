@@ -248,6 +248,9 @@ pub struct Niri {
     /// Last pointer or touch press, used to anchor window-open animations.
     pub last_pointer_press: Cell<Option<(Point<f64, Logical>, Instant)>>,
 
+    /// PIDs whose first toplevel was already handed to the shell placeholder.
+    pub consumed_placeholder_pids: std::collections::HashSet<u32>,
+
     /// Whether the at-startup=true window rules are active.
     pub is_at_startup: bool,
 
@@ -3174,6 +3177,7 @@ impl Niri {
             is_session_instance,
             start_time: Instant::now(),
             last_pointer_press: Cell::new(None),
+            consumed_placeholder_pids: std::collections::HashSet::new(),
             is_at_startup: true,
             clock: animation_clock,
 

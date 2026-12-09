@@ -4924,6 +4924,18 @@ impl<W: LayoutElement> Layout<W> {
         self.toggle_overview();
     }
 
+    pub fn start_placeholder_launch_for_window(
+        &mut self,
+        window: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) {
+        for ws in self.workspaces_mut() {
+            if ws.start_placeholder_launch(window, origin) {
+                return;
+            }
+        }
+    }
+
     pub fn start_open_animation_for_window(
         &mut self,
         window: &W::Id,
