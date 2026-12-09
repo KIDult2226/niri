@@ -43,6 +43,7 @@ use crate::input::{AnyStartData, DOUBLE_CLICK_TIME};
 use crate::layout::ActivateWindow;
 use crate::niri::{CastTarget, PopupGrabState, State};
 use crate::utils::transaction::Transaction;
+use niri_ipc::Event;
 use crate::utils::{
     get_credentials_for_surface, get_monotonic_time, output_matches_name, send_scale_transform,
     update_tiled_state, with_toplevel_role, ResizeEdge,
@@ -1262,6 +1263,7 @@ impl State {
             self.niri.is_at_startup,
         );
 
+        let placeholder_launch = unmapped.placeholder_launch.is_some();
         let Unmapped { window, state, .. } = unmapped;
 
         let InitialConfigureState::NotConfigured {
@@ -1382,6 +1384,32 @@ impl State {
                 is_floating,
                 &rules,
             );
+
+            if placeholder_launch && toplevel.parent().is_none() {
+                if let Some(size) = toplevel.with_pending_state(|state| state.size) {
+                if let Some(rect) = ws.preview_new_window_rect(
+                    size.w as f64,
+                    size.h as f64,
+                    is_floating,
+                ) {
+                    let app_id = with_toplevel_role(toplevel, |role| {
+                        role.app_id.clone().unwrap_or_default()
+                    });
+                    let output = mon
+                        .map(|mon| mon.output().name().to_string())
+                        .unwrap_or_default();
+                    if let Some(ipc) = self.niri.ipc_server.as_ref() {
+                        ipc.send_event(Event::WindowPending {
+                            app_id,
+                            workspace_id: ws.id().get(),
+                            output,
+                            tile_pos: [rect.loc.x, rect.loc.y],
+                            tile_size: [rect.size.w, rect.size.h],
+                        });
+                    }
+                }
+                }
+            }
         }
 
         // Set the tiled state for the initial configure.

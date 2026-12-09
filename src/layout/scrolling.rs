@@ -2512,6 +2512,43 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             })
     }
 
+    /// Predict the tile rect of a new normal window opened as a new column.
+    ///
+    /// This is used for the pre-first-buffer launch placeholder. The exact rect is
+    /// sent again with WindowOpenedOrChanged once the window actually maps.
+    pub fn preview_new_column_rect(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> Rectangle<f64, Logical> {
+        let gaps = self.options.layout.gaps;
+        let idx = if self.columns.is_empty() {
+            0
+        } else {
+            self.active_column_idx + 1
+        };
+        let col_x = self.column_x(idx);
+        let active_x = if self.columns.is_empty() {
+            0.
+        } else {
+            self.column_x(self.active_column_idx)
+        };
+        let offset = self.compute_new_view_offset_fit(None, col_x, width, SizingMode::Normal);
+        let view_pos = active_x + offset;
+        let tile_off = self
+            .columns
+            .iter()
+            .find_map(|col| col.tiles().next().map(|(_, off)| off))
+            .unwrap_or_else(|| Point::from((gaps, self.working_area.loc.y + gaps)));
+        let pos = Point::from((col_x - view_pos, 0.)) + tile_off;
+        let h = if height > 0. {
+            height
+        } else {
+            self.working_area.size.h - gaps * 2.
+        };
+        Rectangle::new(pos, Size::from((width, h)))
+    }
+
     pub fn tiles_with_ipc_layouts(&self) -> impl Iterator<Item = (&Tile<W>, WindowLayout)> {
         let scale = self.scale;
         let view = Rectangle::from_size(self.view_size);

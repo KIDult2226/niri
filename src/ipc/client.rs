@@ -498,6 +498,18 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::WindowOpenedOrChanged { window } => {
                         println!("Window opened or changed: {window:?}");
                     }
+                    Event::WindowPending {
+                        app_id,
+                        workspace_id,
+                        output,
+                        tile_pos,
+                        tile_size,
+                    } => {
+                        println!(
+                            "Window pending: app_id={app_id} workspace={workspace_id} \
+                             output={output} pos={tile_pos:?} size={tile_size:?}"
+                        );
+                    }
                     Event::WindowClosed { id } => {
                         println!("Window closed: {id}");
                     }
