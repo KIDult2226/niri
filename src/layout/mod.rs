@@ -68,17 +68,20 @@ use crate::layout::scrolling::ScrollDirection;
 pub(crate) fn nearest_outer_edge(
     window: Rectangle<f64, Logical>,
     point: Point<f64, Logical>,
-) -> (f32, f64) {
+) -> Option<(f32, f64)> {
     let candidates = [
         (0_f32, point.y - (window.loc.y + window.size.h)),
         (1_f32, window.loc.x - point.x),
         (2_f32, point.x - (window.loc.x + window.size.w)),
         (3_f32, window.loc.y - point.y),
     ];
+    // A point inside the window has negative distance to every edge. Those
+    // edges must not win just because their absolute distance is small: the
+    // animation origin is only meaningful outside the window.
     candidates
         .into_iter()
+        .filter(|(_, distance)| *distance > 0.)
         .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .unwrap_or((0.0, f64::NEG_INFINITY))
 }
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
@@ -5349,5 +5352,35 @@ fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f
         (1. - p * (1. - zoom)).max(0.0001)
     } else {
         1.
+    }
+}
+
+#[cfg(test)]
+mod nearest_outer_edge_tests {
+    use super::nearest_outer_edge;
+    use smithay::utils::{Logical, Point, Rectangle, Size};
+
+    fn window() -> Rectangle<f64, Logical> {
+        Rectangle::new(Point::from((0., 0.)), Size::from((100., 100.)))
+    }
+
+    #[test]
+    fn outside_edge_beats_close_interior_edge() {
+        // 60 px below the bottom edge, 20 px inside the left edge.
+        let (edge, distance) = nearest_outer_edge(window(), Point::from((20., 160.))).unwrap();
+        assert_eq!(edge, 0_f32);
+        assert_eq!(distance, 60_f64);
+    }
+
+    #[test]
+    fn inside_point_has_no_outer_edge() {
+        assert_eq!(nearest_outer_edge(window(), Point::from((50., 50.))), None);
+    }
+
+    #[test]
+    fn picks_nearest_positive_edge() {
+        let (edge, distance) = nearest_outer_edge(window(), Point::from((-20., 50.))).unwrap();
+        assert_eq!(edge, 1_f32);
+        assert_eq!(distance, 20_f64);
     }
 }

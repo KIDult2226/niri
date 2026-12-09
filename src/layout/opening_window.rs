@@ -205,10 +205,7 @@ impl OpenAnimation {
         // interior points (app-drawer tiles, list rows) use the container
         // transform instead.
         let point = center;
-        let (edge, delta) = super::nearest_outer_edge(window, point);
-        if delta <= 0. {
-            return None;
-        }
+        let (edge, _delta) = super::nearest_outer_edge(window, point)?;
 
         let texture_rect = [
             (offset.x / geo_size.w) as f32,
