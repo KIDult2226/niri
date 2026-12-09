@@ -354,7 +354,9 @@ impl ClosingWindow {
         };
 
         let point = center;
-        let (edge, delta) = super::nearest_outer_edge(window, point);
+        let Some((edge, delta)) = super::nearest_outer_edge(window, point) else {
+            return None;
+        };
 
         let genie = Shaders::get(renderer)
             .program(ProgramType::Genie)
