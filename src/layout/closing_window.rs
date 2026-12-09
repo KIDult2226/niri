@@ -56,6 +56,9 @@ pub struct ClosingWindow {
     /// The closing animation.
     anim_state: AnimationState,
 
+    /// Launch point captured when the window opened, relative to the tile.
+    open_origin: Option<Point<f64, Logical>>,
+
     /// Random seed for the shader.
     random_seed: f32,
 }
@@ -99,6 +102,7 @@ impl ClosingWindow {
         pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
         anim: Animation,
+        open_origin: Option<Point<f64, Logical>>,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("ClosingWindow::new");
 
@@ -152,6 +156,7 @@ impl ClosingWindow {
             buffer_with_blocked_out_bg_offset,
             anim_state: AnimationState::new(blocker, anim),
             random_seed: fastrand::f32(),
+            open_origin,
         })
     }
 
@@ -270,6 +275,17 @@ impl ClosingWindow {
             return Some(elem.into());
         }
 
+        if let Some(elem) = self.render_origin(
+            ctx.renderer,
+            view_rect,
+            scale,
+            buffer,
+            offset,
+            clamped_progress,
+        ) {
+            return Some(elem.into());
+        }
+
         let elem = TextureRenderElement::from_texture_buffer(
             buffer.clone(),
             Point::from((0., 0.)),
@@ -297,5 +313,164 @@ impl ClosingWindow {
         );
 
         Some(elem.into())
+    }
+
+    /// Close counterpart of the opening genie/container transform: fold the
+    /// snapshot back into the point the window was launched from.
+    fn render_origin(
+        &self,
+        renderer: &mut GlesRenderer,
+        view_rect: Rectangle<f64, Logical>,
+        scale: Scale<f64>,
+        buffer: &TextureBuffer<GlesTexture>,
+        buffer_offset: Point<f64, Logical>,
+        progress: f64,
+    ) -> Option<ShaderRenderElement> {
+        let origin = self.open_origin?;
+        let p = progress.clamp(0., 1.);
+        let window = Rectangle::new(self.pos - view_rect.loc, self.geo_size);
+        let icon_size = 48.0;
+        let center = window.loc + origin;
+        let icon = Rectangle::new(
+            Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
+            Size::from((icon_size, icon_size)),
+        );
+
+        let texture = buffer.texture();
+        let texture_size = buffer.logical_size();
+        let texture_rect = [
+            (buffer_offset.x / self.geo_size.w) as f32,
+            (buffer_offset.y / self.geo_size.h) as f32,
+            (texture_size.w / self.geo_size.w) as f32,
+            (texture_size.h / self.geo_size.h) as f32,
+        ];
+        let uniform_rect = |r: Rectangle<f64, Logical>| {
+            [
+                r.loc.x as f32,
+                r.loc.y as f32,
+                r.size.w as f32,
+                r.size.h as f32,
+            ]
+        };
+
+        let point = center;
+        let candidates = [
+            (0_f32, point.y - (window.loc.y + window.size.h)),
+            (1_f32, window.loc.x - point.x),
+            (2_f32, point.x - (window.loc.x + window.size.w)),
+            (3_f32, window.loc.y - point.y),
+        ];
+        let (edge, delta) = candidates
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+
+        let genie = Shaders::get(renderer)
+            .program(ProgramType::Genie)
+            .is_some();
+        let morph = Shaders::get(renderer)
+            .program(ProgramType::OpenMorph)
+            .is_some();
+
+        if genie && delta > 0. {
+            let mut area = window.merge(icon);
+            let pad = Point::from((
+                buffer_offset
+                    .x
+                    .abs()
+                    .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
+                    / self.geo_size.w
+                    * area.size.w,
+                buffer_offset
+                    .y
+                    .abs()
+                    .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
+                    / self.geo_size.h
+                    * area.size.h,
+            ));
+            area.loc -= pad;
+            area.size.w += 2. * pad.x;
+            area.size.h += 2. * pad.y;
+            let area = area
+                .to_physical_precise_up::<f64, i32>(scale.x)
+                .to_f64()
+                .to_logical(scale.x);
+            let t = ((1. - p) / 0.06).clamp(0., 1.);
+            let alpha = (t * t * (3. - 2. * t)) as f32;
+            return Some(
+                ShaderRenderElement::new(
+                    ProgramType::Genie,
+                    area.size,
+                    None,
+                    scale.x as f32,
+                    alpha,
+                    Rc::new([
+                        Uniform::new("window_rect", uniform_rect(window)),
+                        Uniform::new("target_rect", uniform_rect(icon)),
+                        Uniform::new("texture_rect", texture_rect),
+                        Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
+                        Uniform::new("edge", edge),
+                        Uniform::new("morph", p as f32),
+                    ]),
+                    HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                    Kind::Unspecified,
+                )
+                .with_location(area.loc),
+            );
+        }
+
+        if !morph {
+            return None;
+        }
+
+        let current = Rectangle::new(
+            window.loc + (icon.loc - window.loc).upscale(p),
+            Size::from((
+                window.size.w + (icon.size.w - window.size.w) * p,
+                window.size.h + (icon.size.h - window.size.h) * p,
+            )),
+        );
+        let mut area = window.merge(icon);
+        let pad = Point::from((
+            buffer_offset
+                .x
+                .abs()
+                .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
+                / self.geo_size.w
+                * area.size.w,
+            buffer_offset
+                .y
+                .abs()
+                .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
+                / self.geo_size.h
+                * area.size.h,
+        ));
+        area.loc -= pad;
+        area.size.w += 2. * pad.x;
+        area.size.h += 2. * pad.y;
+        let area = area
+            .to_physical_precise_up::<f64, i32>(scale.x)
+            .to_f64()
+            .to_logical(scale.x);
+        let alpha = ((1. - p) / 0.15).clamp(0., 1.) as f32;
+        let corner_radius = (10. * p) as f32;
+        Some(
+            ShaderRenderElement::new(
+                ProgramType::OpenMorph,
+                area.size,
+                None,
+                scale.x as f32,
+                alpha,
+                Rc::new([
+                    Uniform::new("window_rect", uniform_rect(window)),
+                    Uniform::new("current_rect", uniform_rect(current)),
+                    Uniform::new("texture_rect", texture_rect),
+                    Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
+                    Uniform::new("corner_radius", corner_radius),
+                ]),
+                HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                Kind::Unspecified,
+            )
+            .with_location(area.loc),
+        )
     }
 }
