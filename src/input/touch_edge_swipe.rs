@@ -189,12 +189,7 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         // Swallowed.
     }
 
-    fn up(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-        event: &UpEvent,
-    ) {
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         // Swallowed; release the grab when the initiating finger lifts.
         if event.slot == self.slot {
             handle.unset_grab(self, data);
@@ -211,19 +206,11 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         // Swallowed.
     }
 
-    fn frame(
-        &mut self,
-        _data: &mut State,
-        _handle: &mut TouchInnerHandle<'_, State>,
-    ) {
+    fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {
         // Swallowed.
     }
 
-    fn cancel(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-    ) {
+    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
         handle.unset_grab(self, data);
     }
 

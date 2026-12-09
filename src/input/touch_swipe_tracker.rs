@@ -524,8 +524,12 @@ mod tests {
     #[test]
     fn no_gesture_with_fewer_than_three_fingers() {
         let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
-        assert!(tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0)).is_none());
-        assert!(tracker.touch_down(slot(1), pt(110.0, 100.0), ts(0)).is_none());
+        assert!(tracker
+            .touch_down(slot(0), pt(100.0, 100.0), ts(0))
+            .is_none());
+        assert!(tracker
+            .touch_down(slot(1), pt(110.0, 100.0), ts(0))
+            .is_none());
         // Move them a lot — still no gesture.
         assert!(tracker
             .touch_motion(slot(0), pt(200.0, 100.0), ts(10))
@@ -664,9 +668,7 @@ mod tests {
 
         match ev {
             Some(GestureEvent::HoldSwipe {
-                direction,
-                delta_y,
-                ..
+                direction, delta_y, ..
             }) => {
                 assert_eq!(direction, SwipeDirection::Vertical);
                 // Positive delta = downward on screen.
@@ -717,7 +719,10 @@ mod tests {
         // Lift after a long still hold: too slow for a tap, never moved.
         assert!(tracker.touch_up(slot(0), ts(500)).is_none());
         assert!(tracker.touch_up(slot(1), ts(510)).is_none());
-        assert!(matches!(tracker.touch_up(slot(2), ts(520)), Some(GestureEvent::Cancel)));
+        assert!(matches!(
+            tracker.touch_up(slot(2), ts(520)),
+            Some(GestureEvent::Cancel)
+        ));
     }
 
     #[test]

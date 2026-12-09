@@ -190,16 +190,14 @@ impl TouchSwipeGrab {
                         .workspace_switch_gesture_update(-delta_y, timestamp, false)
                         .is_some(),
                     GestureState::ColumnResize => {
-                        let Some(window) = self.resize_window.as_ref().filter(|w| w.alive())
-                        else {
+                        let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) else {
                             // The window went away; stop the gesture.
                             return true;
                         };
                         self.resize_dx += delta_x;
-                        data.niri.layout.interactive_resize_update(
-                            window,
-                            Point::from((self.resize_dx, 0.)),
-                        )
+                        data.niri
+                            .layout
+                            .interactive_resize_update(window, Point::from((self.resize_dx, 0.)))
                     }
                 };
 
@@ -320,18 +318,15 @@ impl TouchGrab<State> for TouchSwipeGrab {
         // smithay routes touch motion to the focus recorded at down time, so
         // the gesture would keep driving the surface under the fingers.
         let timestamp = Duration::from_micros(event.time.micros());
-        let ev = self.tracker.touch_down(event.slot, event.location, timestamp);
+        let ev = self
+            .tracker
+            .touch_down(event.slot, event.location, timestamp);
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
         }
     }
 
-    fn up(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-        event: &UpEvent,
-    ) {
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         // Swallowed (see down).
         let timestamp = Duration::from_micros(event.time.micros());
         let ev = self.tracker.touch_up(event.slot, timestamp);

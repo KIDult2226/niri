@@ -19,11 +19,11 @@ use smithay::reexports::gbm::Format as Fourcc;
 use smithay::utils::{Logical, Point, Rectangle, Transform};
 
 use crate::animation::{Animation, Clock};
-use niri_config::ShowTouchPoints;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::utils::to_physical_precise_round;
+use niri_config::ShowTouchPoints;
 
 /// Logical diameter of a touch point dot.
 const DOT_DIAMETER: f64 = 28.0;
@@ -449,7 +449,11 @@ mod tests {
         tp.up(slot(1));
         tp.up(slot(2));
         let visible = tp.renderable_dots(ShowTouchPoints::Gestures);
-        assert_eq!(visible.len(), 3, "two fading dots plus the finger still down");
+        assert_eq!(
+            visible.len(),
+            3,
+            "two fading dots plus the finger still down"
+        );
 
         clock.set_unadjusted(Duration::from_millis(2000));
         tp.up(slot(3));

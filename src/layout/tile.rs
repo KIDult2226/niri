@@ -608,7 +608,7 @@ impl<W: LayoutElement> Tile<W> {
         let config = niri_config::Animation {
             off: false,
             kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
-                duration_ms: 450,
+                duration_ms: 120,
                 curve: niri_config::animations::Curve::CubicBezier(1.0, 0.0, 0.4, 1.0),
             }),
         };

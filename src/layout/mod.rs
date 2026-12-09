@@ -58,6 +58,28 @@ use self::workspace::{OutputId, Workspace};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::scrolling::ScrollDirection;
+
+/// Return the window edge nearest to `point`, plus that edge's signed
+/// distance. A positive distance means `point` lies outside the window.
+///
+/// Launch animations must use the nearest edge by absolute distance: a dock
+/// icon sits below the window but may be far to the side of a narrow window,
+/// and a signed "largest gap" choice would incorrectly fold from left/right.
+pub(crate) fn nearest_outer_edge(
+    window: Rectangle<f64, Logical>,
+    point: Point<f64, Logical>,
+) -> (f32, f64) {
+    let candidates = [
+        (0_f32, point.y - (window.loc.y + window.size.h)),
+        (1_f32, window.loc.x - point.x),
+        (2_f32, point.x - (window.loc.x + window.size.w)),
+        (3_f32, window.loc.y - point.y),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap_or((0.0, f64::NEG_INFINITY))
+}
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::offscreen::OffscreenData;

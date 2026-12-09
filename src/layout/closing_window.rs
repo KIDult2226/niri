@@ -354,15 +354,7 @@ impl ClosingWindow {
         };
 
         let point = center;
-        let candidates = [
-            (0_f32, point.y - (window.loc.y + window.size.h)),
-            (1_f32, window.loc.x - point.x),
-            (2_f32, point.x - (window.loc.x + window.size.w)),
-            (3_f32, window.loc.y - point.y),
-        ];
-        let (edge, delta) = candidates
-            .into_iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let (edge, delta) = super::nearest_outer_edge(window, point);
 
         let genie = Shaders::get(renderer)
             .program(ProgramType::Genie)

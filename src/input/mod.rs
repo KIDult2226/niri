@@ -356,14 +356,7 @@ impl State {
                     let time = InputTime::now();
                     for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
                         let serial = SERIAL_COUNTER.next_serial();
-                        handle.up(
-                            self,
-                            &UpEvent {
-                                slot,
-                                serial,
-                                time,
-                            },
-                        );
+                        handle.up(self, &UpEvent { slot, serial, time });
                     }
                     handle.frame(self);
                 }
@@ -4897,9 +4890,11 @@ impl State {
 
         // Always feed touchscreen swipe gesture tracker — we need to track all
         // fingers even when smithay has an implicit touch grab on the surface.
-        self.niri
-            .touch_swipe_tracker
-            .touch_down(slot, pos, Duration::from_micros(evt.time().micros()));
+        self.niri.touch_swipe_tracker.touch_down(
+            slot,
+            pos,
+            Duration::from_micros(evt.time().micros()),
+        );
 
         if self.niri.touch_input_suspended {
             // The gesture owns this sequence: swallow delivery to surfaces.
@@ -5081,13 +5076,7 @@ impl State {
         if let Some(GestureEvent::Tap { fingers, .. }) =
             self.niri.touch_swipe_tracker.touch_up(slot, timestamp)
         {
-            let touchscreen_swipe = self
-                .niri
-                .config
-                .borrow()
-                .gestures
-                .touchscreen_swipe
-                .clone();
+            let touchscreen_swipe = self.niri.config.borrow().gestures.touchscreen_swipe.clone();
             let dominated = self.niri.screenshot_ui.is_open()
                 || self.niri.window_mru_ui.is_open()
                 || self.niri.layout.is_overview_open();
@@ -5194,7 +5183,10 @@ impl State {
                 // Only a recognised gesture (not merely 3+ resting fingers)
                 // takes the stream away from clients. Cancel the touches the
                 // clients already saw so they do not stay grabbed.
-                if matches!(gesture_ev, GestureEvent::Begin { .. } | GestureEvent::HoldSwipe { .. }) {
+                if matches!(
+                    gesture_ev,
+                    GestureEvent::Begin { .. } | GestureEvent::HoldSwipe { .. }
+                ) {
                     let no_real_grab = !handle.is_grabbed()
                         || handle
                             .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
@@ -5202,7 +5194,9 @@ impl State {
                     if no_real_grab {
                         debug!("touch: gesture recognised, taking the touch stream");
                         handle.unset_grab(self);
-                        for tracked_slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
+                        for tracked_slot in
+                            self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>()
+                        {
                             let serial = SERIAL_COUNTER.next_serial();
                             handle.up(
                                 self,
@@ -5245,13 +5239,8 @@ impl State {
                         if !dominated {
                             if let Some((output, _)) = self.niri.output_under(pos) {
                                 let output = output.clone();
-                                let touchscreen_swipe = self
-                                    .niri
-                                    .config
-                                    .borrow()
-                                    .gestures
-                                    .touchscreen_swipe
-                                    .clone();
+                                let touchscreen_swipe =
+                                    self.niri.config.borrow().gestures.touchscreen_swipe.clone();
 
                                 let fingers_cfg = usize::from(touchscreen_swipe.fingers);
 
@@ -5305,8 +5294,7 @@ impl State {
                                     );
                                 }
 
-                                let debug_log_cfg =
-                                    self.niri.config.borrow().gestures.debug_log;
+                                let debug_log_cfg = self.niri.config.borrow().gestures.debug_log;
                                 let tracker = std::mem::replace(
                                     &mut self.niri.touch_swipe_tracker,
                                     crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
@@ -5350,8 +5338,7 @@ impl State {
                                         || fingers > fingers_cfg);
 
                                 if resize_mode {
-                                    let window =
-                                        self.niri.layout.focus().map(|m| m.window.clone());
+                                    let window = self.niri.layout.focus().map(|m| m.window.clone());
                                     if let Some(window) = window {
                                         if self.niri.layout.interactive_resize_begin(
                                             window.clone(),
@@ -5552,14 +5539,7 @@ impl State {
             let time = InputTime::now();
             for slot in self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>() {
                 let serial = SERIAL_COUNTER.next_serial();
-                handle.up(
-                    self,
-                    &UpEvent {
-                        slot,
-                        serial,
-                        time,
-                    },
-                );
+                handle.up(self, &UpEvent { slot, serial, time });
             }
             handle.frame(self);
         }
@@ -7245,5 +7225,4 @@ mod tests {
             None
         );
     }
-
 }

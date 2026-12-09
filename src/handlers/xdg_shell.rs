@@ -1193,6 +1193,10 @@ impl State {
             .ok()?
             .as_millis() as u64;
 
+        // Only allow the newest-fresh-hint fallback when the window itself has
+        // no app_id yet. Otherwise a background popup or an unrelated window
+        // could steal a launch hint from the app that was actually clicked.
+        let allow_fallback = app_id.is_empty();
         let mut exact = None;
         let mut fallback: Option<(u64, std::path::PathBuf, LaunchHintFile)> = None;
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1227,9 +1231,10 @@ impl State {
                 exact = Some((path, hint));
                 break;
             }
-            if fallback
-                .as_ref()
-                .is_none_or(|(created, _, _)| hint.created > *created)
+            if allow_fallback
+                && fallback
+                    .as_ref()
+                    .is_none_or(|(created, _, _)| hint.created > *created)
             {
                 fallback = Some((hint.created, path, hint));
             }
