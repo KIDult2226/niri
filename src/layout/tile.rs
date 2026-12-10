@@ -29,6 +29,7 @@ use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
+use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
@@ -111,6 +112,9 @@ pub struct Tile<W: LayoutElement> {
     /// Extra damage for clipped surface corner radius changes.
     rounded_corner_damage: RoundedCornerDamage,
 
+    /// Compositor-drawn titlebar, when the window rule opts in.
+    ssd: Option<SsdTitlebarState>,
+
     /// The view size for the tile's workspace.
     ///
     /// Used as the fullscreen target size.
@@ -139,6 +143,7 @@ niri_render_elements! {
         Offscreen = OffscreenRenderElement,
         ExtraDamage = ExtraDamage,
         BackgroundEffect = BackgroundEffectElement,
+        SsdTitlebar = crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement,
     }
 }
 
@@ -199,6 +204,24 @@ impl<W: LayoutElement> Tile<W> {
         let sizing_mode = window.sizing_mode();
         let fullscreen_backdrop_color = options.layout.fullscreen_backdrop_color;
 
+        let ssd = if rules.ssd_titlebar == Some(true) {
+            let mut title = String::new();
+            window.with_title(&mut |t| {
+                title.clear();
+                title.push_str(t);
+            });
+            Some(SsdTitlebarState::new(
+                clock.clone(),
+                Rc::new(options.layout.ssd_titlebar.clone()),
+                title,
+                false,
+                window.is_urgent(),
+                sizing_mode.is_maximized(),
+            ))
+        } else {
+            None
+        };
+
         Self {
             window,
             border: FocusRing::new(border_config.into()),
@@ -222,6 +245,7 @@ impl<W: LayoutElement> Tile<W> {
             unmap_snapshot: None,
             minimize_animation_hidden: false,
             rounded_corner_damage: Default::default(),
+            ssd,
             view_size,
             scale,
             clock,
@@ -249,6 +273,26 @@ impl<W: LayoutElement> Tile<W> {
 
         self.fullscreen_backdrop
             .set_color(self.options.layout.fullscreen_backdrop_color);
+
+        let ssd_rule = self.window.rules().ssd_titlebar == Some(true);
+        if ssd_rule {
+            let style = Rc::new(self.options.layout.ssd_titlebar.clone());
+            match &mut self.ssd {
+                Some(ssd) => ssd.update_style(style),
+                None => {
+                    self.ssd = Some(SsdTitlebarState::new(
+                        self.clock.clone(),
+                        style,
+                        String::new(),
+                        self.window.focused(),
+                        self.window.is_urgent(),
+                        self.sizing_mode.is_maximized(),
+                    ));
+                }
+            }
+        } else {
+            self.ssd = None;
+        }
 
         let round_max1 = |logical| round_logical_in_physical_max1(self.scale, logical);
 
@@ -456,6 +500,19 @@ impl<W: LayoutElement> Tile<W> {
                 self.alpha_animation = None;
             }
         }
+
+        let Self {
+            window,
+            ssd,
+            sizing_mode,
+            ..
+        } = self;
+        if let Some(ssd) = ssd {
+            ssd.set_focused(window.focused());
+            ssd.set_urgent(window.is_urgent());
+            ssd.set_maximized(sizing_mode.is_maximized());
+            window.with_title(&mut |title| ssd.set_title(title));
+        }
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
@@ -471,6 +528,10 @@ impl<W: LayoutElement> Tile<W> {
                 .alpha_animation
                 .as_ref()
                 .is_some_and(|alpha| !alpha.anim.is_done())
+            || self
+                .ssd
+                .as_ref()
+                .is_some_and(|ssd| ssd.are_animations_ongoing())
     }
 
     pub fn is_moving_between_workspaces(&self) -> bool {
@@ -819,6 +880,64 @@ impl<W: LayoutElement> Tile<W> {
         Some(self.border.width())
     }
 
+    /// Height the compositor-drawn titlebar takes from the top of the tile.
+    ///
+    /// Zero when the rule is off or while the window is fullscreen, which hands the whole
+    /// height back to the client.
+    pub fn ssd_bar_height(&self) -> f64 {
+        if self.sizing_mode.is_fullscreen() {
+            return 0.;
+        }
+        self.ssd.as_ref().map_or(0., |ssd| ssd.bar_height())
+    }
+
+    /// The titlebar's rectangle within this tile.
+    pub fn ssd_bar_rect(&self) -> Option<Rectangle<f64, Logical>> {
+        let ssd = self.ssd.as_ref()?;
+        let height = self.ssd_bar_height();
+        if height <= 0. {
+            return None;
+        }
+        Some(ssd_titlebar::bar_rect(
+            Size::from((self.tile_size().w, height)),
+            ssd.style(),
+        ))
+    }
+
+    pub fn ssd_style(&self) -> Option<&niri_config::SsdTitlebar> {
+        self.ssd.as_ref().map(|ssd| ssd.style())
+    }
+
+    pub fn set_ssd_hover(&self, hover: Option<SsdButton>) -> bool {
+        let Some(ssd) = &self.ssd else {
+            return false;
+        };
+        if ssd.hovered() == hover {
+            return false;
+        }
+        ssd.set_hover(hover);
+        true
+    }
+
+    pub fn set_ssd_pressed(&self, pressed: Option<SsdButton>) -> bool {
+        let Some(ssd) = &self.ssd else {
+            return false;
+        };
+        if ssd.pressed() == pressed {
+            return false;
+        }
+        ssd.set_pressed(pressed);
+        true
+    }
+
+    pub fn ssd_hit(&self, point: Point<f64, Logical>) -> Option<SsdHit> {
+        let ssd = self.ssd.as_ref()?;
+        if self.ssd_bar_height() <= 0. {
+            return None;
+        }
+        ssd_titlebar::hit(self.tile_size(), ssd.style(), point)
+    }
+
     /// Returns the location of the window's visual geometry within this Tile.
     pub fn window_loc(&self) -> Point<f64, Logical> {
         let mut loc = Point::from((0., 0.));
@@ -835,7 +954,14 @@ impl<W: LayoutElement> Tile<W> {
         // - During animations, the window remains centered within the tile; this is important for
         //   the to/from fullscreen animation.
         loc.x += (target_size.w - window_size.w) / 2.;
-        loc.y += (target_size.h - window_size.h) / 2.;
+        let bar = self.ssd_bar_height();
+        if bar > 0. {
+            // The titlebar takes the top of the tile; the border still wraps the client.
+            let border = self.effective_border_width().unwrap_or(0.);
+            loc.y += border + bar;
+        } else {
+            loc.y += (target_size.h - window_size.h) / 2.;
+        }
 
         // Round to physical pixels.
         loc = loc
@@ -861,6 +987,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -880,6 +1007,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -968,6 +1096,10 @@ impl<W: LayoutElement> Tile<W> {
         let offset = self.bob_offset();
         let point = point - offset;
 
+        if let Some(hit) = self.ssd_hit(point) {
+            return Some(HitType::Ssd { hit });
+        }
+
         if self.is_in_input_region(point) {
             let win_pos = self.buf_loc() + offset;
             Some(HitType::Input { win_pos })
@@ -992,6 +1124,7 @@ impl<W: LayoutElement> Tile<W> {
             size.w = f64::max(1., size.w - width * 2.);
             size.h = f64::max(1., size.h - width * 2.);
         }
+        size.h = f64::max(1., size.h - self.ssd_bar_height());
 
         // The size request has to be i32 unfortunately, due to Wayland. We floor here instead of
         // round to avoid situations where proportionally-sized columns don't fit on the screen
@@ -1013,11 +1146,12 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn tile_height_for_window_height(&self, size: f64) -> f64 {
-        if self.border.is_off() {
+        let size = if self.border.is_off() {
             size
         } else {
             size + self.border.width() * 2.
-        }
+        };
+        size + self.ssd_bar_height()
     }
 
     pub fn window_width_for_tile_width(&self, size: f64) -> f64 {
@@ -1029,6 +1163,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn window_height_for_tile_height(&self, size: f64) -> f64 {
+        let size = size - self.ssd_bar_height();
         if self.border.is_off() {
             size
         } else {
@@ -1042,6 +1177,10 @@ impl<W: LayoutElement> Tile<W> {
         animate: bool,
         transaction: Option<Transaction>,
     ) {
+        let mut size = size;
+        // The titlebar sits at the top of the tile, so the maximized client is that much
+        // shorter.
+        size.h = f64::max(1., size.h - self.ssd_bar_height());
         let size = size.to_i32_round();
         let rules = self.window.rules();
         let size = rules.apply_max_size(size);
@@ -1075,6 +1214,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -1093,6 +1233,9 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
+        if size.h > 0. {
+            size.h += self.ssd_bar_height();
+        }
         size
     }
 
@@ -1104,6 +1247,42 @@ impl<W: LayoutElement> Tile<W> {
         let y = baba_is_float_offset(self.clock.now_unadjusted(), self.view_size.h);
         let y = round_logical_in_physical(self.scale, y);
         Point::from((0., y))
+    }
+
+    fn render_ssd<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        location: Point<f64, Logical>,
+        scale: Scale<f64>,
+    ) -> Option<crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement> {
+        let ssd = self.ssd.as_ref()?;
+        let height = self.ssd_bar_height();
+        if height <= 0. {
+            return None;
+        }
+
+        let bar = Rectangle::new(
+            location,
+            Size::from((self.tile_size().w, height)),
+        );
+
+        // Top corners follow the window's geometry radius unless the style overrides it; the
+        // bottom of the bar meets the client surface squarely.
+        let mut radius = ssd
+            .style()
+            .corner_radius
+            .unwrap_or_else(|| self.window.geometry_corner_radius());
+        radius.bottom_left = 0.;
+        radius.bottom_right = 0.;
+        let radius = radius.fit_to(bar.size.w as f32, bar.size.h as f32);
+
+        ssd.render(
+            renderer.as_gles_renderer(),
+            location,
+            bar,
+            radius,
+            scale.x,
+        )
     }
 
     fn render_inner<R: NiriRenderer>(
@@ -1328,6 +1507,13 @@ impl<W: LayoutElement> Tile<W> {
                 .render_normal(ctx.r(), window_render_loc, scale, win_alpha, &mut |elem| {
                     push(clip(elem))
                 });
+        }
+
+        // Compositor-drawn titlebar on top of the client surface.
+        if !pushed_resize {
+            if let Some(elem) = self.render_ssd(ctx.renderer, location, scale) {
+                push(elem.into());
+            }
         }
 
         if fullscreen_progress > 0. {

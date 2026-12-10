@@ -430,6 +430,43 @@ prefer-no-csd
 
 [CSS box-shadow]: https://developer.mozilla.org/en-US/docs/Web/CSS/box-shadow
 
+### `ssd-titlebar`
+
+<sup>Since: 26.04</sup>
+
+Controls the appearance of the [compositor-drawn titlebar](./Configuration:-Window-Rules.md#ssd-titlebar) that windows opt into with `window-rule { ssd-titlebar true }`.
+
+```kdl
+layout {
+    ssd-titlebar {
+        height 32
+        padding 10
+        button-size 24
+        buttons "minimize,maximize,snap,close"
+        title-alignment "left"
+        animation-ms 140
+        font "sans 10"
+    }
+}
+```
+
+`height` is also the amount of height taken away from the client, so keep it touch-friendly (the default 32px) on tablets.
+`corner-radius` defaults to the window's `geometry-corner-radius` with the bottom corners squared off so the bar meets the client surface cleanly.
+
+Colors are interpolated over `animation-ms` when focus, hover, press, or urgency changes:
+
+- `active-background`, `inactive-background`, `urgent-background`
+- `active-border`, `inactive-border`
+- `active-text`, `inactive-text`
+- `active-icon`, `inactive-icon`
+- `primary` (snap glyph and focus accent), `danger` (close button)
+- `hover`, `pressed` (button highlights)
+
+`buttons` is an ordered, comma-separated list of `minimize`, `maximize`, `snap`, and `close`.
+`title-alignment` is `left` or `center`.
+
+The `snap` button only sends `SsdZonePickerRequested` to the shell; the picker itself belongs to a shell plugin.
+
 ### `tab-indicator`
 
 <sup>Since: 25.02</sup>
