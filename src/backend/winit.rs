@@ -115,6 +115,11 @@ impl Winit {
                 max_bpc: None,
                 hdr_supported: None,
                 hdr_active: None,
+                hdr_mode: None,
+                reference_luminance: None,
+                hdr_max_luminance: None,
+                hdr_min_luminance: None,
+                hdr_max_fall: None,
             },
         )])));
 

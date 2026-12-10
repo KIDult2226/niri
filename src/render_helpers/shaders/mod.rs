@@ -27,6 +27,21 @@ pub struct Shaders {
     pub custom_open: RefCell<Option<ShaderProgram>>,
 }
 
+/// Uniform declarations for the client gamma ramp applied by `hdr.frag`.
+pub fn gamma_uniform_names() -> Vec<UniformName<'static>> {
+    use crate::render_helpers::blend::GAMMA_LUT_POINTS;
+
+    let mut names = Vec::with_capacity(GAMMA_LUT_POINTS + 1);
+    names.push(UniformName::new("niri_gamma_active", UniformType::_1f));
+    for i in 0..GAMMA_LUT_POINTS {
+        names.push(UniformName::new(
+            format!("niri_gamma_lut[{i}]"),
+            UniformType::_3f,
+        ));
+    }
+    names
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ProgramType {
     Border,
@@ -42,17 +57,19 @@ impl Shaders {
     fn compile(renderer: &mut GlesRenderer) -> Self {
         let _span = tracy_client::span!("Shaders::compile");
 
+        let mut texture_hdr_uniforms = vec![
+            UniformName::new("niri_hdr_pq", UniformType::_1f),
+            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
+            UniformName::new("niri_linear", UniformType::_1f),
+            UniformName::new("niri_linear_scale", UniformType::_1f),
+            UniformName::new("niri_linear_to_ref", UniformType::_1f),
+            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
+        ];
+        texture_hdr_uniforms.extend(gamma_uniform_names());
         let texture_hdr = renderer
             .compile_custom_texture_shader(
                 concat!(include_str!("texture_hdr.frag"), include_str!("hdr.frag"),),
-                &[
-                    UniformName::new("niri_hdr_pq", UniformType::_1f),
-                    UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-                    UniformName::new("niri_linear", UniformType::_1f),
-                    UniformName::new("niri_linear_scale", UniformType::_1f),
-                    UniformName::new("niri_linear_to_ref", UniformType::_1f),
-                    UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-                ],
+                &texture_hdr_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling HDR texture shader: {err:?}");
@@ -118,6 +135,19 @@ impl Shaders {
         })
         .ok();
 
+        let mut clipped_surface_uniforms = vec![
+            UniformName::new("niri_scale", UniformType::_1f),
+            UniformName::new("geo_size", UniformType::_2f),
+            UniformName::new("corner_radius", UniformType::_4f),
+            UniformName::new("input_to_geo", UniformType::Matrix3x3),
+            UniformName::new("niri_hdr_pq", UniformType::_1f),
+            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
+            UniformName::new("niri_linear", UniformType::_1f),
+            UniformName::new("niri_linear_scale", UniformType::_1f),
+            UniformName::new("niri_linear_to_ref", UniformType::_1f),
+            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
+        ];
+        clipped_surface_uniforms.extend(gamma_uniform_names());
         let clipped_surface = renderer
             .compile_custom_texture_shader(
                 concat!(
@@ -126,24 +156,29 @@ impl Shaders {
                     include_str!("hdr.frag"),
                     "\nvec4 postprocess(vec4 color) { return color; }",
                 ),
-                &[
-                    UniformName::new("niri_scale", UniformType::_1f),
-                    UniformName::new("geo_size", UniformType::_2f),
-                    UniformName::new("corner_radius", UniformType::_4f),
-                    UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                    UniformName::new("niri_hdr_pq", UniformType::_1f),
-                    UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-                    UniformName::new("niri_linear", UniformType::_1f),
-                    UniformName::new("niri_linear_scale", UniformType::_1f),
-                    UniformName::new("niri_linear_to_ref", UniformType::_1f),
-                    UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-                ],
+                &clipped_surface_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling clipped surface shader: {err:?}");
             })
             .ok();
 
+        let mut postprocess_uniforms = vec![
+            UniformName::new("niri_scale", UniformType::_1f),
+            UniformName::new("geo_size", UniformType::_2f),
+            UniformName::new("corner_radius", UniformType::_4f),
+            UniformName::new("input_to_geo", UniformType::Matrix3x3),
+            UniformName::new("noise", UniformType::_1f),
+            UniformName::new("saturation", UniformType::_1f),
+            UniformName::new("bg_color", UniformType::_4f),
+            UniformName::new("niri_hdr_pq", UniformType::_1f),
+            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
+            UniformName::new("niri_linear", UniformType::_1f),
+            UniformName::new("niri_linear_scale", UniformType::_1f),
+            UniformName::new("niri_linear_to_ref", UniformType::_1f),
+            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
+        ];
+        postprocess_uniforms.extend(gamma_uniform_names());
         let postprocess_and_clip = renderer
             .compile_custom_texture_shader(
                 concat!(
@@ -152,21 +187,7 @@ impl Shaders {
                     include_str!("postprocess.frag"),
                     include_str!("hdr.frag"),
                 ),
-                &[
-                    UniformName::new("niri_scale", UniformType::_1f),
-                    UniformName::new("geo_size", UniformType::_2f),
-                    UniformName::new("corner_radius", UniformType::_4f),
-                    UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                    UniformName::new("noise", UniformType::_1f),
-                    UniformName::new("saturation", UniformType::_1f),
-                    UniformName::new("bg_color", UniformType::_4f),
-                    UniformName::new("niri_hdr_pq", UniformType::_1f),
-                    UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-                    UniformName::new("niri_linear", UniformType::_1f),
-                    UniformName::new("niri_linear_scale", UniformType::_1f),
-                    UniformName::new("niri_linear_to_ref", UniformType::_1f),
-                    UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-                ],
+                &postprocess_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling postprocess_and_clip shader: {err:?}");
@@ -210,18 +231,20 @@ impl Shaders {
         .map_err(|err| warn!("error compiling open morph shader; using scale: {err:?}"))
         .ok();
 
+        let mut gradient_fade_uniforms = vec![
+            UniformName::new("cutoff", UniformType::_2f),
+            UniformName::new("niri_hdr_pq", UniformType::_1f),
+            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
+            UniformName::new("niri_linear", UniformType::_1f),
+            UniformName::new("niri_linear_scale", UniformType::_1f),
+            UniformName::new("niri_linear_to_ref", UniformType::_1f),
+            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
+        ];
+        gradient_fade_uniforms.extend(gamma_uniform_names());
         let gradient_fade = renderer
             .compile_custom_texture_shader(
                 concat!(include_str!("gradient_fade.frag"), include_str!("hdr.frag")),
-                &[
-                    UniformName::new("cutoff", UniformType::_2f),
-                    UniformName::new("niri_hdr_pq", UniformType::_1f),
-                    UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-                    UniformName::new("niri_linear", UniformType::_1f),
-                    UniformName::new("niri_linear_scale", UniformType::_1f),
-                    UniformName::new("niri_linear_to_ref", UniformType::_1f),
-                    UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-                ],
+                &gradient_fade_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling gradient fade shader: {err:?}");

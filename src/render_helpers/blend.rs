@@ -30,6 +30,81 @@ use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 /// Default SDR reference white in cd/m² (BT.2408).
 pub const DEFAULT_REFERENCE_LUMINANCE: f64 = 203.;
 
+/// Number of control points the client gamma ramp is resampled to for the shaders.
+///
+/// A `wlr-gamma-control-v1` ramp has up to 4096 entries per channel; the shaders
+/// interpolate this piecewise-linear approximation in the electrical sRGB domain.
+pub const GAMMA_LUT_POINTS: usize = 8;
+
+/// Per-channel piecewise-linear gamma ramp used by the shaders and the solid-color path.
+pub type GammaLut = [[f32; 3]; GAMMA_LUT_POINTS];
+
+/// Resamples a `wlr-gamma-control-v1` ramp (red plane, then green, then blue) to
+/// [`GAMMA_LUT_POINTS`] evenly-spaced control points. Returns `None` for an empty ramp.
+pub fn resample_gamma_ramp(ramp: &[u16]) -> Option<GammaLut> {
+    let size = ramp.len() / 3;
+    if size == 0 {
+        return None;
+    }
+
+    let mut lut = [[0.0f32; 3]; GAMMA_LUT_POINTS];
+    for (point, entry) in lut.iter_mut().enumerate() {
+        let pos = point as f32 / (GAMMA_LUT_POINTS - 1) as f32 * (size - 1) as f32;
+        let lo = (pos.floor() as usize).min(size - 1);
+        let hi = (lo + 1).min(size - 1);
+        let f = (pos - lo as f32).clamp(0.0, 1.0);
+
+        for channel in 0..3 {
+            let a = f32::from(ramp[channel * size + lo]) / f32::from(u16::MAX);
+            let b = f32::from(ramp[channel * size + hi]) / f32::from(u16::MAX);
+            entry[channel] = a + (b - a) * f;
+        }
+    }
+
+    Some(lut)
+}
+
+/// Samples one channel of a [`GammaLut`] at encoded value `x` with linear interpolation.
+fn sample_gamma_lut(lut: &GammaLut, channel: usize, x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0) * (GAMMA_LUT_POINTS - 1) as f32;
+    let lo = (x.floor() as usize).min(GAMMA_LUT_POINTS - 2);
+    let f = (x - lo as f32).clamp(0.0, 1.0);
+    let a = lut[lo][channel];
+    let b = lut[lo + 1][channel];
+    a + (b - a) * f
+}
+
+fn gamma_uniform_values(gamma: Option<GammaLut>) -> [Uniform<'static>; GAMMA_LUT_POINTS + 1] {
+    let lut = gamma.unwrap_or([[0.0f32; 3]; GAMMA_LUT_POINTS]);
+    [
+        Uniform::new(
+            "niri_gamma_active",
+            if gamma.is_some() { 1.0f32 } else { 0.0 },
+        ),
+        Uniform::new("niri_gamma_lut[0]", lut[0]),
+        Uniform::new("niri_gamma_lut[1]", lut[1]),
+        Uniform::new("niri_gamma_lut[2]", lut[2]),
+        Uniform::new("niri_gamma_lut[3]", lut[3]),
+        Uniform::new("niri_gamma_lut[4]", lut[4]),
+        Uniform::new("niri_gamma_lut[5]", lut[5]),
+        Uniform::new("niri_gamma_lut[6]", lut[6]),
+        Uniform::new("niri_gamma_lut[7]", lut[7]),
+    ]
+}
+
+fn push_gamma_uniform_values(uniforms: &mut Vec<Uniform<'static>>, gamma: Option<GammaLut>) {
+    uniforms.extend(gamma_uniform_values(gamma));
+}
+
+fn with_gamma(
+    base: [Uniform<'static>; 6],
+    gamma: Option<GammaLut>,
+) -> [Uniform<'static>; 6 + GAMMA_LUT_POINTS + 1] {
+    let [a, b, c, d, e, f] = base;
+    let [g0, g1, g2, g3, g4, g5, g6, g7, g8] = gamma_uniform_values(gamma);
+    [a, b, c, d, e, f, g0, g1, g2, g3, g4, g5, g6, g7, g8]
+}
+
 /// How a surface's content relates to the output blend space, derived from its committed
 /// image description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +165,7 @@ impl ContentColor {
 pub struct FrameBlendState {
     hdr_pq: Cell<bool>,
     ref_lum_scale: Cell<f32>,
+    gamma: Cell<Option<GammaLut>>,
 }
 
 impl FrameBlendState {
@@ -107,9 +183,15 @@ impl FrameBlendState {
     }
 
     /// Marks the frames rendered from now on as HDR with the given SDR reference luminance,
-    /// or as SDR (`None`).
-    pub fn set(renderer: &mut GlesRenderer, reference_luminance: Option<f64>) {
+    /// or as SDR (`None`). `gamma` is the client's `wlr-gamma-control-v1` ramp that must be
+    /// applied in the shader because the hardware LUT is bypassed on HDR outputs.
+    pub fn set(
+        renderer: &mut GlesRenderer,
+        reference_luminance: Option<f64>,
+        gamma: Option<GammaLut>,
+    ) {
         let state = Self::get(renderer);
+        state.gamma.set(gamma);
         match reference_luminance {
             Some(lum) => {
                 state.hdr_pq.set(true);
@@ -122,18 +204,19 @@ impl FrameBlendState {
     pub fn set_sdr_capture(renderer: &mut GlesRenderer, reference_luminance: f64) {
         let state = Self::get(renderer);
         state.hdr_pq.set(false);
+        state.gamma.set(None);
         state
             .ref_lum_scale
             .set((reference_luminance / 10000.) as f32);
     }
 
-    fn values_from_frame(frame: &GlesFrame) -> (bool, f32) {
+    fn values_from_frame(frame: &GlesFrame) -> (bool, f32, Option<GammaLut>) {
         let state: &Self = frame
             .egl_context()
             .user_data()
             .get()
             .expect("FrameBlendState::init() must be called when creating the renderer");
-        (state.hdr_pq.get(), state.ref_lum_scale.get())
+        (state.hdr_pq.get(), state.ref_lum_scale.get(), state.gamma.get())
     }
 
     pub fn is_hdr_frame(frame: &GlesFrame) -> bool {
@@ -145,20 +228,25 @@ impl FrameBlendState {
     }
 
     /// The `niri_blend` uniform values for content already rendered in the frame blend space.
-    pub fn uniforms_for_blend_space(frame: &GlesFrame) -> [Uniform<'static>; 6] {
-        let (_, scale) = Self::values_from_frame(frame);
-        [
-            Uniform::new("niri_hdr_pq", 0.0f32),
-            Uniform::new("niri_ref_lum_scale", scale),
-            Uniform::new("niri_linear", 0.0f32),
-            Uniform::new("niri_linear_scale", 0.0f32),
-            Uniform::new("niri_linear_to_ref", 0.0f32),
-            Uniform::new("niri_hdr_to_sdr", 0.0f32),
-        ]
+    pub fn uniforms_for_blend_space(
+        frame: &GlesFrame,
+    ) -> [Uniform<'static>; 6 + GAMMA_LUT_POINTS + 1] {
+        let (_, scale, gamma) = Self::values_from_frame(frame);
+        with_gamma(
+            [
+                Uniform::new("niri_hdr_pq", 0.0f32),
+                Uniform::new("niri_ref_lum_scale", scale),
+                Uniform::new("niri_linear", 0.0f32),
+                Uniform::new("niri_linear_scale", 0.0f32),
+                Uniform::new("niri_linear_to_ref", 0.0f32),
+                Uniform::new("niri_hdr_to_sdr", 0.0f32),
+            ],
+            gamma,
+        )
     }
 
     /// The `niri_blend` uniform values for a draw of SDR content in this frame.
-    pub fn uniforms(frame: &GlesFrame) -> [Uniform<'static>; 6] {
+    pub fn uniforms(frame: &GlesFrame) -> [Uniform<'static>; 6 + GAMMA_LUT_POINTS + 1] {
         Self::uniforms_for_content(frame, ContentColor::Sdr)
     }
 
@@ -166,8 +254,11 @@ impl FrameBlendState {
     /// exempts client content already encoded in HDR PQ from SDR-to-HDR conversion,
     /// [`ContentColor::Linear`] selects the absolute extended-linear encode. HDR PQ content is
     /// converted back to SDR when drawn into SDR capture buffers.
-    pub fn uniforms_for_content(frame: &GlesFrame, content: ContentColor) -> [Uniform<'static>; 6] {
-        let (hdr_pq, scale) = Self::values_from_frame(frame);
+    pub fn uniforms_for_content(
+        frame: &GlesFrame,
+        content: ContentColor,
+    ) -> [Uniform<'static>; 6 + GAMMA_LUT_POINTS + 1] {
+        let (hdr_pq, scale, gamma) = Self::values_from_frame(frame);
         let sdr_to_hdr = hdr_pq && content != ContentColor::HdrPq;
         let hdr_to_sdr = !hdr_pq && content == ContentColor::HdrPq;
         let (linear, linear_scale, linear_to_ref) = match content {
@@ -182,14 +273,17 @@ impl FrameBlendState {
             ),
             _ => (0.0, 0.0, 0.0),
         };
-        [
-            Uniform::new("niri_hdr_pq", if sdr_to_hdr { 1.0f32 } else { 0.0 }),
-            Uniform::new("niri_ref_lum_scale", scale),
-            Uniform::new("niri_linear", linear),
-            Uniform::new("niri_linear_scale", linear_scale),
-            Uniform::new("niri_linear_to_ref", linear_to_ref),
-            Uniform::new("niri_hdr_to_sdr", if hdr_to_sdr { 1.0f32 } else { 0.0 }),
-        ]
+        with_gamma(
+            [
+                Uniform::new("niri_hdr_pq", if sdr_to_hdr { 1.0f32 } else { 0.0 }),
+                Uniform::new("niri_ref_lum_scale", scale),
+                Uniform::new("niri_linear", linear),
+                Uniform::new("niri_linear_scale", linear_scale),
+                Uniform::new("niri_linear_to_ref", linear_to_ref),
+                Uniform::new("niri_hdr_to_sdr", if hdr_to_sdr { 1.0f32 } else { 0.0 }),
+            ],
+            gamma,
+        )
     }
 }
 
@@ -200,33 +294,37 @@ impl FrameBlendState {
 /// solid colors are encoded on the CPU, and niri's own shader programs read the frame blend
 /// state for their `niri_blend` stage. Call with `None` after rendering the output so
 /// screencasts, screenshots and other outputs stay SDR.
-pub fn set_frame_blend(renderer: &mut GlesRenderer, reference_luminance: Option<f64>) {
-    FrameBlendState::set(renderer, reference_luminance);
+pub fn set_frame_blend(
+    renderer: &mut GlesRenderer,
+    reference_luminance: Option<f64>,
+    gamma: Option<GammaLut>,
+) {
+    FrameBlendState::set(renderer, reference_luminance, gamma);
 
     match reference_luminance {
         Some(lum) => {
             let scale = (lum / 10000.) as f32;
             let program = Shaders::get(renderer).texture_hdr.clone();
             if let Some(program) = program {
-                renderer.set_default_tex_program_override(Some((
-                    program,
-                    vec![
-                        Uniform::new("niri_hdr_pq", 1.0f32),
-                        Uniform::new("niri_ref_lum_scale", scale),
-                        // Uniform values persist in the program object; reset the
-                        // extended-linear state that BlendSurfaceRenderElement sets for
-                        // linear-content draws.
-                        Uniform::new("niri_linear", 0.0f32),
-                        Uniform::new("niri_linear_scale", 0.0f32),
-                        Uniform::new("niri_linear_to_ref", 0.0f32),
-                        Uniform::new("niri_hdr_to_sdr", 0.0f32),
-                    ],
-                )));
+                let mut uniforms = vec![
+                    Uniform::new("niri_hdr_pq", 1.0f32),
+                    Uniform::new("niri_ref_lum_scale", scale),
+                    // Uniform values persist in the program object; reset the
+                    // extended-linear state that BlendSurfaceRenderElement sets for
+                    // linear-content draws.
+                    Uniform::new("niri_linear", 0.0f32),
+                    Uniform::new("niri_linear_scale", 0.0f32),
+                    Uniform::new("niri_linear_to_ref", 0.0f32),
+                    Uniform::new("niri_hdr_to_sdr", 0.0f32),
+                ];
+                push_gamma_uniform_values(&mut uniforms, gamma);
+                renderer.set_default_tex_program_override(Some((program, uniforms)));
             } else {
                 warn!("HDR texture shader missing; SDR content will render raw");
             }
-            renderer
-                .set_solid_color_transform(Some(Box::new(move |color| srgb_to_pq(color, scale))));
+            renderer.set_solid_color_transform(Some(Box::new(move |color| {
+                srgb_to_pq_with_gamma(color, scale, gamma)
+            })));
         }
         None => {
             renderer.set_default_tex_program_override(None);
@@ -246,8 +344,26 @@ pub fn set_sdr_capture_blend(renderer: &mut GlesRenderer, reference_luminance: f
 /// CPU counterpart of the shaders' `niri_blend`: encodes an electrical sRGB premultiplied
 /// color into PQ/BT.2020 for the given SDR reference luminance scale (reference / 10000).
 pub fn srgb_to_pq(color: Color32F, ref_lum_scale: f32) -> Color32F {
+    srgb_to_pq_with_gamma(color, ref_lum_scale, None)
+}
+
+/// [`srgb_to_pq`] with the client gamma ramp applied in the electrical sRGB domain.
+///
+/// The hardware CRTC `GAMMA_LUT` is bypassed while an output is in HDR (it would distort
+/// the PQ signal), so night light / ICC VCGT ramps are folded into the blend shader and
+/// into solid colors on the CPU.
+pub fn srgb_to_pq_with_gamma(
+    color: Color32F,
+    ref_lum_scale: f32,
+    gamma: Option<GammaLut>,
+) -> Color32F {
     let a = color.a();
     let unpremul = |c: f32| if a > 0. { c / a } else { c };
+
+    let ramp = |channel: usize, value: f32| match &gamma {
+        Some(lut) => sample_gamma_lut(lut, channel, value),
+        None => value,
+    };
 
     let pq = |lin: f32| {
         const M1: f32 = 0.1593017578125;
@@ -259,9 +375,9 @@ pub fn srgb_to_pq(color: Color32F, ref_lum_scale: f32) -> Color32F {
         ((C1 + C2 * y) / (1. + C3 * y)).powf(M2)
     };
 
-    let r = unpremul(color.r()).max(0.).powf(2.2);
-    let g = unpremul(color.g()).max(0.).powf(2.2);
-    let b = unpremul(color.b()).max(0.).powf(2.2);
+    let r = ramp(0, unpremul(color.r())).max(0.).powf(2.2);
+    let g = ramp(1, unpremul(color.g())).max(0.).powf(2.2);
+    let b = ramp(2, unpremul(color.b())).max(0.).powf(2.2);
 
     // BT.709 -> BT.2020, linear light, D65.
     let r2020 = 0.627404 * r + 0.329283 * g + 0.043313 * b;
@@ -637,5 +753,62 @@ mod tests {
         // the white point rescaled by alpha.
         let half = srgb_to_pq(Color32F::new(0.5, 0.5, 0.5, 0.5), scale);
         assert!((half.r() - white.r() * 0.5).abs() < 0.0005);
+    }
+
+    fn ramp_from<F: Fn(f32) -> f32>(size: usize, f: F) -> Vec<u16> {
+        let mut ramp = Vec::with_capacity(size * 3);
+        for _ in 0..3 {
+            for i in 0..size {
+                let x = i as f32 / (size - 1) as f32;
+                ramp.push((f(x) * f32::from(u16::MAX)).round() as u16);
+            }
+        }
+        ramp
+    }
+
+    #[test]
+    fn gamma_ramp_resampling_keeps_identity_and_gain() {
+        let identity = resample_gamma_ramp(&ramp_from(32, |x| x)).unwrap();
+        for (i, point) in identity.iter().enumerate() {
+            let expected = i as f32 / (GAMMA_LUT_POINTS - 1) as f32;
+            for channel in point {
+                assert!((channel - expected).abs() < 1e-4, "got {channel}");
+            }
+        }
+
+        // A plain gain ramp (night light without a color shift) resamples exactly.
+        let half = resample_gamma_ramp(&ramp_from(32, |x| x * 0.5)).unwrap();
+        for (i, point) in half.iter().enumerate() {
+            let expected = i as f32 / (GAMMA_LUT_POINTS - 1) as f32 * 0.5;
+            for channel in point {
+                assert!((channel - expected).abs() < 1e-4, "got {channel}");
+            }
+        }
+
+        assert!(resample_gamma_ramp(&[]).is_none());
+    }
+
+    #[test]
+    fn srgb_to_pq_applies_gamma_in_encoded_space() {
+        let scale = (203. / 10000.) as f32;
+        let white = Color32F::new(1., 1., 1., 1.);
+
+        // Identity ramp is a no-op.
+        let identity = resample_gamma_ramp(&ramp_from(16, |x| x)).unwrap();
+        let plain = srgb_to_pq(white, scale);
+        let with_identity = srgb_to_pq_with_gamma(white, scale, Some(identity));
+        assert!((with_identity.r() - plain.r()).abs() < 1e-5);
+
+        // A 0.5 gain in the encoded domain maps white to encoded 0.5, then decodes it with
+        // the usual 2.2 power. That is exactly what drawing an sRGB value of 0.5 does.
+        let gain = resample_gamma_ramp(&ramp_from(16, |x| x * 0.5)).unwrap();
+        let expected = srgb_to_pq(Color32F::new(0.5, 0.5, 0.5, 1.), scale);
+        let got = srgb_to_pq_with_gamma(white, scale, Some(gain));
+        assert!((got.r() - expected.r()).abs() < 1e-4, "got {}", got.r());
+
+        // Premultiplied colors are unpremultiplied before the ramp and re-premultiplied.
+        let half = srgb_to_pq_with_gamma(Color32F::new(0.5, 0.5, 0.5, 0.5), scale, Some(gain));
+        assert!((half.r() - expected.r() * 0.5).abs() < 1e-4);
+        assert_eq!(half.a(), 0.5);
     }
 }

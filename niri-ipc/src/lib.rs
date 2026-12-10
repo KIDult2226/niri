@@ -1574,6 +1574,32 @@ pub struct Output {
     /// Whether the output is currently signalling HDR (BT.2020 + PQ metadata).
     #[serde(default)]
     pub hdr_active: Option<bool>,
+    /// Configured HDR mode (`auto` or `on`), if the output has an `hdr` block configured.
+    #[serde(default)]
+    pub hdr_mode: Option<HdrMode>,
+    /// Configured SDR reference white luminance in cd/m², if configured.
+    #[serde(default)]
+    pub reference_luminance: Option<f64>,
+    /// Sink's desired content max luminance from EDID, in cd/m².
+    #[serde(default)]
+    pub hdr_max_luminance: Option<u32>,
+    /// Sink's desired content min luminance from EDID, in 0.0001 cd/m² units.
+    #[serde(default)]
+    pub hdr_min_luminance: Option<u32>,
+    /// Sink's desired content max frame-average luminance from EDID, in cd/m².
+    #[serde(default)]
+    pub hdr_max_fall: Option<u32>,
+}
+
+/// Configured HDR mode of an output.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum HdrMode {
+    /// HDR is signalled only while fullscreen HDR content is shown.
+    Auto,
+    /// The output stays in HDR at all times.
+    On,
 }
 
 /// Output mode.
@@ -2745,6 +2771,38 @@ mod tests {
         let not_capable: Output =
             serde_json::from_value(output_json(Some(false), Some(false))).unwrap();
         assert_eq!(not_capable.hdr_supported, Some(false));
+    }
+
+    #[test]
+    fn output_hdr_capability_fields_round_trip_and_default_to_none() {
+        // Older compositors omit every capability field.
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert_eq!(legacy.hdr_mode, None);
+        assert_eq!(legacy.reference_luminance, None);
+        assert_eq!(legacy.hdr_max_luminance, None);
+        assert_eq!(legacy.hdr_min_luminance, None);
+        assert_eq!(legacy.hdr_max_fall, None);
+
+        let mut json = output_json(Some(true), Some(true));
+        json["hdr_mode"] = serde_json::json!("on");
+        json["reference_luminance"] = serde_json::json!(203.0);
+        json["hdr_max_luminance"] = serde_json::json!(1000);
+        json["hdr_min_luminance"] = serde_json::json!(5);
+        json["hdr_max_fall"] = serde_json::json!(600);
+
+        let output: Output = serde_json::from_value(json).unwrap();
+        assert_eq!(output.hdr_mode, Some(HdrMode::On));
+        assert_eq!(output.reference_luminance, Some(203.0));
+        assert_eq!(output.hdr_max_luminance, Some(1000));
+        assert_eq!(output.hdr_min_luminance, Some(5));
+        assert_eq!(output.hdr_max_fall, Some(600));
+
+        let wire = serde_json::to_value(&output).unwrap();
+        assert_eq!(wire["hdr_mode"], serde_json::json!("on"));
+        assert_eq!(wire["reference_luminance"], serde_json::json!(203.0));
+        assert_eq!(wire["hdr_max_luminance"], serde_json::json!(1000));
+        assert_eq!(wire["hdr_min_luminance"], serde_json::json!(5));
+        assert_eq!(wire["hdr_max_fall"], serde_json::json!(600));
     }
 
     #[test]
