@@ -552,6 +552,71 @@ mod tests {
         );
     }
 
+    /// Reference implementation of the HDR->SDR shoulder in `shaders/hdr.frag`
+    /// (`niri_sdr_shoulder` / `niri_hdr_to_sdr_tonemap`). Kept in Rust so the intended
+    /// curve properties are pinned by tests; the shader itself is compiled by the GLES
+    /// renderer at startup.
+    mod shoulders {
+        pub fn shoulder(x: f32, knee: f32) -> f32 {
+            if x <= knee {
+                return x;
+            }
+            let range = 1. - knee;
+            let t = x - knee;
+            knee + range * t / (t + range)
+        }
+
+        pub fn tonemap(rgb: [f32; 3], ref_scale: f32) -> [f32; 3] {
+            let scaled = rgb.map(|c| (c / ref_scale).max(0.));
+            let peak = scaled[0].max(scaled[1]).max(scaled[2]);
+            let mapped = shoulder(peak, 0.85);
+            let factor = mapped / peak.max(0.00001);
+            scaled.map(|c| c * factor)
+        }
+    }
+
+    #[test]
+    fn hdr_to_sdr_tonemap_soft_clips_instead_of_cutting() {
+        // Below the knee the curve is the identity, so SDR-range content is untouched.
+        assert!((shoulders::shoulder(0.5, 0.85) - 0.5).abs() < 1e-6);
+        assert!((shoulders::shoulder(0.85, 0.85) - 0.85).abs() < 1e-6);
+
+        // Above the knee it is strictly increasing and asymptotically bounded by 1.0,
+        // instead of saturating everything to 1.0 like a hard clamp would.
+        let mut prev = shoulders::shoulder(0.85, 0.85);
+        for i in 1..=200 {
+            let x = 0.85 + i as f32 * 0.05;
+            let y = shoulders::shoulder(x, 0.85);
+            assert!(y > prev, "shoulder must be monotonic at x={x}");
+            assert!(y < 1.0, "shoulder must not reach 1.0 at x={x}");
+            prev = y;
+        }
+        // Continuity at the knee (no visible seam).
+        let eps = 1e-5;
+        assert!((shoulders::shoulder(0.85 + eps, 0.85) - 0.85).abs() < 1e-4);
+
+        // Reference white deliberately lands slightly below full scale (0.925 with a 0.85
+        // knee) so speculars above it keep room to separate instead of clipping flat white,
+        // like any tone mapper. Anything above maps into the remaining headroom.
+        let white = shoulders::tonemap([1., 1., 1.], 1.);
+        assert!((white[0] - 0.925).abs() < 1e-3, "got {}", white[0]);
+        let two_x = shoulders::tonemap([2., 2., 2.], 1.);
+        assert!(two_x[0] > white[0] && two_x[0] < 1.0, "got {}", two_x[0]);
+        let four_x = shoulders::tonemap([4., 4., 4.], 1.);
+        assert!(four_x[0] > two_x[0] && four_x[0] < 1.0, "got {}", four_x[0]);
+        // Far above reference white it asymptotes to 1.0 without ever reaching it.
+        let huge = shoulders::shoulder(1000., 0.85);
+        assert!(huge < 1.0 && huge > 0.999);
+
+        // Hue is preserved: channels are scaled by one common factor, so a saturated
+        // highlight keeps its ratios rather than one channel saturating to white.
+        let color = shoulders::tonemap([4., 1., 0.25], 1.);
+        let ratios = [color[0] / color[1], color[1] / color[2]];
+        assert!((ratios[0] - 4.0).abs() < 1e-3, "got {}", ratios[0]);
+        assert!((ratios[1] - 4.0).abs() < 1e-3, "got {}", ratios[1]);
+        assert!(color.iter().all(|c| (0.0..1.0).contains(c)));
+    }
+
     #[test]
     fn srgb_to_pq_reference_values() {
         let scale = (203. / 10000.) as f32;

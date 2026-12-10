@@ -2264,6 +2264,9 @@ impl Tty {
                 match surface.compositor.use_color_state(desired) {
                     Ok(()) => {
                         surface.failed_color_state = None;
+                        // The IPC output list reports hdr_active; refresh it so clients
+                        // (Dux Shell) see the change without polling.
+                        niri.ipc_outputs_changed = true;
                         info!(
                             connector = surface.name.connector,
                             hdr = desired.hdr_metadata.is_some(),
@@ -2654,6 +2657,9 @@ impl Tty {
                     vrr_enabled,
                     logical,
                     max_bpc,
+                    hdr_supported: surface.map(|s| s.hdr_supported),
+                    hdr_active: surface
+                        .map(|s| s.compositor.current_color_state().hdr_metadata.is_some()),
                 };
 
                 ipc_outputs.insert(id, ipc_output);
