@@ -710,6 +710,45 @@ mod tests {
         assert!(!parsed.gestures.touchscreen_corner_swipe.any_bound());
     }
 
+    #[test]
+    fn gestures_continuous_bottom_overview_defaults_on_and_can_be_disabled() {
+        use crate::binds::Action;
+
+        // On by default: a bottom swipe drives the Overview even with nothing bound.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+
+        // Explicit opt-out keeps the old one-shot trigger.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview false
+                    bottom { toggle-overview; }
+                }
+            }
+            "#,
+        );
+        assert!(!parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+
+        // Explicit opt-in with no bottom action bound.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview true
+                }
+            }
+            "#,
+        );
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -2388,6 +2427,7 @@ mod tests {
                     top: None,
                     left: None,
                     right: None,
+                    continuous_overview: true,
                 },
                 touchscreen_corner_swipe: TouchscreenCornerSwipe {
                     top_left: None,

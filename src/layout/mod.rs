@@ -4044,6 +4044,19 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
+    /// Current overview progress for shells that animate along with the gesture.
+    pub fn overview_progress_value(&self) -> f64 {
+        self.overview_progress.as_ref().map_or(0., |p| p.value())
+    }
+
+    /// Current overview gesture velocity in progress units per second, signed.
+    pub fn overview_gesture_velocity(&self) -> f64 {
+        let Some(OverviewProgress::Gesture(gesture)) = &self.overview_progress else {
+            return 0.;
+        };
+        gesture.tracker.velocity() / OVERVIEW_GESTURE_MOVEMENT
+    }
+
     pub fn overview_gesture_begin(&mut self) {
         self.overview_open = true;
 

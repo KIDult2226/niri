@@ -58,6 +58,10 @@ impl Drop for ClientCtx {
         self.event_loop.insert_idle(move |state| {
             state.niri.layout.clear_window_animation_targets(&owner);
         });
+        let dock_owner = self.animation_owner.clone();
+        self.event_loop.insert_idle(move |state| {
+            state.niri.clear_dock_edge_zones(&dock_owner);
+        });
     }
 }
 
@@ -365,6 +369,30 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                     .layout
                     .set_window_animation_targets(&owner, resolved);
                 let _ = tx.send_blocking(Ok(()));
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("compositor disconnected"))??;
+            Response::Handled
+        }
+        Request::SetDockEdgeZones { zones } => {
+            if zones.len() > 256 {
+                return Err(String::from("too many dock edge zones"));
+            }
+            if zones.iter().any(|zone| {
+                !zone.start.is_finite()
+                    || !zone.end.is_finite()
+                    || zone.start.abs() > 32768.
+                    || zone.end.abs() > 32768.
+                    || zone.end <= zone.start
+            }) {
+                return Err(String::from("invalid dock edge zone range"));
+            }
+            let owner = ctx.animation_owner.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                state.niri.set_dock_edge_zones(&owner, zones);
+                let _ = tx.send_blocking(Ok::<(), String>(()));
             });
             rx.recv()
                 .await

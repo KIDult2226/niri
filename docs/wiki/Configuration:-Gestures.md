@@ -239,6 +239,34 @@ gestures {
 }
 ```
 
+#### Continuous bottom Overview
+
+The bottom edge can drive the Overview continuously instead of firing once: after ~10
+logical pixels of upward travel the gesture takes the touch, begins
+`overview_gesture_begin()`, and feeds every further motion through
+`overview_gesture_update()`. The Overview then follows the finger — pulling further opens
+it more, dragging back closes it again — and releasing lets the existing inertia and
+rubber-band decide whether to settle open or snap back. A mostly-horizontal start is a
+surface drag and never begins the gesture.
+
+On by default. It applies only while `bottom` is unbound or bound to `toggle-overview`;
+binding any other action keeps the discrete 40-pixel trigger.
+
+```kdl
+gestures {
+    touchscreen-edge-swipe {
+        // Turn the continuous Overview gesture back into the one-shot trigger.
+        continuous-overview false
+    }
+}
+```
+
+Shells can reserve part of the bottom edge (for example a hidden dock's peek strip) with
+`Request::SetDockEdgeZones`. Touches starting inside a zone are never treated as edge
+swipes, so the surface under the finger keeps receiving them. The shell gets
+`Event::EdgeGestureProgress` (`output`, `zone`, `progress`, `velocity`, `phase`) while the
+compositor drives the gesture, which is enough to animate a dock or a panel along with it.
+
 ### `touchscreen-corner-swipe`
 
 <sup>Since: 26.04</sup>
