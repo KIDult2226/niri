@@ -10,7 +10,7 @@ use niri_config::{
     Action, Bind, Binds, BoundAction, Config, Key, ModKey, Modifiers, MruDirection, MruFilter,
     MruScope, ShowTouchPoints, SwitchBinds, Trigger, WorkspaceReference,
 };
-use niri_ipc::LayoutSwitchTarget;
+use niri_ipc::{EdgeGesturePhase, LayoutSwitchTarget};
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
     GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _,
@@ -33,9 +33,10 @@ use smithay::input::pointer::{
 };
 use smithay::input::tablet::tool::GrabStartData as TabletToolGrabStartData;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
+use smithay::backend::input::TouchSlot;
 use smithay::input::touch::{
-    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent, TouchDownGrab,
-    UpEvent,
+    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent,
+    OrientationEvent, ShapeEvent, TouchDownGrab, TouchGrab, TouchInnerHandle, UpEvent,
 };
 use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
@@ -46,7 +47,9 @@ use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
-use touch_edge_swipe::{EdgeSwipeGrab, SwipeZone};
+use touch_edge_swipe::{EdgeSwipeEvent, EdgeSwipeGrab, SwipeZone};
+use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
+use crate::layout::HitType;
 use touch_overview_grab::TouchOverviewGrab;
 use touch_swipe_grab::TouchSwipeGrab;
 use touch_swipe_tracker::{GestureEvent, SwipeDirection};
@@ -365,7 +368,9 @@ impl State {
                 handle.cancel(self);
             }
             self.niri.touch_swipe_tracker.reset();
-            self.niri.touch_edge_swipe_tracker.reset();
+            if self.niri.touch_edge_swipe_tracker.reset() {
+                self.end_touch_edge_overview();
+            }
             self.niri.touch_input_suspended = false;
             if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
                 && !self.niri.touch_points.is_empty()
@@ -3324,6 +3329,30 @@ impl State {
             }
         }
 
+        // A held titlebar drag becomes an interactive move once it leaves the dead zone.
+        if let Some((window, start, button_code)) = self.niri.ssd_drag.clone() {
+            let delta = new_pos - start;
+            if delta.x * delta.x + delta.y * delta.y >= 64. {
+                self.niri.ssd_drag = None;
+                self.niri.suppressed_buttons.remove(&button_code);
+
+                let start_data = PointerGrabStartData {
+                    focus: None,
+                    button: button_code,
+                    location: start,
+                };
+                if let Some(grab) = MoveGrab::new(
+                    self,
+                    AnyStartData::Pointer(start_data),
+                    window.clone(),
+                    false,
+                    Some(CursorIcon::Grabbing),
+                ) {
+                    pointer.set_grab(self, grab, serial, Focus::Clear);
+                }
+            }
+        }
+
         if !pointer.is_grabbed() {
             self.niri.handle_focus_follows_mouse(pos, &under);
         }
@@ -3846,6 +3875,85 @@ impl State {
                 } else {
                     self.niri.queue_redraw_all();
                 }
+            }
+        }
+
+        // Compositor-drawn titlebar: buttons run their action on release inside the same
+        // button; the title area becomes an interactive move after a small dead zone.
+        if !pointer.is_grabbed() && !self.niri.screenshot_ui.is_open() {
+            let location = pointer.current_location();
+            match (button, button_state) {
+                (Some(MouseButton::Left), ButtonState::Pressed) => {
+                    let ssd = self
+                        .niri
+                        .pointer_contents
+                        .window
+                        .clone()
+                        .filter(|(_, hit)| matches!(hit, HitType::Ssd { .. }));
+                    if let Some((window, HitType::Ssd { hit })) = ssd {
+                        self.niri.layout.activate_window(&window);
+                        let surface = window.toplevel().map(|t| t.wl_surface().clone());
+                        match hit {
+                            SsdHit::Button(b) => {
+                                self.niri.ssd_press = Some((window.clone(), b));
+                                self.niri.ssd_drag = None;
+                                if let Some(surface) = &surface {
+                                    self.niri.layout.set_ssd_pressed(surface, Some(b));
+                                }
+                            }
+                            SsdHit::Title => {
+                                self.niri.ssd_drag =
+                                    Some((window.clone(), location, button_code));
+                                self.niri.ssd_press = None;
+                            }
+                        }
+                        // Both the press and its release are swallowed here; inserting into
+                        // suppressed_buttons would make the release handler return before
+                        // running the action.
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                }
+                (Some(MouseButton::Left), ButtonState::Released) => {
+                    if let Some((window, pressed)) = self.niri.ssd_press.take() {
+                        let inside = self
+                            .niri
+                            .contents_under(location)
+                            .window
+                            .and_then(|(w, hit)| match hit {
+                                HitType::Ssd { hit } if w == window => hit.button(),
+                                _ => None,
+                            });
+                        if let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone())
+                        {
+                            self.niri.layout.set_ssd_pressed(&surface, None);
+                        }
+                        if inside == Some(pressed) {
+                            self.ssd_button_action(&window, pressed);
+                        }
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                    if let Some((window, start, _)) = self.niri.ssd_drag.take() {
+                        let delta = location - start;
+                        if delta.x * delta.x + delta.y * delta.y < 64. {
+                            let now = Instant::now();
+                            let double = self.niri.ssd_last_title_click.is_some_and(|(p, t)| {
+                                let d = p - start;
+                                t.elapsed() < Duration::from_millis(400)
+                                    && d.x * d.x + d.y * d.y < 64.
+                            });
+                            self.niri.ssd_last_title_click = Some((start, now));
+                            if double {
+                                self.niri.ssd_last_title_click = None;
+                                self.niri.layout.toggle_maximized(&window);
+                            }
+                        }
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -5087,10 +5195,32 @@ impl State {
         }
 
         // Feed the edge/corner swipe tracker (e.g. launcher gesture).
-        let edge_swipe_bound = {
+        //
+        // The bottom edge has a continuous Overview mode: it is armed even when `bottom` is
+        // unbound, so a swipe from the non-peek part of the bottom edge pulls the Overview out
+        // with the finger. Shell-declared hot zones (the hidden dock's peek strip) are excluded
+        // inside the tracker, so those touches keep flowing to the dock surface.
+        // A second finger cancels the stroke; a continuous Overview gesture must settle
+        // instead of being left mid-progress with no finger to end it.
+        if self.niri.touch_edge_swipe_tracker.active_continuous() {
+            self.niri.touch_edge_swipe_tracker.reset();
+            self.end_touch_edge_overview();
+        }
+
+        let (edge_swipe_bound, bottom_continuous) = {
             let gestures = &self.niri.config.borrow().gestures;
-            gestures.touchscreen_edge_swipe.any_bound()
-                || gestures.touchscreen_corner_swipe.any_bound()
+            let edge_swipe = &gestures.touchscreen_edge_swipe;
+            let bottom_continuous = edge_swipe.continuous_overview
+                && matches!(
+                    edge_swipe.bottom,
+                    None | Some(niri_config::Action::ToggleOverview)
+                );
+            (
+                edge_swipe.any_bound()
+                    || gestures.touchscreen_corner_swipe.any_bound()
+                    || bottom_continuous,
+                bottom_continuous,
+            )
         };
         if edge_swipe_bound
             && !self.niri.screenshot_ui.is_open()
@@ -5103,16 +5233,20 @@ impl State {
                     .output_geometry(output)
                     .unwrap()
                     .to_f64();
+                let bottom_zones = self.niri.bottom_hot_zones(output);
                 let zone = self
                     .niri
                     .touch_edge_swipe_tracker
-                    .touch_down(slot, pos, geom);
+                    .touch_down(slot, pos, geom, &bottom_zones, bottom_continuous);
                 if self.niri.config.borrow().gestures.debug_log {
                     info!(
-                        "gesture-debug: edge-swipe candidate down slot={} pos=({:.0},{:.0}) zone={zone:?}",
+                        "gesture-debug: edge-swipe candidate down slot={} pos=({:.0},{:.0}) zone={zone:?} \
+                         continuous-bottom={} hot-zones={}",
                         i32::from(slot),
                         pos.x,
                         pos.y,
+                        bottom_continuous,
+                        bottom_zones.len(),
                     );
                 }
             }
@@ -5195,20 +5329,65 @@ impl State {
                     window,
                 );
                 handle.set_grab(self, grab, serial);
-            } else if let Some((window, _)) = under.window {
+            } else if let Some((window, hit)) = under.window.clone() {
                 self.niri.layout.activate_window(&window);
 
-                // Check if we need to start a touch move grab.
-                if mod_down {
-                    let start_data = TouchGrabStartData {
-                        focus: None,
-                        slot,
-                        location: pos,
-                    };
-                    let start_data = AnyStartData::Touch(start_data);
-                    if let Some(grab) = MoveGrab::new(self, start_data, window.clone(), true, None)
-                    {
-                        handle.set_grab(self, grab, serial);
+                match hit {
+                    HitType::Ssd { hit: ssd_hit } => {
+                        let start_data = TouchGrabStartData {
+                            focus: None,
+                            slot,
+                            location: pos,
+                        };
+                        match ssd_hit {
+                            SsdHit::Button(button) => {
+                                if let Some(toplevel) = window.toplevel() {
+                                    let surface = toplevel.wl_surface().clone();
+                                    self.niri.layout.set_ssd_pressed(&surface, Some(button));
+                                    self.niri.ssd_press = Some((window.clone(), button));
+                                    handle.set_grab(
+                                        self,
+                                        SsdTouchGrab::new(
+                                            start_data,
+                                            slot,
+                                            window.clone(),
+                                            button,
+                                            pos,
+                                        ),
+                                        serial,
+                                    );
+                                }
+                            }
+                            SsdHit::Title => {
+                                // A single finger on the title drags the window; MoveGrab's
+                                // recognizing state means a tap still just activates it.
+                                if let Some(grab) = MoveGrab::new(
+                                    self,
+                                    AnyStartData::Touch(start_data),
+                                    window.clone(),
+                                    false,
+                                    None,
+                                ) {
+                                    handle.set_grab(self, grab, serial);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Check if we need to start a touch move grab.
+                        if mod_down {
+                            let start_data = TouchGrabStartData {
+                                focus: None,
+                                slot,
+                                location: pos,
+                            };
+                            let start_data = AnyStartData::Touch(start_data);
+                            if let Some(grab) =
+                                MoveGrab::new(self, start_data, window.clone(), true, None)
+                            {
+                                handle.set_grab(self, grab, serial);
+                            }
+                        }
                     }
                 }
 
@@ -5237,6 +5416,79 @@ impl State {
         // We're using touch, hide the pointer.
         self.niri.pointer_visibility = PointerVisibility::Disabled;
     }
+    /// Runs the action of a titlebar button.
+    fn ssd_button_action(&mut self, window: &smithay::desktop::Window, button: SsdButton) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let surface = toplevel.wl_surface().clone();
+
+        let Some((id, window_id, output)) = ({
+            let Some((mapped, output)) = self.niri.layout.find_window_and_output(&surface) else {
+                return;
+            };
+            Some((mapped.id().clone(), mapped.id().get(), output.cloned()))
+        }) else {
+            return;
+        };
+
+        match button {
+            SsdButton::Minimize => {
+                self.minimize_window(Some(id));
+            }
+            SsdButton::Maximize => {
+                self.niri.layout.toggle_maximized(window);
+            }
+            SsdButton::Close => {
+                toplevel.send_close();
+            }
+            SsdButton::Snap => {
+                if let Some(output) = output {
+                    if let Some(anchor) = self
+                        .niri
+                        .layout
+                        .ssd_button_rect_for(&surface, SsdButton::Snap)
+                    {
+                        self.send_ssd_zone_picker(window_id, &output, anchor);
+                    }
+                }
+            }
+        }
+
+        self.niri.queue_redraw_all();
+    }
+
+    /// Emit `Event::EdgeGestureProgress` for the continuous bottom-edge Overview gesture.
+    fn emit_edge_gesture_progress(&mut self, phase: EdgeGesturePhase) {
+        let Some(output) = self.niri.touch_edge_overview_output.clone() else {
+            return;
+        };
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+        let progress = self.niri.layout.overview_progress_value();
+        let velocity = self.niri.layout.overview_gesture_velocity();
+        server.send_event(niri_ipc::Event::EdgeGestureProgress {
+            output: output.name(),
+            zone: niri_ipc::DockEdge::Bottom,
+            progress,
+            velocity,
+            phase,
+        });
+    }
+
+    /// End the continuous bottom-edge Overview gesture if one is active.
+    fn end_touch_edge_overview(&mut self) {
+        if self.niri.touch_edge_overview_output.take().is_none() {
+            return;
+        }
+        let ended = self.niri.layout.overview_gesture_end();
+        if ended {
+            self.niri.queue_redraw_all();
+        }
+        self.emit_edge_gesture_progress(EdgeGesturePhase::End);
+    }
+
     fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -5288,8 +5540,10 @@ impl State {
             }
         }
 
-        // Bottom-edge swipe tracker.
-        self.niri.touch_edge_swipe_tracker.touch_up(slot);
+        // Bottom-edge swipe tracker; a continuous Overview gesture ends with the finger.
+        if self.niri.touch_edge_swipe_tracker.touch_up(slot) {
+            self.end_touch_edge_overview();
+        }
 
         // The last finger lifted: the gesture no longer owns the touch
         // stream, resume normal client delivery.
@@ -5392,7 +5646,9 @@ impl State {
                             );
                         }
                         handle.frame(self);
-                        self.niri.touch_edge_swipe_tracker.reset();
+                        if self.niri.touch_edge_swipe_tracker.reset() {
+                            self.end_touch_edge_overview();
+                        }
                     }
                 }
                 // A HoldSwipe is a threshold crossing after the fingers
@@ -5504,7 +5760,9 @@ impl State {
                                     // Unset any existing implicit grab before setting ours.
                                     handle.unset_grab(self);
                                     handle.set_grab(self, grab, serial);
-                                    self.niri.touch_edge_swipe_tracker.reset();
+                                    if self.niri.touch_edge_swipe_tracker.reset() {
+                                        self.end_touch_edge_overview();
+                                    }
                                     return;
                                 }
 
@@ -5550,7 +5808,9 @@ impl State {
                                                 Point::from((delta_x, 0.)),
                                             );
                                             self.niri.queue_redraw_all();
-                                            self.niri.touch_edge_swipe_tracker.reset();
+                                            if self.niri.touch_edge_swipe_tracker.reset() {
+                                                self.end_touch_edge_overview();
+                                            }
                                             return;
                                         }
                                     }
@@ -5589,7 +5849,9 @@ impl State {
                                     }
                                 }
                                 self.niri.queue_redraw_all();
-                                self.niri.touch_edge_swipe_tracker.reset();
+                                if self.niri.touch_edge_swipe_tracker.reset() {
+                                    self.end_touch_edge_overview();
+                                }
                                 return;
                             }
                         }
@@ -5598,13 +5860,75 @@ impl State {
             }
         }
 
-        // Edge/corner swipe (e.g. launcher gesture).
+        // Edge/corner swipe (e.g. launcher gesture, or the continuous bottom Overview).
         if !self.niri.touch_input_suspended {
-            if let Some(zone) = self.niri.touch_edge_swipe_tracker.touch_motion(slot, pos) {
+            let edge_event = self.niri.touch_edge_swipe_tracker.touch_motion(slot, pos);
+            if let Some(EdgeSwipeEvent::OverviewBegin) = edge_event {
                 let dominated =
                     self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
                 if dominated {
-                    self.niri.touch_edge_swipe_tracker.reset();
+                    if self.niri.touch_edge_swipe_tracker.reset() {
+                        self.end_touch_edge_overview();
+                    }
+                } else if let Some((output, _)) = self.niri.output_under(pos) {
+                    let output = output.clone();
+
+                    // End the touch the client already saw with a synthetic lift before the
+                    // grab swallows the rest, exactly like the discrete trigger below. The
+                    // finger now owns the Overview.
+                    let up_serial = SERIAL_COUNTER.next_serial();
+                    handle.up(
+                        self,
+                        &UpEvent {
+                            slot,
+                            serial: up_serial,
+                            time: evt.time(),
+                        },
+                    );
+                    handle.frame(self);
+
+                    let start_data = TouchGrabStartData {
+                        focus: None,
+                        slot,
+                        location: pos,
+                    };
+                    let grab = EdgeSwipeGrab::new(start_data, slot);
+                    let serial = SERIAL_COUNTER.next_serial();
+                    handle.unset_grab(self);
+                    handle.set_grab(self, grab, serial);
+
+                    self.niri.pointer_visibility = PointerVisibility::Disabled;
+                    self.niri.touch_edge_overview_output = Some(output);
+                    self.niri.layout.overview_gesture_begin();
+                    self.niri.queue_redraw_all();
+                    self.emit_edge_gesture_progress(EdgeGesturePhase::Begin);
+                    return;
+                } else {
+                    if self.niri.touch_edge_swipe_tracker.reset() {
+                        self.end_touch_edge_overview();
+                    }
+                }
+            }
+
+            if let Some(EdgeSwipeEvent::OverviewUpdate { delta_y }) = edge_event {
+                let timestamp = Duration::from_micros(evt.time().micros());
+                let updated = self.niri.layout.overview_gesture_update(delta_y, timestamp);
+                if let Some(redraw) = updated {
+                    if redraw {
+                        self.niri.queue_redraw_all();
+                    }
+                    self.emit_edge_gesture_progress(EdgeGesturePhase::Update);
+                }
+                return;
+            }
+
+            if let Some(EdgeSwipeEvent::Trigger(zone)) = edge_event {
+                let dominated =
+                    self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
+                if dominated {
+                    if self.niri.touch_edge_swipe_tracker.reset() {
+                        self.end_touch_edge_overview();
+                    }
                 } else {
                     let action = touchscreen_edge_swipe_action(&self.niri.config.borrow(), zone);
 
@@ -5658,7 +5982,9 @@ impl State {
                         if self.niri.config.borrow().gestures.debug_log {
                             info!("gesture-debug: edge-swipe trigger zone={zone:?} unbound");
                         }
-                        self.niri.touch_edge_swipe_tracker.reset();
+                        if self.niri.touch_edge_swipe_tracker.reset() {
+                            self.end_touch_edge_overview();
+                        }
                     }
                 }
             }
@@ -7409,4 +7735,120 @@ mod tests {
             None
         );
     }
+}
+
+/// Swallows a single-finger tap/drag that started on a titlebar button.
+///
+/// The action runs on release only when the finger is still inside the same button, so
+/// sliding off cancels instead of closing the window.
+struct SsdTouchGrab {
+    start_data: TouchGrabStartData<State>,
+    slot: TouchSlot,
+    window: smithay::desktop::Window,
+    button: SsdButton,
+    last_pos: Point<f64, Logical>,
+}
+
+impl SsdTouchGrab {
+    fn new(
+        start_data: TouchGrabStartData<State>,
+        slot: TouchSlot,
+        window: smithay::desktop::Window,
+        button: SsdButton,
+        pos: Point<f64, Logical>,
+    ) -> Self {
+        Self {
+            start_data,
+            slot,
+            window,
+            button,
+            last_pos: pos,
+        }
+    }
+}
+
+impl TouchGrab<State> for SsdTouchGrab {
+    fn down(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+        _event: &DownEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
+        if event.slot != self.slot {
+            return;
+        }
+
+        if let Some(toplevel) = self.window.toplevel() {
+            let surface = toplevel.wl_surface().clone();
+            data.niri.layout.set_ssd_pressed(&surface, None);
+        }
+        data.niri.ssd_press = None;
+
+        let inside = data
+            .niri
+            .contents_under(self.last_pos)
+            .window
+            .and_then(|(w, hit)| match hit {
+                HitType::Ssd { hit } if w == self.window => hit.button(),
+                _ => None,
+            });
+
+        handle.unset_grab(self, data);
+
+        if inside == Some(self.button) {
+            data.ssd_button_action(&self.window, self.button);
+        }
+        data.niri.queue_redraw_all();
+    }
+
+    fn motion(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+        event: &TouchMotionEvent,
+    ) {
+        self.last_pos = event.location;
+    }
+
+    fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {}
+
+    fn shape(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _event: &ShapeEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn orientation(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _event: &OrientationEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        if let Some(toplevel) = self.window.toplevel() {
+            let surface = toplevel.wl_surface().clone();
+            data.niri.layout.set_ssd_pressed(&surface, None);
+        }
+        data.niri.ssd_press = None;
+        handle.unset_grab(self, data);
+        data.niri.queue_redraw_all();
+    }
+
+    fn start_data(&self) -> &TouchGrabStartData<State> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut State) {}
 }

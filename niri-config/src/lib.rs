@@ -40,6 +40,7 @@ pub mod layout;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
+pub mod ssd_titlebar;
 pub mod utils;
 pub mod window_rule;
 pub mod workspace;
@@ -57,6 +58,9 @@ pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
 pub use crate::recent_windows::{MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows};
+pub use crate::ssd_titlebar::{
+    SsdButtonKind, SsdButtons, SsdTitleAlignment, SsdTitlebar, SsdTitlebarPart,
+};
 pub use crate::utils::FloatOrInt;
 use crate::utils::{expand_home_path, Flag, MergeWith as _};
 pub use crate::window_rule::{
@@ -708,6 +712,45 @@ mod tests {
         let parsed = Config::parse_mem("").unwrap();
         assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
         assert!(!parsed.gestures.touchscreen_corner_swipe.any_bound());
+    }
+
+    #[test]
+    fn gestures_continuous_bottom_overview_defaults_on_and_can_be_disabled() {
+        use crate::binds::Action;
+
+        // On by default: a bottom swipe drives the Overview even with nothing bound.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+
+        // Explicit opt-out keeps the old one-shot trigger.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview false
+                    bottom { toggle-overview; }
+                }
+            }
+            "#,
+        );
+        assert!(!parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+
+        // Explicit opt-in with no bottom action bound.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview true
+                }
+            }
+            "#,
+        );
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
     }
 
     #[track_caller]
@@ -2074,6 +2117,103 @@ mod tests {
                     inactive_gradient: None,
                     urgent_gradient: None,
                 },
+                ssd_titlebar: SsdTitlebar {
+                    height: 32.0,
+                    corner_radius: None,
+                    active_background: Color {
+                        r: 0.105882354,
+                        g: 0.105882354,
+                        b: 0.12156863,
+                        a: 0.81960785,
+                    },
+                    inactive_background: Color {
+                        r: 0.105882354,
+                        g: 0.105882354,
+                        b: 0.12156863,
+                        a: 0.61960787,
+                    },
+                    urgent_background: Color {
+                        r: 0.2901961,
+                        g: 0.16470589,
+                        b: 0.07058824,
+                        a: 0.8509804,
+                    },
+                    active_border: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.09411765,
+                    },
+                    inactive_border: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.050980393,
+                    },
+                    active_text: Color {
+                        r: 0.9019608,
+                        g: 0.88235295,
+                        b: 0.8980392,
+                        a: 1.0,
+                    },
+                    inactive_text: Color {
+                        r: 0.6901961,
+                        g: 0.67058825,
+                        b: 0.69803923,
+                        a: 1.0,
+                    },
+                    primary: Color {
+                        r: 0.8156863,
+                        g: 0.7372549,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    danger: Color {
+                        r: 1.0,
+                        g: 0.7058824,
+                        b: 0.67058825,
+                        a: 1.0,
+                    },
+                    active_icon: Color {
+                        r: 0.9019608,
+                        g: 0.88235295,
+                        b: 0.8980392,
+                        a: 1.0,
+                    },
+                    inactive_icon: Color {
+                        r: 0.56078434,
+                        g: 0.5411765,
+                        b: 0.5764706,
+                        a: 1.0,
+                    },
+                    hover: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.101960786,
+                    },
+                    pressed: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.18039216,
+                    },
+                    animation_ms: 140,
+                    buttons: SsdButtons(
+                        [
+                            Minimize,
+                            Maximize,
+                            Snap,
+                            Close,
+                        ],
+                    ),
+                    title_alignment: Left,
+                    font: "sans 10",
+                    padding: 10.0,
+                    button_spacing: 2.0,
+                    button_size: 24.0,
+                    icon_width: 1.5,
+                },
                 insert_hint: InsertHint {
                     off: false,
                     color: Color {
@@ -2388,6 +2528,7 @@ mod tests {
                     top: None,
                     left: None,
                     right: None,
+                    continuous_overview: true,
                 },
                 touchscreen_corner_swipe: TouchscreenCornerSwipe {
                     top_left: None,
@@ -2598,6 +2739,7 @@ mod tests {
                     geometry_corner_radius: None,
                     clip_to_geometry: None,
                     baba_is_float: None,
+                    ssd_titlebar: None,
                     block_out_from: None,
                     variable_refresh_rate: Some(
                         FullscreenOnly,

@@ -4931,6 +4931,74 @@ prop_compose! {
     }
 }
 
+fn ssd_window(id: usize) -> TestWindowParams {
+    let mut params = TestWindowParams::new(id);
+    params.rules = Some(ResolvedWindowRules {
+        ssd_titlebar: Some(true),
+        ..Default::default()
+    });
+    params
+}
+
+#[test]
+fn ssd_titlebar_takes_top_of_tile_and_returns_it_fullscreen() {
+    use crate::layout::ssd_titlebar::SsdHit;
+    use crate::layout::HitType;
+
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: ssd_window(1),
+        },
+    ]);
+
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    let bar = tile.ssd_bar_height();
+    assert_eq!(bar, 32.);
+    assert_eq!(tile.window_size().h + bar, tile.tile_size().h);
+
+    // The bottom arrow of the tile still belongs to the client.
+    let size = tile.tile_size();
+    assert_eq!(tile.ssd_hit(smithay::utils::Point::from((10., 10.))), Some(SsdHit::Title));
+    assert!(tile.ssd_hit(smithay::utils::Point::from((10., size.h - 5.))).is_none());
+    assert!(matches!(
+        tile.hit(smithay::utils::Point::from((10., 10.))),
+        Some(HitType::Ssd { .. })
+    ));
+    // Below the bar the tile is no longer the titlebar: the hit belongs to the client.
+    assert!(!matches!(
+        tile.hit(smithay::utils::Point::from((10., size.h - 5.))),
+        Some(HitType::Ssd { .. })
+    ));
+
+    // Converting a tile height back to a client height subtracts exactly the bar.
+    assert_eq!(
+        tile.window_height_for_tile_height(tile.tile_size().h),
+        tile.window_size().h
+    );
+
+    // Fullscreen gives the whole height back.
+    check_ops_on_layout(&mut layout, [Op::FullscreenWindow(1), Op::Communicate(1)]);
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    assert_eq!(tile.ssd_bar_height(), 0.);
+}
+
+#[test]
+fn ssd_titlebar_absent_without_rule() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    assert_eq!(tile.ssd_bar_height(), 0.);
+    assert_eq!(tile.ssd_hit(smithay::utils::Point::from((10., 10.))), None);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: if std::env::var_os("RUN_SLOW_TESTS").is_none() {

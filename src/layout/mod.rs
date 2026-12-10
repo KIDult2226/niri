@@ -48,6 +48,8 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
+
+use crate::layout::ssd_titlebar::SsdButton;
 use tile::{Tile, TileRenderElement};
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
@@ -111,6 +113,7 @@ pub mod open_morph;
 pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;
+pub mod ssd_titlebar;
 pub mod tab_indicator;
 pub mod tile;
 pub mod workspace;
@@ -272,6 +275,19 @@ pub trait LayoutElement {
     fn is_ignoring_opacity_window_rule(&self) -> bool;
 
     fn is_urgent(&self) -> bool;
+
+    /// Whether this element is the focused window.
+    fn focused(&self) -> bool {
+        false
+    }
+
+    /// Calls `f` with this element's title, if it has one.
+    ///
+    /// Used by the compositor-drawn titlebar; a closure keeps it allocation-free on the common
+    /// path where the title did not change.
+    fn with_title(&self, f: &mut dyn FnMut(&str)) {
+        let _ = f;
+    }
 
     fn configure_intent(&self) -> ConfigureIntent;
     fn send_pending_configure(&mut self);
@@ -582,6 +598,11 @@ pub enum HitType {
         /// Whether the hit was on the tab indicator.
         is_tab_indicator: bool,
     },
+    /// The hit is on the compositor-drawn titlebar of this window.
+    Ssd {
+        /// Which control, if any, the point is on.
+        hit: ssd_titlebar::SsdHit,
+    },
 }
 
 #[derive(Debug)]
@@ -671,7 +692,7 @@ impl HitType {
     pub fn offset_win_pos(mut self, offset: Point<f64, Logical>) -> Self {
         match &mut self {
             HitType::Input { win_pos } => *win_pos += offset,
-            HitType::Activate { .. } => (),
+            HitType::Activate { .. } | HitType::Ssd { .. } => (),
         }
         self
     }
@@ -691,7 +712,7 @@ impl HitType {
             HitType::Input { .. } => HitType::Activate {
                 is_tab_indicator: false,
             },
-            HitType::Activate { .. } => self,
+            HitType::Activate { .. } | HitType::Ssd { .. } => self,
         }
     }
 }
@@ -1538,6 +1559,76 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { .. } => (),
         }
 
+        None
+    }
+
+    /// Sets the hovered titlebar button for the window with this surface.
+    ///
+    /// Returns whether anything changed.
+    pub fn set_ssd_hover(&mut self, wl_surface: &WlSurface, hover: Option<SsdButton>) -> bool {
+        for ws in self.workspaces_mut() {
+            for tile in ws.tiles_mut() {
+                if tile.window().is_wl_surface(wl_surface) {
+                    return tile.set_ssd_hover(hover);
+                }
+            }
+        }
+        false
+    }
+
+    /// Sets the pressed titlebar button for the window with this surface.
+    pub fn set_ssd_pressed(
+        &mut self,
+        wl_surface: &WlSurface,
+        pressed: Option<SsdButton>,
+    ) -> bool {
+        for ws in self.workspaces_mut() {
+            for tile in ws.tiles_mut() {
+                if tile.window().is_wl_surface(wl_surface) {
+                    return tile.set_ssd_pressed(pressed);
+                }
+            }
+        }
+        false
+    }
+
+    /// The tile rectangle of the window with this surface, in output-local coordinates.
+    pub fn ssd_bar_rect_for(
+        &self,
+        wl_surface: &WlSurface,
+    ) -> Option<Rectangle<f64, Logical>> {
+        for (_, _, ws) in self.workspaces() {
+            for (tile, pos, _) in ws.tiles_with_render_positions() {
+                if tile.window().is_wl_surface(wl_surface) {
+                    let bar = tile.ssd_bar_rect()?;
+                    return Some(Rectangle::new(pos + bar.loc, bar.size));
+                }
+            }
+        }
+        None
+    }
+
+    /// The rectangle of one titlebar button of the window with this surface, in
+    /// output-local coordinates.
+    pub fn ssd_button_rect_for(
+        &self,
+        wl_surface: &WlSurface,
+        button: SsdButton,
+    ) -> Option<Rectangle<f64, Logical>> {
+        for (_, _, ws) in self.workspaces() {
+            for (tile, pos, _) in ws.tiles_with_render_positions() {
+                if !tile.window().is_wl_surface(wl_surface) {
+                    continue;
+                }
+                let bar = tile.ssd_bar_rect()?;
+                let logical_bar = Rectangle::new(Point::from((0., 0.)), bar.size);
+                let style = tile.ssd_style()?;
+                return crate::layout::ssd_titlebar::button_rects(logical_bar, style)
+                    .into_iter()
+                    .find(|(kind, _)| *kind == button)
+                    .map(|(_, rect)| Rectangle::new(pos + bar.loc + rect.loc, rect.size));
+            }
+        }
         None
     }
 
@@ -4042,6 +4133,19 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         None
+    }
+
+    /// Current overview progress for shells that animate along with the gesture.
+    pub fn overview_progress_value(&self) -> f64 {
+        self.overview_progress.as_ref().map_or(0., |p| p.value())
+    }
+
+    /// Current overview gesture velocity in progress units per second, signed.
+    pub fn overview_gesture_velocity(&self) -> f64 {
+        let Some(OverviewProgress::Gesture(gesture)) = &self.overview_progress else {
+            return 0.;
+        };
+        gesture.tracker.velocity() / OVERVIEW_GESTURE_MOVEMENT
     }
 
     pub fn overview_gesture_begin(&mut self) {

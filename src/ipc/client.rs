@@ -473,6 +473,40 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 }
 
                 match event {
+                    Event::InteractiveMove {
+                        window_id,
+                        output,
+                        x,
+                        y,
+                        phase,
+                    } => {
+                        println!(
+                            "Window {window_id} moving on {output}: {phase:?} at ({x:.1}, {y:.1})"
+                        );
+                    }
+                    Event::SsdZonePickerRequested {
+                        window_id,
+                        output,
+                        anchor_x,
+                        anchor_y,
+                        anchor_w,
+                        anchor_h,
+                    } => {
+                        println!(
+                            "Snap picker for window {window_id} on {output}: anchor=({anchor_x:.1}, {anchor_y:.1}, {anchor_w:.1}, {anchor_h:.1})"
+                        );
+                    }
+                    Event::EdgeGestureProgress {
+                        output,
+                        zone,
+                        progress,
+                        velocity,
+                        phase,
+                    } => {
+                        println!(
+                            "Edge gesture on {output} ({zone:?}): {phase:?} progress={progress:.3} velocity={velocity:.3}"
+                        );
+                    }
                     Event::WorkspacesChanged { workspaces } => {
                         println!("Workspaces changed: {workspaces:?}");
                     }
