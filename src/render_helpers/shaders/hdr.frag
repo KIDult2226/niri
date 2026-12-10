@@ -16,6 +16,26 @@ uniform float niri_linear_scale;
 uniform float niri_linear_to_ref;
 uniform float niri_hdr_to_sdr;
 
+// Client gamma ramp (wlr-gamma-control-v1), resampled to 8 control points. On HDR
+// outputs the hardware CRTC GAMMA_LUT is bypassed so it cannot distort the PQ signal;
+// night light and ICC 1D VCGT are applied here in the electrical sRGB domain instead.
+uniform float niri_gamma_active;
+uniform vec3 niri_gamma_lut[8];
+
+vec3 niri_gamma_ramp(vec3 c) {
+    if (niri_gamma_active < 0.5)
+        return c;
+
+    vec3 x = clamp(c, 0.0, 1.0) * 7.0;
+    vec3 fl = floor(x);
+    ivec3 lo = ivec3(clamp(fl, 0.0, 6.0));
+    ivec3 hi = ivec3(clamp(fl + 1.0, 0.0, 7.0));
+    vec3 f = clamp(x - vec3(lo), 0.0, 1.0);
+    vec3 a = vec3(niri_gamma_lut[lo.r].r, niri_gamma_lut[lo.g].g, niri_gamma_lut[lo.b].b);
+    vec3 b = vec3(niri_gamma_lut[hi.r].r, niri_gamma_lut[hi.g].g, niri_gamma_lut[hi.b].b);
+    return mix(a, b, f);
+}
+
 vec3 niri_pq_inv_eotf(vec3 lin) {
     const float pq_m1 = 0.1593017578125;
     const float pq_m2 = 78.84375;
@@ -124,6 +144,9 @@ vec4 niri_blend(vec4 color) {
         }
         return vec4(rgb * a, a);
     }
+
+    // Night light / ICC VCGT, applied to the encoded signal before decoding.
+    rgb = niri_gamma_ramp(rgb);
 
     // Pure 2.2 power decode: matches how SDR displays actually respond to the signal
     // (the piecewise sRGB curve would lift shadows).

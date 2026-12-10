@@ -644,6 +644,11 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         max_bpc,
         hdr_supported,
         hdr_active,
+        hdr_mode,
+        reference_luminance,
+        hdr_max_luminance,
+        hdr_min_luminance,
+        hdr_max_fall,
     } = output;
 
     let serial = serial.as_deref().unwrap_or("Unknown");
@@ -742,6 +747,26 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         } else {
             println!("  HDR: not supported");
         }
+    }
+
+    if let Some(mode) = hdr_mode {
+        let mode = match mode {
+            niri_ipc::HdrMode::Auto => "auto",
+            niri_ipc::HdrMode::On => "on",
+        };
+        println!("  HDR mode: {mode}");
+    }
+
+    if let Some(nits) = reference_luminance {
+        println!("  HDR SDR reference white: {nits} nits");
+    }
+
+    if hdr_max_luminance.is_some() || hdr_min_luminance.is_some() || hdr_max_fall.is_some() {
+        let max = hdr_max_luminance.map_or("unknown".to_string(), |v| format!("{v} nits"));
+        let min = hdr_min_luminance
+            .map_or("unknown".to_string(), |v| format!("{} nits", v as f64 / 10000.));
+        let fall = hdr_max_fall.map_or("unknown".to_string(), |v| format!("{v} nits"));
+        println!("  HDR luminance: max {max}, min {min}, max frame-average {fall}");
     }
 
     println!("  Available modes:");

@@ -65,6 +65,7 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 
+use super::backlight::BacklightController;
 use super::{IpcOutputMap, OutputHdrCaps, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
@@ -73,7 +74,9 @@ use smithay::wayland::color::management::{
     PrimariesOption as CmPrimariesOption, TransferFunction as CmTransferFunction,
 };
 
-use crate::render_helpers::blend::{self, set_frame_blend, DEFAULT_REFERENCE_LUMINANCE};
+use crate::render_helpers::blend::{
+    self, resample_gamma_ramp, set_frame_blend, DEFAULT_REFERENCE_LUMINANCE,
+};
 
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
@@ -104,6 +107,13 @@ const HDR_TEN_BIT_COLOR_FORMATS: [Fourcc; 4] = [
     Fourcc::Abgr2101010,
 ];
 
+/// 16-bit half-float HDR scanout formats, probed before the 10-bit ones.
+///
+/// The framebuffer still holds PQ-encoded values (the connector is signalled as BT.2020/PQ),
+/// so semantics are unchanged; the extra precision removes the banding that 10-bit PQ shows
+/// in dark tones and smooth gradients. Drivers that cannot scan out or render into FP16 fail
+/// the probe and fall back to 10-bit, then 8-bit.
+const HDR_FP16_COLOR_FORMATS: [Fourcc; 1] = [Fourcc::Abgr16161616f];
 
 pub struct Tty {
     config: Rc<RefCell<Config>>,
@@ -421,6 +431,13 @@ struct Surface {
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
+    /// Latest `wlr-gamma-control-v1` ramp from clients. Kept while HDR is active so it can
+    /// be applied in the blend shader instead of the (PQ-distorting) hardware LUT.
+    client_gamma: Option<Vec<u16>>,
+    /// Whether the CRTC `GAMMA_LUT` is currently bypassed because HDR is active.
+    gamma_suppressed: bool,
+    /// Panel backlight snapshot for SDR <-> HDR transitions.
+    backlight: BacklightController,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -468,7 +485,6 @@ impl EdidHdrInfo {
         }
     }
 }
-
 
 struct GammaProps {
     crtc: crtc::Handle,
@@ -789,6 +805,11 @@ impl Tty {
                             if let Some(ramp) = surface.pending_gamma_change.take() {
                                 if let Err(err) = gamma_props.set_gamma(&device.drm, ramp) {
                                     warn!("error applying pending gamma change: {err:?}");
+                                }
+                            } else if surface.gamma_suppressed {
+                                // HDR keeps the hardware LUT bypassed after resume.
+                                if let Err(err) = gamma_props.bypass(&device.drm) {
+                                    warn!("error bypassing gamma after resume: {err:?}");
                                 }
                             } else if let Err(err) = gamma_props.restore_gamma(&device.drm) {
                                 warn!("error restoring gamma: {err:?}");
@@ -1116,9 +1137,8 @@ impl Tty {
                     // its HDR handshake flips edid_pq false->true). Update the output's caps
                     // so output_blend_description() reports PQ/BT.2020 instead of SDR.
                     if let Some((mode, _fallback)) = pick_mode(&connector, None) {
-                        if let Ok(surface) = device
-                            .drm
-                            .create_surface(crtc, mode, &[connector.handle()])
+                        if let Ok(surface) =
+                            device.drm.create_surface(crtc, mode, &[connector.handle()])
                         {
                             let _max_bpc_range = surface
                                 .max_bpc_range(connector.handle())
@@ -1138,16 +1158,13 @@ impl Tty {
                                 .map(|info| EdidHdrInfo::from_edid(&info))
                                 .unwrap_or_default();
                             let caps = OutputHdrCaps {
-                                supported: supports_bt2020
-                                    && supports_hdr_metadata
-                                    && edid_hdr.pq,
+                                supported: supports_bt2020 && supports_hdr_metadata && edid_hdr.pq,
                                 max_luminance: edid_hdr.max_luminance,
                                 min_luminance: edid_hdr.min_luminance,
                                 max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
                             };
                             for output in niri.global_space.outputs() {
-                                let tty_state: &TtyOutputState =
-                                    output.user_data().get().unwrap();
+                                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
                                 if tty_state.node == node && tty_state.crtc == crtc {
                                     output
                                         .user_data()
@@ -1486,7 +1503,9 @@ impl Tty {
             .supported_colorspaces(connector.handle())
             .map_err(|err| warn!("error querying supported colorspaces: {err:?}"))
             .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
-        let supports_hdr_metadata = surface.hdr_metadata_supported(connector.handle()).unwrap_or(false);
+        let supports_hdr_metadata = surface
+            .hdr_metadata_supported(connector.handle())
+            .unwrap_or(false);
         let edid_hdr = get_edid_info(&device.drm, connector.handle())
             .map(|info| EdidHdrInfo::from_edid(&info))
             .unwrap_or_default();
@@ -1559,14 +1578,14 @@ impl Tty {
             .user_data()
             .insert_if_missing(|| TtyOutputState { node, crtc });
         output.user_data().insert_if_missing(|| output_name.clone());
-        output
-            .user_data()
-            .insert_if_missing(|| Mutex::new(OutputHdrCaps {
+        output.user_data().insert_if_missing(|| {
+            Mutex::new(OutputHdrCaps {
                 supported: hdr_supported,
                 max_luminance: edid_hdr.max_luminance,
                 min_luminance: edid_hdr.min_luminance,
                 max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
-            }));
+            })
+        });
         if let Some(x) = orientation {
             output.user_data().insert_if_missing(|| PanelOrientation(x));
         }
@@ -1629,12 +1648,15 @@ impl Tty {
         let mut color_formats: &[Fourcc] = if self.config.borrow().debug.disable_10bit_output {
             &SUPPORTED_COLOR_FORMATS[..]
         } else {
-
             if using_10bit_formats {
-                // Do a throwaway compositor + render_frame probe for each 10-bit format separately.
+                // Do a throwaway compositor + render_frame probe for each HDR format separately.
                 // Some drivers can render into AR30/AB30 but not XR30/XB30; treating 10-bit as a
                 // boolean capability would either pick a broken format or fall back too far to 8-bit.
-                for format in HDR_TEN_BIT_COLOR_FORMATS {
+                // FP16 is probed first: when it works it has 16-bit precision instead of 10.
+                for format in HDR_FP16_COLOR_FORMATS
+                    .iter()
+                    .chain(HDR_TEN_BIT_COLOR_FORMATS.iter())
+                {
                     let surface = device
                         .drm
                         .create_surface(crtc, mode, &[connector.handle()])?;
@@ -1645,7 +1667,7 @@ impl Tty {
                         None,
                         device.allocator.clone(),
                         GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-                        std::iter::once(format),
+                        std::iter::once(*format),
                         render_formats.clone(),
                         device.drm.cursor_size(),
                         Some(device.gbm.clone()),
@@ -1655,7 +1677,7 @@ impl Tty {
                             warn!(
                                 connector = connector_name,
                                 ?format,
-                                "10-bit format is not usable for DRM compositor creation: {err:?}"
+                                "HDR format is not usable for DRM compositor creation: {err:?}"
                             );
                             continue;
                         }
@@ -1679,7 +1701,7 @@ impl Tty {
                                     warn!(
                                         connector = connector_name,
                                         ?format,
-                                        "10-bit format is not renderable: {err:?}"
+                                        "HDR format is not renderable: {err:?}"
                                     );
                                     false
                                 }
@@ -1687,28 +1709,34 @@ impl Tty {
                         }
                         // Couldn't build a renderer to probe with; don't block startup — keep the
                         // format and let the real render path try, as the previous probe did.
+                        // FP16 is the exception: if EGL can't render into it now, every HDR
+                        // frame would fail, so drop it and use 10-bit instead.
                         Err(err) => {
                             warn!(
                                 connector = connector_name,
                                 ?format,
-                                "could not probe 10-bit format renderability: {err:?}"
+                                "could not probe HDR format renderability: {err:?}"
                             );
-                            true
+                            *format != Fourcc::Abgr16161616f
                         }
                     };
 
                     compositor.reset_buffers();
 
                     if render_ok {
-                        debug!(connector = connector_name, ?format, "keeping renderable 10-bit format");
-                        hdr_color_formats.push(format);
+                        debug!(
+                            connector = connector_name,
+                            ?format,
+                            "keeping renderable HDR format"
+                        );
+                        hdr_color_formats.push(*format);
                     }
                 }
 
                 if hdr_color_formats.is_empty() {
                     warn!(
                         connector = connector_name,
-                        "GPU can scan out but not render into any 10-bit format; using an 8-bit HDR framebuffer"
+                        "GPU can scan out but not render into any HDR format; using an 8-bit HDR framebuffer"
                     );
                     using_10bit_formats = false;
                 } else {
@@ -1856,6 +1884,7 @@ impl Tty {
         let sequence_delta_plot_name =
             tracy_client::PlotName::new_leak(format!("{connector_name} sequence delta"));
 
+        let surface_name_for_backlight = output_name.connector.clone();
         let surface = Surface {
             name: output_name,
             connector: connector.handle(),
@@ -1868,6 +1897,13 @@ impl Tty {
             dmabuf_feedback,
             gamma_props,
             pending_gamma_change: None,
+            client_gamma: None,
+            gamma_suppressed: false,
+            backlight: BacklightController::discover(
+                std::path::Path::new("/sys/class/drm"),
+                std::path::Path::new("/sys/class/backlight"),
+                &surface_name_for_backlight,
+            ),
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -2287,8 +2323,53 @@ impl Tty {
         // force a full redraw.
         let blend = blend_hdr.then_some(reference_luminance);
         if surface.last_blend != Some(blend) {
+            let was_hdr = matches!(surface.last_blend, Some(Some(_)));
+            let now_hdr = blend.is_some();
             surface.last_blend = Some(blend);
             surface.compositor.reset_buffers();
+
+            match gamma_lut_transition(was_hdr, now_hdr) {
+                GammaLutTransition::Bypass => {
+                    surface.backlight.enter_hdr();
+
+                    // The SDR GAMMA_LUT distorts BT.2020/PQ signalling on some hardware and
+                    // makes atomic commits fail on others; keep the LUT bypassed and apply
+                    // the client ramp in the blend shader instead.
+                    surface.gamma_suppressed = true;
+                    if let Some(gamma_props) = surface.gamma_props.as_mut() {
+                        // While inactive, `gamma_suppressed` makes the resume path bypass.
+                        if self.session.is_active() {
+                            if let Err(err) = gamma_props.bypass(&device.drm) {
+                                warn!("error bypassing gamma LUT for HDR: {err:?}");
+                            }
+                        }
+                    }
+                }
+                GammaLutTransition::Restore => {
+                    surface.backlight.exit_hdr();
+
+                    // Restore the ramp the client had before HDR engaged, or the LUT that
+                    // existed before gamma control if no client ramp is active.
+                    surface.gamma_suppressed = false;
+                    let ramp = surface.client_gamma.clone();
+                    if let Some(gamma_props) = surface.gamma_props.as_mut() {
+                        if self.session.is_active() {
+                            let res = match &ramp {
+                                Some(ramp) => {
+                                    gamma_props.set_gamma(&device.drm, Some(ramp.clone()))
+                                }
+                                None => gamma_props.restore_gamma(&device.drm),
+                            };
+                            if let Err(err) = res {
+                                warn!("error restoring gamma LUT after HDR: {err:?}");
+                            }
+                        } else if ramp.is_some() {
+                            surface.pending_gamma_change = Some(ramp);
+                        }
+                    }
+                }
+                GammaLutTransition::None => {}
+            }
         }
 
         let mut renderer = match self.gpu_manager.renderer(
@@ -2362,11 +2443,17 @@ impl Tty {
         };
 
         // Hand them over to the DRM.
-        set_frame_blend(renderer.as_gles_renderer(), blend);
+        let gamma_lut = blend.and_then(|_| {
+            surface
+                .client_gamma
+                .as_deref()
+                .and_then(resample_gamma_ramp)
+        });
+        set_frame_blend(renderer.as_gles_renderer(), blend, gamma_lut);
         let drm_compositor = &mut surface.compositor;
         let render_frame_result =
             drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags);
-        set_frame_blend(renderer.as_gles_renderer(), None);
+        set_frame_blend(renderer.as_gles_renderer(), None, None);
         match render_frame_result {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
@@ -2534,6 +2621,32 @@ impl Tty {
             .context("missing device")?;
         let surface = device.surfaces.get_mut(&crtc).context("missing surface")?;
 
+        // Keep the client ramp even in HDR: the shader applies it, and leaving HDR restores it.
+        surface.client_gamma = ramp.clone();
+
+        let hdr_active = matches!(surface.last_blend, Some(Some(_)))
+            || surface
+                .compositor
+                .current_color_state()
+                .hdr_metadata
+                .is_some();
+
+        if hdr_active {
+            surface.gamma_suppressed = true;
+
+            // While inactive, `gamma_suppressed` makes the resume path bypass.
+            if !self.session.is_active() {
+                return Ok(());
+            }
+
+            if let Some(gamma_props) = surface.gamma_props.as_mut() {
+                gamma_props
+                    .bypass(&device.drm)
+                    .context("error bypassing gamma LUT for HDR")?;
+            }
+            return Ok(());
+        }
+
         // Cannot change properties while the device is inactive.
         if !self.session.is_active() {
             surface.pending_gamma_change = Some(ramp);
@@ -2644,6 +2757,23 @@ impl Tty {
                         .map(|v| v as u8)
                 });
 
+                let (hdr_mode, reference_luminance) = {
+                    let config = self.config.borrow();
+                    let hdr = config
+                        .outputs
+                        .find(&output_name)
+                        .and_then(|o| o.hdr.as_ref());
+                    let mode = hdr.map(|h| match h.mode {
+                        HdrMode::Auto => niri_ipc::HdrMode::Auto,
+                        HdrMode::On => niri_ipc::HdrMode::On,
+                    });
+                    let reference_luminance = hdr.and_then(|h| h.reference_luminance).map(|v| v.0);
+                    (mode, reference_luminance)
+                };
+                // EDID caps are zero when the sink does not advertise the value.
+                let edid = surface.map(|s| s.edid_hdr);
+                let edid_cap = |v: u16| (v != 0).then_some(u32::from(v));
+
                 let ipc_output = niri_ipc::Output {
                     name: connector_name,
                     make: output_name.make.unwrap_or_else(|| "Unknown".into()),
@@ -2660,6 +2790,11 @@ impl Tty {
                     hdr_supported: surface.map(|s| s.hdr_supported),
                     hdr_active: surface
                         .map(|s| s.compositor.current_color_state().hdr_metadata.is_some()),
+                    hdr_mode,
+                    reference_luminance,
+                    hdr_max_luminance: edid.and_then(|e| edid_cap(e.max_luminance)),
+                    hdr_min_luminance: edid.and_then(|e| edid_cap(e.min_luminance)),
+                    hdr_max_fall: edid.and_then(|e| edid_cap(e.max_frame_avg_luminance)),
                 };
 
                 ipc_outputs.insert(id, ipc_output);
@@ -3293,6 +3428,25 @@ impl GammaProps {
         Ok(())
     }
 
+    /// Clears the LUT property without touching the saved pre-client LUT, so leaving HDR
+    /// can restore the ramp that existed before gamma control.
+    fn bypass(&mut self, device: &DrmDevice) -> anyhow::Result<()> {
+        let _span = tracy_client::span!("GammaProps::bypass");
+
+        let prop = match &self.mode {
+            GammaMode::Lut { gamma_lut, .. } => *gamma_lut,
+            GammaMode::Ctm { ctm, .. } => *ctm,
+            GammaMode::Legacy { gamma_size, .. } => {
+                set_gamma_for_crtc(device, self.crtc, *gamma_size, None)?;
+                return Ok(());
+            }
+        };
+
+        device
+            .set_property(self.crtc, prop, property::Value::Blob(0).into())
+            .context("error bypassing gamma")
+    }
+
     fn restore_gamma(&self, device: &DrmDevice) -> anyhow::Result<()> {
         let _span = tracy_client::span!("GammaProps::restore_gamma");
 
@@ -3888,6 +4042,25 @@ fn effective_max_bpc(
     Some(requested.clamp(*range.start(), *range.end()))
 }
 
+/// What to do with the CRTC gamma LUT when the output's blend space changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GammaLutTransition {
+    /// Not a SDR <-> HDR edge; leave the LUT alone.
+    None,
+    /// Entering HDR: bypass the SDR LUT so it cannot distort PQ signalling.
+    Bypass,
+    /// Leaving HDR: program the client's saved ramp again.
+    Restore,
+}
+
+fn gamma_lut_transition(was_hdr: bool, now_hdr: bool) -> GammaLutTransition {
+    match (was_hdr, now_hdr) {
+        (false, true) => GammaLutTransition::Bypass,
+        (true, false) => GammaLutTransition::Restore,
+        _ => GammaLutTransition::None,
+    }
+}
+
 fn is_vrr_capable(device: &DrmDevice, connector: connector::Handle) -> Option<bool> {
     let (_, info, value) = find_drm_property(device, connector, "vrr_capable")?;
     info.value_type().convert_value(value).as_boolean()
@@ -4013,7 +4186,8 @@ mod tests {
     use smithay::wayland::color::management::ImageDescription;
 
     use crate::backend::tty::{
-        build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt, EdidHdrInfo,
+        build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,
+        gamma_lut_transition, EdidHdrInfo, GammaLutTransition,
     };
 
     #[test]
@@ -4262,6 +4436,20 @@ mod tests {
             ),
         }
         "#);
+    }
+
+    #[test]
+    fn gamma_lut_only_changes_on_hdr_edges() {
+        assert_eq!(gamma_lut_transition(false, false), GammaLutTransition::None);
+        assert_eq!(gamma_lut_transition(true, true), GammaLutTransition::None);
+        assert_eq!(
+            gamma_lut_transition(false, true),
+            GammaLutTransition::Bypass
+        );
+        assert_eq!(
+            gamma_lut_transition(true, false),
+            GammaLutTransition::Restore
+        );
     }
 
     #[test]
