@@ -642,6 +642,8 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         vrr_enabled,
         logical,
         max_bpc,
+        hdr_supported,
+        hdr_active,
     } = output;
 
     let serial = serial.as_deref().unwrap_or("Unknown");
@@ -727,6 +729,19 @@ fn print_output(output: Output) -> anyhow::Result<()> {
 
     if let Some(max_bpc) = max_bpc {
         println!("  Max bits per channel: {max_bpc}");
+    }
+
+    if let Some(hdr_supported) = hdr_supported {
+        let state = match hdr_active {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        if hdr_supported {
+            println!("  HDR: supported, {state}");
+        } else {
+            println!("  HDR: not supported");
+        }
     }
 
     println!("  Available modes:");

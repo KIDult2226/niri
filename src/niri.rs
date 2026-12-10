@@ -1086,6 +1086,54 @@ impl State {
         }
         self.niri.image_copy_cursor_sessions = cursor_sessions;
 
+        // A session created for (or paused on) a minimized window only got the
+        // output-independent 1x1 placeholder constraints. Refresh it from the real cursor
+        // geometry as soon as the window is visible again, even if the client hasn't
+        // requested another frame yet, so it doesn't stay stuck at the placeholder size.
+        for i in 0..self.niri.image_copy_cursor_sessions.len() {
+            let (source, current) = {
+                let s = &self.niri.image_copy_cursor_sessions[i];
+                (s.session.source(), s.session.current_constraints())
+            };
+            if current.is_some_and(|c| (c.size.w, c.size.h) != (1, 1)) {
+                continue;
+            }
+            if image_copy_capture_impl::source_window_is_minimized(&self.niri, &source) {
+                continue;
+            }
+            let output = if let Some(id) = image_copy_capture_impl::source_mapped_id(&source) {
+                match self.niri.find_mapped_output_by_id(id) {
+                    Some((_, Some(output))) => output.clone(),
+                    _ => continue,
+                }
+            } else {
+                match image_copy_capture_impl::source_output(&source) {
+                    Some(output) if self.niri.output_state.contains_key(&output) => output,
+                    _ => continue,
+                }
+            };
+
+            let geometry = self.backend.with_primary_renderer(|renderer| {
+                self.niri.render_cursor_for_capture(renderer, &output).1
+            });
+            let Some(geometry) = geometry else {
+                continue;
+            };
+            let size = geometry.size;
+            if size.w <= 1 || size.h <= 1 {
+                continue;
+            }
+
+            let s = &mut self.niri.image_copy_cursor_sessions[i];
+            if let Some(frame) = s.pending_frame.take() {
+                frame.fail(CaptureFailureReason::BufferConstraints);
+            }
+            s.session
+                .update_constraints(image_copy_capture_impl::cursor_capture_constraints(size));
+            s.session
+                .set_cursor_hotspot((geometry.hotspot.x, geometry.hotspot.y));
+        }
+
         // Don't leak dead sessions (they take memory and smithay scans them
         // every time).
         self.niri.image_copy_capture_state.cleanup();

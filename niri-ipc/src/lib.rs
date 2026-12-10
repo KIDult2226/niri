@@ -1566,6 +1566,14 @@ pub struct Output {
     pub logical: Option<LogicalOutput>,
     /// Maximum bits per channel (bit depth), if known.
     pub max_bpc: Option<u8>,
+    /// Whether the driver and the sink can do HDR on this output, if known.
+    ///
+    /// `None` when the backend can't report it (headless, winit).
+    #[serde(default)]
+    pub hdr_supported: Option<bool>,
+    /// Whether the output is currently signalling HDR (BT.2020 + PQ metadata).
+    #[serde(default)]
+    pub hdr_active: Option<bool>,
 }
 
 /// Output mode.
@@ -2686,6 +2694,57 @@ mod tests {
 
         assert!("-".parse::<SizeChange>().is_err());
         assert!("10% ".parse::<SizeChange>().is_err());
+    }
+
+    fn output_json(hdr_supported: Option<bool>, hdr_active: Option<bool>) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "name": "DP-2",
+            "make": "AU Optronics",
+            "model": "0x97A2",
+            "serial": null,
+            "physical_size": [380, 210],
+            "modes": [{"width": 1920, "height": 1080, "refresh_rate": 60000, "is_preferred": true}],
+            "current_mode": 0,
+            "is_custom_mode": false,
+            "vrr_supported": true,
+            "vrr_enabled": false,
+            "logical": null,
+            "max_bpc": 10
+        });
+        if let Some(supported) = hdr_supported {
+            json["hdr_supported"] = serde_json::json!(supported);
+        }
+        if let Some(active) = hdr_active {
+            json["hdr_active"] = serde_json::json!(active);
+        }
+        json
+    }
+
+    #[test]
+    fn output_hdr_fields_round_trip_and_default_to_none() {
+        // Outputs from an older compositor don't have the fields at all.
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert_eq!(legacy.hdr_supported, None);
+        assert_eq!(legacy.hdr_active, None);
+        // Serializing keeps them explicit so clients can rely on the key existing.
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(wire["hdr_supported"], serde_json::Value::Null);
+        assert_eq!(wire["hdr_active"], serde_json::Value::Null);
+
+        let hdr: Output = serde_json::from_value(output_json(Some(true), Some(true))).unwrap();
+        assert_eq!(hdr.hdr_supported, Some(true));
+        assert_eq!(hdr.hdr_active, Some(true));
+        let round_tripped: Output =
+            serde_json::from_value(serde_json::to_value(&hdr).unwrap()).unwrap();
+        assert_eq!(round_tripped.hdr_supported, Some(true));
+        assert_eq!(round_tripped.hdr_active, Some(true));
+
+        let capable_but_off: Output =
+            serde_json::from_value(output_json(Some(true), Some(false))).unwrap();
+        assert_eq!(capable_but_off.hdr_active, Some(false));
+        let not_capable: Output =
+            serde_json::from_value(output_json(Some(false), Some(false))).unwrap();
+        assert_eq!(not_capable.hdr_supported, Some(false));
     }
 
     #[test]

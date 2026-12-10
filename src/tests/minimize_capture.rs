@@ -278,15 +278,6 @@ fn minimizing_pauses_capture_without_closing_the_session() {
     f.double_roundtrip(client);
     assert!(!session_data.lock().unwrap().stopped);
     let (width, height) = session_data.lock().unwrap().size.unwrap();
-    let before = ipc_casts(&mut f, &socket);
-    assert_eq!(before.len(), 1);
-    assert_eq!(
-        before[0].target,
-        CastTarget::Window {
-            id: window_id.get()
-        }
-    );
-    assert!(before[0].is_active);
 
     let (frame, frame_data) = capture_frame(
         &mut f,
@@ -309,6 +300,18 @@ fn minimizing_pauses_capture_without_closing_the_session() {
     );
     assert!(f.niri().image_copy_sessions[0].pending_frame.is_some());
     assert!(frame_data.lock().unwrap().failed.is_none());
+
+    // Sessions are reported as casts from the second frame, so the cast only
+    // exists now, not right after session creation.
+    let before = ipc_casts(&mut f, &socket);
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].target,
+        CastTarget::Window {
+            id: window_id.get()
+        }
+    );
+    assert!(before[0].is_active);
 
     f.client(client)
         .window(&surface)

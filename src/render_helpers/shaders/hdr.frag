@@ -38,6 +38,31 @@ vec3 niri_pq_eotf(vec3 pq) {
     return pow(n / d, vec3(1.0 / pq_m1));
 }
 
+// Smooth highlight roll-off for SDR conversion of HDR content.
+//
+// Hard clipping (rgb = clamp(rgb / ref_scale, 0, 1)) collapses every value above
+// the SDR reference white to the same white, so specular highlights in HDR
+// screenshots, recordings and SDR outputs turn into flat blown-out patches.
+// This shoulder keeps the curve C1-continuous at the knee and asymptotically
+// approaches 1.0, so 1x..Nx reference white stays ordered instead of clipping.
+float niri_sdr_shoulder(float x, float knee) {
+    if (x <= knee)
+        return x;
+    float range = 1.0 - knee;
+    float t = x - knee;
+    return knee + range * t / (t + range);
+}
+
+// Tone map one linear-light BT.709 color into [0, 1] while preserving hue:
+// scale all channels by the same factor derived from the peak channel, so no
+// individual channel saturates before the others.
+vec3 niri_hdr_to_sdr_tonemap(vec3 rgb, float ref_scale) {
+    rgb = max(rgb / ref_scale, vec3(0.0));
+    float peak = max(max(rgb.r, rgb.g), rgb.b);
+    float mapped = niri_sdr_shoulder(peak, 0.85);
+    return rgb * (mapped / max(peak, 0.00001));
+}
+
 // Premultiplied in, premultiplied out.
 vec4 niri_blend(vec4 color) {
     if (niri_hdr_to_sdr > 0.5) {
@@ -54,7 +79,7 @@ vec4 niri_blend(vec4 color) {
         rgb = to_bt709 * rgb;
 
         float ref_scale = niri_ref_lum_scale > 0.0 ? niri_ref_lum_scale : 0.0203;
-        rgb = clamp(rgb / ref_scale, 0.0, 1.0);
+        rgb = niri_hdr_to_sdr_tonemap(rgb, ref_scale);
         rgb = pow(rgb, vec3(1.0 / 2.2));
         return vec4(rgb * a, a);
     }
