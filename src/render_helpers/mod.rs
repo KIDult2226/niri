@@ -23,7 +23,7 @@ use solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
 use self::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use self::texture::{TextureBuffer, TextureRenderElement};
-use crate::render_helpers::blend::set_sdr_capture_blend;
+use crate::render_helpers::blend::{set_sdr_capture_blend, DEFAULT_REFERENCE_LUMINANCE};
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::xray::Xray;
 
@@ -498,12 +498,12 @@ impl CaptureBuffer {
         match self {
             CaptureBuffer::Dma(dmabuf) => {
                 let sync =
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states)
+                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states, DEFAULT_REFERENCE_LUMINANCE)
                         .context("error rendering to screencopy dmabuf")?;
                 Ok(sync)
             }
             CaptureBuffer::Shm(wl_buffer) => {
-                render_to_shm(renderer, damage_tracker, wl_buffer, elements, states)
+                render_to_shm(renderer, damage_tracker, wl_buffer, elements, states, DEFAULT_REFERENCE_LUMINANCE)
                     .context("error rendering to screencopy shm buffer")?;
                 Ok(SyncPoint::signaled())
             }
