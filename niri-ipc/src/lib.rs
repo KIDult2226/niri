@@ -2008,6 +2008,19 @@ pub enum CastTarget {
     },
 }
 
+/// Phase of an interactive window move reported through [`Event::InteractiveMove`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum InteractiveMovePhase {
+    /// The move started; the pointer grabbed the window.
+    Begin,
+    /// The pointer moved the window.
+    Update,
+    /// The move ended; the window is where it was dropped.
+    End,
+}
+
 /// Phase of a continuous edge gesture reported through [`Event::EdgeGestureProgress`].
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -2190,6 +2203,40 @@ pub enum Event {
         velocity: f64,
         /// `begin` on the first event, `update` for the rest, `end` on the final one.
         phase: EdgeGesturePhase,
+    },
+    /// The window is being moved interactively, in output-local logical coordinates.
+    ///
+    /// Shells use this to highlight the drop zone under the pointer without reading the input
+    /// devices themselves.
+    InteractiveMove {
+        /// Id of the window being moved.
+        window_id: u64,
+        /// Output connector name the window is over.
+        output: String,
+        /// Pointer position inside the output.
+        x: f64,
+        /// Pointer position inside the output.
+        y: f64,
+        /// `begin`, `update`, or `end`.
+        phase: InteractiveMovePhase,
+    },
+    /// The user clicked the snap button of a compositor-drawn titlebar.
+    ///
+    /// The shell is expected to show its snap-zone picker anchored to the given rectangle (the
+    /// button's rectangle in output-local logical coordinates).
+    SsdZonePickerRequested {
+        /// Id of the window whose titlebar was clicked.
+        window_id: u64,
+        /// Output connector name.
+        output: String,
+        /// Anchor rectangle x, inside the output.
+        anchor_x: f64,
+        /// Anchor rectangle y, inside the output.
+        anchor_y: f64,
+        /// Anchor rectangle width.
+        anchor_w: f64,
+        /// Anchor rectangle height.
+        anchor_h: f64,
     },
     /// Touchpad toggled on/off via [`Action::ToggleTouchpad`].
     TouchpadToggled {
@@ -2590,6 +2637,45 @@ mod tests {
             },
             "focus_timestamp": null
         })
+    }
+
+    #[test]
+    fn interactive_move_and_zone_picker_events_round_trip() {
+        let event = Event::InteractiveMove {
+            window_id: 42,
+            output: "eDP-1".to_owned(),
+            x: 120.5,
+            y: 340.25,
+            phase: InteractiveMovePhase::Update,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["InteractiveMove"]["phase"], "update");
+        let back: Event = serde_json::from_value(json).unwrap();
+        let Event::InteractiveMove {
+            window_id,
+            output,
+            x,
+            y,
+            phase,
+        } = back
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!((window_id, output.as_str(), x, y), (42, "eDP-1", 120.5, 340.25));
+        assert_eq!(phase, InteractiveMovePhase::Update);
+
+        let event = Event::SsdZonePickerRequested {
+            window_id: 7,
+            output: "eDP-1".to_owned(),
+            anchor_x: 10.,
+            anchor_y: 20.,
+            anchor_w: 24.,
+            anchor_h: 24.,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["SsdZonePickerRequested"]["anchor_w"], 24.0);
+        let back: Event = serde_json::from_value(json).unwrap();
+        matches!(back, Event::SsdZonePickerRequested { .. });
     }
 
     #[test]

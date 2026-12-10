@@ -33,9 +33,10 @@ use smithay::input::pointer::{
 };
 use smithay::input::tablet::tool::GrabStartData as TabletToolGrabStartData;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
+use smithay::backend::input::TouchSlot;
 use smithay::input::touch::{
-    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent, TouchDownGrab,
-    UpEvent,
+    DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent,
+    OrientationEvent, ShapeEvent, TouchDownGrab, TouchGrab, TouchInnerHandle, UpEvent,
 };
 use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
@@ -47,6 +48,8 @@ use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerCons
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
 use touch_edge_swipe::{EdgeSwipeEvent, EdgeSwipeGrab, SwipeZone};
+use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
+use crate::layout::HitType;
 use touch_overview_grab::TouchOverviewGrab;
 use touch_swipe_grab::TouchSwipeGrab;
 use touch_swipe_tracker::{GestureEvent, SwipeDirection};
@@ -3326,6 +3329,30 @@ impl State {
             }
         }
 
+        // A held titlebar drag becomes an interactive move once it leaves the dead zone.
+        if let Some((window, start, button_code)) = self.niri.ssd_drag.clone() {
+            let delta = new_pos - start;
+            if delta.x * delta.x + delta.y * delta.y >= 64. {
+                self.niri.ssd_drag = None;
+                self.niri.suppressed_buttons.remove(&button_code);
+
+                let start_data = PointerGrabStartData {
+                    focus: None,
+                    button: button_code,
+                    location: start,
+                };
+                if let Some(grab) = MoveGrab::new(
+                    self,
+                    AnyStartData::Pointer(start_data),
+                    window.clone(),
+                    false,
+                    Some(CursorIcon::Grabbing),
+                ) {
+                    pointer.set_grab(self, grab, serial, Focus::Clear);
+                }
+            }
+        }
+
         if !pointer.is_grabbed() {
             self.niri.handle_focus_follows_mouse(pos, &under);
         }
@@ -3848,6 +3875,85 @@ impl State {
                 } else {
                     self.niri.queue_redraw_all();
                 }
+            }
+        }
+
+        // Compositor-drawn titlebar: buttons run their action on release inside the same
+        // button; the title area becomes an interactive move after a small dead zone.
+        if !pointer.is_grabbed() && !self.niri.screenshot_ui.is_open() {
+            let location = pointer.current_location();
+            match (button, button_state) {
+                (Some(MouseButton::Left), ButtonState::Pressed) => {
+                    let ssd = self
+                        .niri
+                        .pointer_contents
+                        .window
+                        .clone()
+                        .filter(|(_, hit)| matches!(hit, HitType::Ssd { .. }));
+                    if let Some((window, HitType::Ssd { hit })) = ssd {
+                        self.niri.layout.activate_window(&window);
+                        let surface = window.toplevel().map(|t| t.wl_surface().clone());
+                        match hit {
+                            SsdHit::Button(b) => {
+                                self.niri.ssd_press = Some((window.clone(), b));
+                                self.niri.ssd_drag = None;
+                                if let Some(surface) = &surface {
+                                    self.niri.layout.set_ssd_pressed(surface, Some(b));
+                                }
+                            }
+                            SsdHit::Title => {
+                                self.niri.ssd_drag =
+                                    Some((window.clone(), location, button_code));
+                                self.niri.ssd_press = None;
+                            }
+                        }
+                        // Both the press and its release are swallowed here; inserting into
+                        // suppressed_buttons would make the release handler return before
+                        // running the action.
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                }
+                (Some(MouseButton::Left), ButtonState::Released) => {
+                    if let Some((window, pressed)) = self.niri.ssd_press.take() {
+                        let inside = self
+                            .niri
+                            .contents_under(location)
+                            .window
+                            .and_then(|(w, hit)| match hit {
+                                HitType::Ssd { hit } if w == window => hit.button(),
+                                _ => None,
+                            });
+                        if let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone())
+                        {
+                            self.niri.layout.set_ssd_pressed(&surface, None);
+                        }
+                        if inside == Some(pressed) {
+                            self.ssd_button_action(&window, pressed);
+                        }
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                    if let Some((window, start, _)) = self.niri.ssd_drag.take() {
+                        let delta = location - start;
+                        if delta.x * delta.x + delta.y * delta.y < 64. {
+                            let now = Instant::now();
+                            let double = self.niri.ssd_last_title_click.is_some_and(|(p, t)| {
+                                let d = p - start;
+                                t.elapsed() < Duration::from_millis(400)
+                                    && d.x * d.x + d.y * d.y < 64.
+                            });
+                            self.niri.ssd_last_title_click = Some((start, now));
+                            if double {
+                                self.niri.ssd_last_title_click = None;
+                                self.niri.layout.toggle_maximized(&window);
+                            }
+                        }
+                        self.niri.queue_redraw_all();
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -5223,20 +5329,65 @@ impl State {
                     window,
                 );
                 handle.set_grab(self, grab, serial);
-            } else if let Some((window, _)) = under.window {
+            } else if let Some((window, hit)) = under.window.clone() {
                 self.niri.layout.activate_window(&window);
 
-                // Check if we need to start a touch move grab.
-                if mod_down {
-                    let start_data = TouchGrabStartData {
-                        focus: None,
-                        slot,
-                        location: pos,
-                    };
-                    let start_data = AnyStartData::Touch(start_data);
-                    if let Some(grab) = MoveGrab::new(self, start_data, window.clone(), true, None)
-                    {
-                        handle.set_grab(self, grab, serial);
+                match hit {
+                    HitType::Ssd { hit: ssd_hit } => {
+                        let start_data = TouchGrabStartData {
+                            focus: None,
+                            slot,
+                            location: pos,
+                        };
+                        match ssd_hit {
+                            SsdHit::Button(button) => {
+                                if let Some(toplevel) = window.toplevel() {
+                                    let surface = toplevel.wl_surface().clone();
+                                    self.niri.layout.set_ssd_pressed(&surface, Some(button));
+                                    self.niri.ssd_press = Some((window.clone(), button));
+                                    handle.set_grab(
+                                        self,
+                                        SsdTouchGrab::new(
+                                            start_data,
+                                            slot,
+                                            window.clone(),
+                                            button,
+                                            pos,
+                                        ),
+                                        serial,
+                                    );
+                                }
+                            }
+                            SsdHit::Title => {
+                                // A single finger on the title drags the window; MoveGrab's
+                                // recognizing state means a tap still just activates it.
+                                if let Some(grab) = MoveGrab::new(
+                                    self,
+                                    AnyStartData::Touch(start_data),
+                                    window.clone(),
+                                    false,
+                                    None,
+                                ) {
+                                    handle.set_grab(self, grab, serial);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Check if we need to start a touch move grab.
+                        if mod_down {
+                            let start_data = TouchGrabStartData {
+                                focus: None,
+                                slot,
+                                location: pos,
+                            };
+                            let start_data = AnyStartData::Touch(start_data);
+                            if let Some(grab) =
+                                MoveGrab::new(self, start_data, window.clone(), true, None)
+                            {
+                                handle.set_grab(self, grab, serial);
+                            }
+                        }
                     }
                 }
 
@@ -5265,6 +5416,48 @@ impl State {
         // We're using touch, hide the pointer.
         self.niri.pointer_visibility = PointerVisibility::Disabled;
     }
+    /// Runs the action of a titlebar button.
+    fn ssd_button_action(&mut self, window: &smithay::desktop::Window, button: SsdButton) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let surface = toplevel.wl_surface().clone();
+
+        let Some((id, window_id, output)) = ({
+            let Some((mapped, output)) = self.niri.layout.find_window_and_output(&surface) else {
+                return;
+            };
+            Some((mapped.id().clone(), mapped.id().get(), output.cloned()))
+        }) else {
+            return;
+        };
+
+        match button {
+            SsdButton::Minimize => {
+                self.minimize_window(Some(id));
+            }
+            SsdButton::Maximize => {
+                self.niri.layout.toggle_maximized(window);
+            }
+            SsdButton::Close => {
+                toplevel.send_close();
+            }
+            SsdButton::Snap => {
+                if let Some(output) = output {
+                    if let Some(anchor) = self
+                        .niri
+                        .layout
+                        .ssd_button_rect_for(&surface, SsdButton::Snap)
+                    {
+                        self.send_ssd_zone_picker(window_id, &output, anchor);
+                    }
+                }
+            }
+        }
+
+        self.niri.queue_redraw_all();
+    }
+
     /// Emit `Event::EdgeGestureProgress` for the continuous bottom-edge Overview gesture.
     fn emit_edge_gesture_progress(&mut self, phase: EdgeGesturePhase) {
         let Some(output) = self.niri.touch_edge_overview_output.clone() else {
@@ -7542,4 +7735,120 @@ mod tests {
             None
         );
     }
+}
+
+/// Swallows a single-finger tap/drag that started on a titlebar button.
+///
+/// The action runs on release only when the finger is still inside the same button, so
+/// sliding off cancels instead of closing the window.
+struct SsdTouchGrab {
+    start_data: TouchGrabStartData<State>,
+    slot: TouchSlot,
+    window: smithay::desktop::Window,
+    button: SsdButton,
+    last_pos: Point<f64, Logical>,
+}
+
+impl SsdTouchGrab {
+    fn new(
+        start_data: TouchGrabStartData<State>,
+        slot: TouchSlot,
+        window: smithay::desktop::Window,
+        button: SsdButton,
+        pos: Point<f64, Logical>,
+    ) -> Self {
+        Self {
+            start_data,
+            slot,
+            window,
+            button,
+            last_pos: pos,
+        }
+    }
+}
+
+impl TouchGrab<State> for SsdTouchGrab {
+    fn down(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+        _event: &DownEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
+        if event.slot != self.slot {
+            return;
+        }
+
+        if let Some(toplevel) = self.window.toplevel() {
+            let surface = toplevel.wl_surface().clone();
+            data.niri.layout.set_ssd_pressed(&surface, None);
+        }
+        data.niri.ssd_press = None;
+
+        let inside = data
+            .niri
+            .contents_under(self.last_pos)
+            .window
+            .and_then(|(w, hit)| match hit {
+                HitType::Ssd { hit } if w == self.window => hit.button(),
+                _ => None,
+            });
+
+        handle.unset_grab(self, data);
+
+        if inside == Some(self.button) {
+            data.ssd_button_action(&self.window, self.button);
+        }
+        data.niri.queue_redraw_all();
+    }
+
+    fn motion(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+        event: &TouchMotionEvent,
+    ) {
+        self.last_pos = event.location;
+    }
+
+    fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {}
+
+    fn shape(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _event: &ShapeEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn orientation(
+        &mut self,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
+        _event: &OrientationEvent,
+    ) {
+        // Swallowed.
+    }
+
+    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        if let Some(toplevel) = self.window.toplevel() {
+            let surface = toplevel.wl_surface().clone();
+            data.niri.layout.set_ssd_pressed(&surface, None);
+        }
+        data.niri.ssd_press = None;
+        handle.unset_grab(self, data);
+        data.niri.queue_redraw_all();
+    }
+
+    fn start_data(&self) -> &TouchGrabStartData<State> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut State) {}
 }

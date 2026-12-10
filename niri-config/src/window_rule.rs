@@ -68,6 +68,13 @@ pub struct WindowRule {
     pub clip_to_geometry: Option<bool>,
     #[knuffel(child, unwrap(argument))]
     pub baba_is_float: Option<bool>,
+    /// Draw a niri-managed titlebar above this window.
+    ///
+    /// Off by default, so applications with their own client-side decorations do not end up
+    /// with two titlebars. Set `ssd-titlebar true` in a `window-rule` that matches an app
+    /// without CSD.
+    #[knuffel(child, unwrap(argument))]
+    pub ssd_titlebar: Option<bool>,
     #[knuffel(child)]
     pub block_out_from: Option<BlockOutFrom>,
     #[knuffel(child, unwrap(argument))]

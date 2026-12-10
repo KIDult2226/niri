@@ -104,7 +104,17 @@ impl MoveGrab {
 
                 layout.activate_window(&self.window);
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            GestureState::Move => {
+                layout.interactive_move_end(&self.window);
+                if let Some(id) = self.window_id(data) {
+                    let location = self.last_location;
+                    data.send_interactive_move(
+                        id,
+                        location,
+                        niri_ipc::InteractiveMovePhase::End,
+                    );
+                }
+            }
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
@@ -120,6 +130,14 @@ impl MoveGrab {
         data.niri.queue_redraw_all();
     }
 
+    fn window_id(&self, data: &State) -> Option<u64> {
+        let surface = self.window.toplevel()?.wl_surface().clone();
+        data.niri
+            .layout
+            .find_window_and_output(&surface)
+            .map(|(mapped, _)| mapped.id().get())
+    }
+
     fn begin_move(&mut self, data: &mut State) -> bool {
         if !data.niri.layout.interactive_move_begin(
             self.window.clone(),
@@ -131,6 +149,11 @@ impl MoveGrab {
         }
 
         self.gesture = GestureState::Move;
+
+        if let Some(id) = self.window_id(data) {
+            let location = self.last_location;
+            data.send_interactive_move(id, location, niri_ipc::InteractiveMovePhase::Begin);
+        }
 
         if !self.start_data.is_touch() {
             data.niri
@@ -240,6 +263,14 @@ impl MoveGrab {
                     pos_within_output,
                 );
                 if ongoing {
+                    if let Some(id) = self.window_id(data) {
+                        data.send_interactive_move(
+                            id,
+                            self.last_location,
+                            niri_ipc::InteractiveMovePhase::Update,
+                        );
+                    }
+
                     // FIXME: only redraw the previous and the new output.
                     data.niri.queue_redraw_all();
                     return true;

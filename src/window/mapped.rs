@@ -990,6 +990,16 @@ impl LayoutElement for Mapped {
         }
     }
 
+    fn focused(&self) -> bool {
+        self.is_focused()
+    }
+
+    fn with_title(&self, f: &mut dyn FnMut(&str)) {
+        crate::utils::with_toplevel_role(self.toplevel(), |role| {
+            f(role.title.as_deref().unwrap_or(""))
+        });
+    }
+
     fn is_urgent(&self) -> bool {
         self.is_urgent
     }

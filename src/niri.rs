@@ -392,6 +392,14 @@ pub struct Niri {
     pub suppressed_keys: HashSet<Keycode>,
     /// Button codes of the mouse buttons to suppress.
     pub suppressed_buttons: HashSet<u32>,
+    /// Titlebar button held down by the pointer, if any.
+    pub ssd_press: Option<(Window, crate::layout::ssd_titlebar::SsdButton)>,
+    /// Titlebar drag in progress before it turns into an interactive move.
+    pub ssd_drag: Option<(Window, Point<f64, Logical>, u32)>,
+    /// Window whose titlebar the pointer is over.
+    pub ssd_hover_surface: Option<WlSurface>,
+    /// Last titlebar title-area click, for double-click maximize.
+    pub ssd_last_title_click: Option<(Point<f64, Logical>, Instant)>,
     /// Binds whose release action is pending, keyed by the key code.
     pub pending_release_binds: HashMap<Keycode, Bind>,
     /// Same as `pending_release_binds`, but for mouse buttons, keyed by the button code.
@@ -1610,6 +1618,79 @@ impl State {
         self.niri.queue_redraw_all();
     }
 
+    /// Synchronizes titlebar button hover with the pointer contents.
+    pub fn update_ssd_hover(&mut self) -> bool {
+        use crate::layout::ssd_titlebar::SsdHit;
+
+        let (surface, hover) = match &self.niri.pointer_contents.window {
+            Some((window, HitType::Ssd { hit })) => match window.toplevel() {
+                Some(toplevel) => {
+                    let hover = match hit {
+                        SsdHit::Button(button) => Some(*button),
+                        SsdHit::Title => None,
+                    };
+                    (Some(toplevel.wl_surface().clone()), hover)
+                }
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+
+        let mut changed = false;
+        if let Some(old) = self.niri.ssd_hover_surface.take() {
+            if Some(&old) != surface.as_ref() {
+                changed |= self.niri.layout.set_ssd_hover(&old, None);
+            }
+        }
+        if let Some(surface) = &surface {
+            changed |= self.niri.layout.set_ssd_hover(surface, hover);
+            self.niri.ssd_hover_surface = Some(surface.clone());
+        }
+        changed
+    }
+
+    /// Broadcasts the pointer's position during an interactive move.
+    pub fn send_interactive_move(
+        &self,
+        window_id: u64,
+        location: Point<f64, Logical>,
+        phase: niri_ipc::InteractiveMovePhase,
+    ) {
+        let Some((output, pos)) = self.niri.output_under(location) else {
+            return;
+        };
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+        server.send_event(niri_ipc::Event::InteractiveMove {
+            window_id,
+            output: output.name(),
+            x: pos.x,
+            y: pos.y,
+            phase,
+        });
+    }
+
+    /// Asks the shell to open its snap-zone picker for a window.
+    pub fn send_ssd_zone_picker(
+        &self,
+        window_id: u64,
+        output: &Output,
+        anchor: Rectangle<f64, Logical>,
+    ) {
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+        server.send_event(niri_ipc::Event::SsdZonePickerRequested {
+            window_id,
+            output: output.name(),
+            anchor_x: anchor.loc.x,
+            anchor_y: anchor.loc.y,
+            anchor_w: anchor.size.w,
+            anchor_h: anchor.size.h,
+        });
+    }
+
     pub fn update_pointer_contents(&mut self) -> bool {
         let _span = tracy_client::span!("Niri::update_pointer_contents");
 
@@ -1640,6 +1721,11 @@ impl State {
         }
 
         self.niri.pointer_contents.clone_from(&under);
+
+        if self.update_ssd_hover() {
+            // Only the hovered titlebar changed.
+            self.niri.queue_redraw_all();
+        }
 
         pointer.motion(
             self,
@@ -3632,6 +3718,10 @@ impl Niri {
             popup_grab: None,
             suppressed_keys: HashSet::new(),
             suppressed_buttons: HashSet::new(),
+            ssd_press: None,
+            ssd_drag: None,
+            ssd_hover_surface: None,
+            ssd_last_title_click: None,
             pending_release_binds: HashMap::new(),
             pending_mouse_release_binds: HashMap::new(),
             pending_tablet_release_binds: HashMap::new(),

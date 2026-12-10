@@ -114,6 +114,9 @@ pub struct ResolvedWindowRules {
     /// Whether to bob this window up and down.
     pub baba_is_float: Option<bool>,
 
+    /// Whether niri draws a titlebar above this window.
+    pub ssd_titlebar: Option<bool>,
+
     /// Whether to block out this window from certain render targets.
     pub block_out_from: Option<BlockOutFrom>,
 
@@ -307,6 +310,10 @@ impl ResolvedWindowRules {
                 if let Some(x) = rule.clip_to_geometry {
                     resolved.clip_to_geometry = Some(x);
                 }
+                if let Some(x) = rule.ssd_titlebar {
+                    resolved.ssd_titlebar = Some(x);
+                }
+
                 if let Some(x) = rule.baba_is_float {
                     resolved.baba_is_float = Some(x);
                 }
