@@ -1924,6 +1924,13 @@ impl<W: LayoutElement> Workspace<W> {
             || self.floating.start_placeholder_launch(id, origin)
     }
 
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    pub fn finish_launch_placeholder(&mut self, id: Option<&W::Id>) -> bool {
+        let scrolling = self.scrolling.finish_launch_placeholder(id);
+        let floating = self.floating.finish_launch_placeholder(id);
+        scrolling || floating
+    }
+
     pub fn start_open_animation(
         &mut self,
         id: &W::Id,

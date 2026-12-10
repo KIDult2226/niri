@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use calloop::Interest;
-use serde::Deserialize;
 use niri_config::PresetSize;
+use serde::Deserialize;
 use smithay::backend::input::InputTime;
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, utils, LayerSurface,
@@ -43,13 +43,13 @@ use crate::input::{AnyStartData, DOUBLE_CLICK_TIME};
 use crate::layout::ActivateWindow;
 use crate::niri::{CastTarget, PopupGrabState, State};
 use crate::utils::transaction::Transaction;
-use niri_ipc::Event;
 use crate::utils::{
     get_credentials_for_surface, get_monotonic_time, output_matches_name, send_scale_transform,
     update_tiled_state, with_toplevel_role, ResizeEdge,
 };
 use crate::window::unmapped::PlaceholderLaunch;
 use crate::window::{InitialConfigureState, ResolvedWindowRules, Unmapped, WindowRef};
+use niri_ipc::Event;
 
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -1185,16 +1185,57 @@ fn parse_placeholder_env(env: &[u8]) -> Option<PlaceholderLaunch> {
     })
 }
 
+/// Maximum number of ancestors walked when looking for the launch marker in
+/// `/proc/<pid>/environ`. Wrappers and AppImages fork/exec the real app, and the environment
+/// marker may only be present on an ancestor.
+const MAX_LAUNCH_ENV_ANCESTORS: u32 = 8;
+
+/// Parses the PPID field out of `/proc/<pid>/stat`.
+///
+/// The `comm` field can contain spaces and parentheses, so parse from the last `)`.
+fn ppid_from_proc_stat(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    // After `comm)` come: state, ppid, pgrp, ...
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Reads the launch marker from `pid` or up to [`MAX_LAUNCH_ENV_ANCESTORS`] ancestors.
+fn placeholder_env_for_pid(mut pid: u32) -> Option<PlaceholderLaunch> {
+    for _ in 0..MAX_LAUNCH_ENV_ANCESTORS {
+        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+            if let Some(hint) = parse_placeholder_env(&env) {
+                return Some(hint);
+            }
+        }
+
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let ppid = ppid_from_proc_stat(&stat)?;
+        if ppid == 0 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+
+    None
+}
+
 impl State {
     fn read_placeholder_launch(&mut self, surface: &WlSurface) -> Option<PlaceholderLaunch> {
         let credentials = get_credentials_for_surface(surface)?;
         let pid = u32::try_from(credentials.pid).ok()?;
+
+        // The compositor itself is never an app launched by the shell. This also keeps
+        // in-process test clients (same PID, inheriting the session environment) from being
+        // mistaken for placeholder-managed launches.
+        if pid == std::process::id() {
+            return None;
+        }
+
         if self.niri.consumed_placeholder_pids.contains(&pid) {
             return None;
         }
 
-        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        let mut hint = parse_placeholder_env(&env)?;
+        let mut hint = placeholder_env_for_pid(pid)?;
         self.niri.consumed_placeholder_pids.insert(pid);
 
         if hint.origin.is_none() {
@@ -1895,6 +1936,19 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
 #[cfg(test)]
 mod placeholder_tests {
     use super::*;
+
+    #[test]
+    fn ppid_parser_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            super::ppid_from_proc_stat("1234 (niri (dev)) S 5678 1 5678 0 -1"),
+            Some(5678)
+        );
+        assert_eq!(
+            super::ppid_from_proc_stat("1 (systemd) S 0 1 1 0 -1"),
+            Some(0)
+        );
+        assert_eq!(super::ppid_from_proc_stat("not a stat line"), None);
+    }
 
     #[test]
     fn parses_launch_placeholder_env() {

@@ -3,6 +3,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
+use crate::layout::HitType;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
 use input::event::gesture::GestureEventCoordinates as _;
@@ -11,6 +13,7 @@ use niri_config::{
     MruScope, ShowTouchPoints, SwitchBinds, Trigger, WorkspaceReference,
 };
 use niri_ipc::{EdgeGesturePhase, LayoutSwitchTarget};
+use smithay::backend::input::TouchSlot;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
     GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _,
@@ -33,7 +36,6 @@ use smithay::input::pointer::{
 };
 use smithay::input::tablet::tool::GrabStartData as TabletToolGrabStartData;
 use smithay::input::tablet::{TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
-use smithay::backend::input::TouchSlot;
 use smithay::input::touch::{
     DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent,
     OrientationEvent, ShapeEvent, TouchDownGrab, TouchGrab, TouchInnerHandle, UpEvent,
@@ -48,8 +50,6 @@ use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerCons
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
 use touch_edge_swipe::{EdgeSwipeEvent, EdgeSwipeGrab, SwipeZone};
-use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
-use crate::layout::HitType;
 use touch_overview_grab::TouchOverviewGrab;
 use touch_swipe_grab::TouchSwipeGrab;
 use touch_swipe_tracker::{GestureEvent, SwipeDirection};
@@ -2784,6 +2784,22 @@ impl State {
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
+            Action::FinishLaunchPlaceholder { id } => {
+                let window =
+                    id.and_then(|raw_id| self.niri.find_window_by_id(MappedId::specific(raw_id)));
+
+                let revealed = match (id, window) {
+                    (Some(_), Some(window)) => {
+                        self.niri.layout.finish_launch_placeholder(Some(&window))
+                    }
+                    (None, _) => self.niri.layout.finish_launch_placeholder(None),
+                    (Some(_), None) => false,
+                };
+
+                if revealed {
+                    self.niri.queue_redraw_all();
+                }
+            }
             Action::ToggleWindowRuleOpacity => {
                 let active_window = self
                     .niri
@@ -3902,8 +3918,7 @@ impl State {
                                 }
                             }
                             SsdHit::Title => {
-                                self.niri.ssd_drag =
-                                    Some((window.clone(), location, button_code));
+                                self.niri.ssd_drag = Some((window.clone(), location, button_code));
                                 self.niri.ssd_press = None;
                             }
                         }
@@ -3916,16 +3931,13 @@ impl State {
                 }
                 (Some(MouseButton::Left), ButtonState::Released) => {
                     if let Some((window, pressed)) = self.niri.ssd_press.take() {
-                        let inside = self
-                            .niri
-                            .contents_under(location)
-                            .window
-                            .and_then(|(w, hit)| match hit {
+                        let inside = self.niri.contents_under(location).window.and_then(
+                            |(w, hit)| match hit {
                                 HitType::Ssd { hit } if w == window => hit.button(),
                                 _ => None,
-                            });
-                        if let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone())
-                        {
+                            },
+                        );
+                        if let Some(surface) = window.toplevel().map(|t| t.wl_surface().clone()) {
                             self.niri.layout.set_ssd_pressed(&surface, None);
                         }
                         if inside == Some(pressed) {
@@ -5234,10 +5246,13 @@ impl State {
                     .unwrap()
                     .to_f64();
                 let bottom_zones = self.niri.bottom_hot_zones(output);
-                let zone = self
-                    .niri
-                    .touch_edge_swipe_tracker
-                    .touch_down(slot, pos, geom, &bottom_zones, bottom_continuous);
+                let zone = self.niri.touch_edge_swipe_tracker.touch_down(
+                    slot,
+                    pos,
+                    geom,
+                    &bottom_zones,
+                    bottom_continuous,
+                );
                 if self.niri.config.borrow().gestures.debug_log {
                     info!(
                         "gesture-debug: edge-swipe candidate down slot={} pos=({:.0},{:.0}) zone={zone:?} \
@@ -7789,14 +7804,14 @@ impl TouchGrab<State> for SsdTouchGrab {
         }
         data.niri.ssd_press = None;
 
-        let inside = data
-            .niri
-            .contents_under(self.last_pos)
-            .window
-            .and_then(|(w, hit)| match hit {
-                HitType::Ssd { hit } if w == self.window => hit.button(),
-                _ => None,
-            });
+        let inside =
+            data.niri
+                .contents_under(self.last_pos)
+                .window
+                .and_then(|(w, hit)| match hit {
+                    HitType::Ssd { hit } if w == self.window => hit.button(),
+                    _ => None,
+                });
 
         handle.unset_grab(self, data);
 

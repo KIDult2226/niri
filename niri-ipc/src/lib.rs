@@ -1207,6 +1207,21 @@ pub enum Action {
         )]
         y: PositionChange,
     },
+    /// Reveal a window hidden behind a shell-drawn launch placeholder card.
+    ///
+    /// The shell sends this once its card has expanded to cover the window's final rect,
+    /// so the real window can be shown without leaking it behind the smaller card.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Reveal a window hidden behind a shell launch placeholder")
+    )]
+    FinishLaunchPlaceholder {
+        /// Id of the window to reveal.
+        ///
+        /// If `None`, reveals every hidden window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Toggle the opacity of a window.
     #[cfg_attr(
         feature = "clap",
@@ -2687,7 +2702,10 @@ mod tests {
         else {
             panic!("wrong variant");
         };
-        assert_eq!((window_id, output.as_str(), x, y), (42, "eDP-1", 120.5, 340.25));
+        assert_eq!(
+            (window_id, output.as_str(), x, y),
+            (42, "eDP-1", 120.5, 340.25)
+        );
         assert_eq!(phase, InteractiveMovePhase::Update);
 
         let event = Event::SsdZonePickerRequested {
@@ -2907,6 +2925,22 @@ mod tests {
         let not_capable: Output =
             serde_json::from_value(output_json(Some(false), Some(false))).unwrap();
         assert_eq!(not_capable.hdr_supported, Some(false));
+    }
+
+    #[test]
+    fn finish_launch_placeholder_action_round_trips() {
+        let action = Action::FinishLaunchPlaceholder { id: Some(42) };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["FinishLaunchPlaceholder"]["id"], 42);
+        let back: Action = serde_json::from_value(json).unwrap();
+        assert!(
+            matches!(back, Action::FinishLaunchPlaceholder { id: Some(42) }),
+            "got {back:?}"
+        );
+
+        let all = Action::FinishLaunchPlaceholder { id: None };
+        let back: Action = serde_json::from_value(serde_json::to_value(&all).unwrap()).unwrap();
+        assert!(matches!(back, Action::FinishLaunchPlaceholder { id: None }));
     }
 
     #[test]
