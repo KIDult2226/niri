@@ -35,11 +35,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
-path = "../smithay"
+git = "https://github.com/KIDult2226/smithay.git"
+rev = "9c8190a260551e66cf473b445cd648d82ab48cad"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
-path = "../smithay/smithay-drm-extras"
+git = "https://github.com/KIDult2226/smithay.git"
+rev = "9c8190a260551e66cf473b445cd648d82ab48cad"
 
 [package]
 name = "niri"
