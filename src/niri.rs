@@ -227,6 +227,13 @@ pub struct SavedKeyboardState {
     pub num_lock: Option<bool>,
 }
 
+/// One IPC connection's set of shell-owned dock edge hot zones.
+#[derive(Debug)]
+pub struct DockEdgeZoneEntry {
+    pub owner: std::rc::Rc<()>,
+    pub zones: Vec<niri_ipc::DockEdgeZone>,
+}
+
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
 
@@ -456,6 +463,13 @@ pub struct Niri {
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
     pub touch_swipe_tracker: crate::input::touch_swipe_tracker::TouchSwipeGestureTracker,
     pub touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker,
+    /// Shell-declared bottom-edge hot zones (a hidden dock's peek strip), keyed by the IPC
+    /// connection that owns them. Touches that start inside one go to the surface under the
+    /// finger instead of arming an edge gesture.
+    pub dock_edge_zones: Vec<DockEdgeZoneEntry>,
+    /// Output whose bottom edge is currently driving a continuous Overview gesture, while
+    /// that gesture is active.
+    pub touch_edge_overview_output: Option<Output>,
     /// Action deferred by a discrete touch gesture grab, to be run from
     /// `on_touch_up` after all grab callbacks (and their locks) have returned.
     pub pending_touch_action: Option<niri_config::Action>,
@@ -2954,6 +2968,64 @@ fn reset_damage_tracker_if_changed(
 }
 
 impl Niri {
+    /// Replace `owner`'s dock edge hot zones. Zones live as long as the IPC connection.
+    pub fn set_dock_edge_zones(
+        &mut self,
+        owner: &Rc<()>,
+        zones: Vec<niri_ipc::DockEdgeZone>,
+    ) {
+        self.dock_edge_zones.retain(|e| !Rc::ptr_eq(&e.owner, owner));
+        if !zones.is_empty() {
+            self.dock_edge_zones.push(DockEdgeZoneEntry {
+                owner: owner.clone(),
+                zones,
+            });
+        }
+    }
+
+    /// Forget `owner`'s dock edge hot zones, e.g. when its IPC connection closed.
+    pub fn clear_dock_edge_zones(&mut self, owner: &Rc<()>) {
+        self.dock_edge_zones.retain(|e| !Rc::ptr_eq(&e.owner, owner));
+    }
+
+    /// Bottom-edge hot zones for `output`, converted from the shell's surface coordinates
+    /// (after the output transform) into output-local logical ranges along the bottom edge.
+    pub fn bottom_hot_zones(&self, output: &Output) -> Vec<crate::input::touch_edge_swipe::BottomHotZone> {
+        let mut zones = Vec::new();
+        if self.dock_edge_zones.is_empty() {
+            return zones;
+        }
+
+        let name = output.name();
+        let transform = output.current_transform();
+        let layout_size = output_size(output);
+        let surface_size = transform.invert().transform_size(layout_size).to_f64();
+
+        for entry in &self.dock_edge_zones {
+            for zone in &entry.zones {
+                if zone.output != name || zone.edge != niri_ipc::DockEdge::Bottom {
+                    continue;
+                }
+                if !zone.start.is_finite() || !zone.end.is_finite() || zone.end <= zone.start {
+                    continue;
+                }
+                // Shell coordinates are in the transformed surface space; classification uses
+                // layout-space coordinates, so map both ends through the compositor's transform.
+                let a = transform.transform_point_in(
+                    Point::from((zone.start, surface_size.h)),
+                    &surface_size,
+                );
+                let b = transform.transform_point_in(
+                    Point::from((zone.end, surface_size.h)),
+                    &surface_size,
+                );
+                let (start, end) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+                zones.push(crate::input::touch_edge_swipe::BottomHotZone { start, end });
+            }
+        }
+        zones
+    }
+
     /// For fullscreen HDR passthrough: if `output` is showing a fullscreen window whose surface
     /// carries an HDR (PQ / BT.2020) image description, returns that description. The TTY backend
     /// uses this to decide whether to signal HDR on the connector in auto mode, and which metadata
@@ -3602,6 +3674,8 @@ impl Niri {
                 3, false,
             ),
             touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
+            dock_edge_zones: Vec::new(),
+            touch_edge_overview_output: None,
             pending_touch_action: None,
             touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),

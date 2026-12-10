@@ -18,6 +18,15 @@ use smithay::wayland::xdg_activation::XdgActivationToken;
 
 use crate::utils::expand_home;
 
+/// Whether this process should start a spawn server at all.
+///
+/// Only the real `niri` binary enables it. The test binary links the same code, and
+/// `/proc/self/exe` there is `libtest`: exec'ing it with `arg0("niri-spawnserver")` would
+/// turn the limit arguments into test filters, and any matching test that builds a
+/// spawner would fork-bomb itself. Off by default; `main` turns it on after the
+/// spawnserver dispatch.
+pub static ENABLE_SPAWNSERVER: AtomicBool = AtomicBool::new(false);
+
 pub static REMOVE_ENV_RUST_BACKTRACE: AtomicBool = AtomicBool::new(false);
 pub static REMOVE_ENV_RUST_LIB_BACKTRACE: AtomicBool = AtomicBool::new(false);
 pub static CHILD_ENV: RwLock<Environment> = RwLock::new(Environment(Vec::new()));
@@ -303,6 +312,12 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
 
 fn prepare_spawnserver() -> Option<async_process::Child> {
     let _span = tracy_client::span!();
+
+    if !ENABLE_SPAWNSERVER.load(Ordering::Relaxed) {
+        // Linked into a test binary (or anything else that is not the niri entry point):
+        // re-exec'ing ourselves as a spawn server would not run `run_spawnserver`.
+        return None;
+    }
 
     let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
         std::process::Command::new("/proc/self/exe")

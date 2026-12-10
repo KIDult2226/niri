@@ -453,15 +453,20 @@ where
 /// inert: touches in the edge strip keep delivering to surfaces (plain taps
 /// and drags work) until the trigger distance is crossed.
 ///
+/// The bottom edge can instead drive the Overview continuously (see
+/// `continuous-overview`), so the finger pulls the overview open in step with
+/// its travel and can drag it back to cancel.
+///
 /// ```kdl
 /// gestures {
 ///     touchscreen-edge-swipe {
 ///         bottom { toggle-overview; }
 ///         top { spawn-sh "panel-toggle"; }
+///         continuous-overview #true
 ///     }
 /// }
 /// ```
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TouchscreenEdgeSwipe {
     /// Swipe up from the bottom edge.
     pub bottom: Option<Action>,
@@ -471,6 +476,22 @@ pub struct TouchscreenEdgeSwipe {
     pub left: Option<Action>,
     /// Swipe left from the right edge.
     pub right: Option<Action>,
+    /// Drive the Overview continuously from a bottom-edge swipe instead of firing
+    /// `bottom` once past the threshold. Only applies while `bottom` is unbound or
+    /// bound to `toggle-overview`; any other action keeps the discrete trigger.
+    pub continuous_overview: bool,
+}
+
+impl Default for TouchscreenEdgeSwipe {
+    fn default() -> Self {
+        Self {
+            bottom: None,
+            top: None,
+            left: None,
+            right: None,
+            continuous_overview: true,
+        }
+    }
 }
 
 impl TouchscreenEdgeSwipe {
@@ -490,6 +511,8 @@ pub struct TouchscreenEdgeSwipePart {
     pub left: Option<TouchscreenTap>,
     #[knuffel(child)]
     pub right: Option<TouchscreenTap>,
+    #[knuffel(child, unwrap(argument), default)]
+    pub continuous_overview: Option<bool>,
 }
 
 impl MergeWith<TouchscreenEdgeSwipePart> for TouchscreenEdgeSwipe {
@@ -505,6 +528,9 @@ impl MergeWith<TouchscreenEdgeSwipePart> for TouchscreenEdgeSwipe {
         }
         if let Some(a) = &part.right {
             self.right = Some(a.action.clone());
+        }
+        if let Some(v) = part.continuous_overview {
+            self.continuous_overview = v;
         }
     }
 }

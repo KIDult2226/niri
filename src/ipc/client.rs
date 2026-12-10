@@ -473,6 +473,17 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 }
 
                 match event {
+                    Event::EdgeGestureProgress {
+                        output,
+                        zone,
+                        progress,
+                        velocity,
+                        phase,
+                    } => {
+                        println!(
+                            "Edge gesture on {output} ({zone:?}): {phase:?} progress={progress:.3} velocity={velocity:.3}"
+                        );
+                    }
                     Event::WorkspacesChanged { workspaces } => {
                         println!("Workspaces changed: {workspaces:?}");
                     }

@@ -127,6 +127,13 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Replace this connection's dock hot zones. Zones expire when this IPC connection
+    /// closes. Coordinates are output-local logical units, measured after the output
+    /// transform, and name the range of the named edge where the shell owns the touch.
+    SetDockEdgeZones {
+        /// Complete replacement for the zones owned by this connection (at most 256).
+        zones: Vec<DockEdgeZone>,
+    },
 }
 
 /// Reply from niri to client.
@@ -204,6 +211,22 @@ pub enum DockEdge {
     Top,
     /// Bottom edge.
     Bottom,
+}
+
+/// A shell-owned hot zone on one output edge: touches starting here belong to the
+/// shell (for example the hidden dock's peek strip), so the compositor must not treat
+/// them as edge-swipe gestures.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct DockEdgeZone {
+    /// Output connector name.
+    pub output: String,
+    /// Which edge the zone sits on.
+    pub edge: DockEdge,
+    /// Zone start along the edge, in output-local logical units after the transform.
+    pub start: f64,
+    /// Zone end along the edge, in output-local logical units after the transform.
+    pub end: f64,
 }
 
 /// A window's visual representation on one output. Never matched by title or app ID.
@@ -1985,6 +2008,19 @@ pub enum CastTarget {
     },
 }
 
+/// Phase of a continuous edge gesture reported through [`Event::EdgeGestureProgress`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeGesturePhase {
+    /// The gesture was recognized and started driving its target.
+    Begin,
+    /// The gesture moved.
+    Update,
+    /// The gesture ended; the progress is the committed result.
+    End,
+}
+
 /// A compositor event.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -2140,6 +2176,20 @@ pub enum Event {
     CastStopped {
         /// Stream ID of the stopped screencast.
         stream_id: u64,
+    },
+    /// Live progress of an edge gesture the compositor is driving, so shells can animate
+    /// along with it. Sent for every update of the output's edge gesture.
+    EdgeGestureProgress {
+        /// Output connector name.
+        output: String,
+        /// Edge the gesture started on.
+        zone: DockEdge,
+        /// Normalized progress from 0.0 (not started) to 1.0 (fully committed).
+        progress: f64,
+        /// Current gesture velocity in progress units per second, signed.
+        velocity: f64,
+        /// `begin` on the first event, `update` for the rest, `end` on the final one.
+        phase: EdgeGesturePhase,
     },
     /// Touchpad toggled on/off via [`Action::ToggleTouchpad`].
     TouchpadToggled {
