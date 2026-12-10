@@ -18,10 +18,10 @@ use libc::dev_t;
 use niri_config::output::{HdrMode, Modeline};
 use niri_config::{Config, OutputName};
 use niri_ipc::{HSyncPolarity, VSyncPolarity};
-use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::{Allocator, Fourcc};
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
@@ -36,7 +36,7 @@ use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
-use smithay::backend::renderer::{Bind, DebugFlags, ImportDma, ImportEgl, RendererSuper};
+use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
@@ -88,19 +88,6 @@ const SUPPORTED_COLOR_FORMATS_10BIT: [Fourcc; 3] =
 
 // Smithay should fall back to Xrgb/Xbgr automatically if needed.
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
-
-/// Scanout formats offered on HDR outputs: 10-bit preferred (needed so the PQ signal isn't crushed),
-/// falling back to 8-bit if the GPU won't scan out 10-bit at the chosen mode.
-const HDR_COLOR_FORMATS: [Fourcc; 8] = [
-    Fourcc::Xrgb2101010,
-    Fourcc::Xbgr2101010,
-    Fourcc::Argb2101010,
-    Fourcc::Abgr2101010,
-    Fourcc::Xrgb8888,
-    Fourcc::Xbgr8888,
-    Fourcc::Argb8888,
-    Fourcc::Abgr8888,
-];
 
 /// SDR scanout formats used as the 8-bit fallback when 10-bit can't render.
 const SDR_COLOR_FORMATS: [Fourcc; 4] = [
@@ -797,22 +784,6 @@ impl Tty {
                         // via the compositor's pending state on the next commit; give a rejected
                         // state another chance after resume.
                         surface.failed_color_state = None;
-                        if let Ok(mut props) =
-                            ConnectorProperties::try_new(&device.drm, surface.connector)
-                        {
-                            let max_bpc = self
-                                .config
-                                .borrow()
-                                .outputs
-                                .find(&surface.name)
-                                .and_then(effective_max_bpc);
-                            set_connector_properties(&mut props, max_bpc, true);
-                            // The connector's HDR state was just reset to SDR; keep the render
-                            // loop's view in sync so it re-applies HDR if content still needs it.
-                            surface.current_hdr = None;
-                        } else {
-                            warn!("failed to get connector properties");
-                        }
 
                         if let Some(gamma_props) = &mut surface.gamma_props {
                             if let Some(ramp) = surface.pending_gamma_change.take() {
@@ -1149,7 +1120,7 @@ impl Tty {
                             .drm
                             .create_surface(crtc, mode, &[connector.handle()])
                         {
-                            let max_bpc_range = surface
+                            let _max_bpc_range = surface
                                 .max_bpc_range(connector.handle())
                                 .map_err(|err| warn!("error querying max bpc range: {err:?}"))
                                 .ok()
@@ -1601,7 +1572,7 @@ impl Tty {
         }
 
         let render_node = device.render_node.unwrap_or(self.primary_render_node);
-        let mut renderer = self.gpu_manager.single_renderer(&render_node)?;
+        let renderer = self.gpu_manager.single_renderer(&render_node)?;
         let egl_context = renderer.as_ref().egl_context();
         let render_formats = egl_context.dmabuf_render_formats();
 
@@ -1778,7 +1749,6 @@ impl Tty {
             let err = res.as_ref().err().unwrap();
             warn!("error creating DRM compositor with 10-bit formats, retrying 8-bit: {err:?}");
             color_formats = &SDR_COLOR_FORMATS;
-            using_10bit_formats = false;
 
             // DrmCompositor::new() consumed the surface...
             let surface = device

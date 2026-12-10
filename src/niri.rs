@@ -34,6 +34,7 @@ use smithay::backend::renderer::element::{
     RenderElementStates,
 };
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::{
     bbox_from_surface_tree, output_update, send_dmabuf_feedback_surface_tree,
@@ -170,8 +171,7 @@ use smithay::wayland::color::management::{
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
-use crate::protocols::screencopy::{Screencopy, ScreencopyBuffer, ScreencopyManagerState};
-use crate::protocols::virtual_pointer::VirtualPointerManagerState;
+use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blend::{
     set_sdr_capture_blend, BlendSurfaceRenderElement, DEFAULT_REFERENCE_LUMINANCE,
 };
@@ -184,8 +184,8 @@ use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
 use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::{
-    encompassing_geo, render_to_encompassing_texture, render_to_shm, render_to_texture,
-    render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
+    encompassing_geo, render_to_dmabuf, render_to_encompassing_texture, render_to_shm,
+    render_to_texture, render_to_vec, shaders, CaptureBuffer, RenderCtx, RenderTarget,
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
@@ -6781,7 +6781,7 @@ impl Niri {
             states,
             &screencopy,
             reference_luminance,
-        );>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
+        );
         let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
 
         if res.is_err() {
@@ -7099,7 +7099,14 @@ impl Niri {
                 continue;
             }
 
-            let res = render_to_shm(renderer, &mut s.damage_tracker, &buffer, elements, states);
+            let res = render_to_shm(
+                renderer,
+                &mut s.damage_tracker,
+                &buffer,
+                elements,
+                states,
+                DEFAULT_REFERENCE_LUMINANCE,
+            );
             match res {
                 Ok(()) => {
                     s.session
@@ -7292,10 +7299,6 @@ impl Niri {
         damage_tracker.damage_output(1, elements).unwrap()
     }
 
-    pub fn refresh_mapped_cast_window_rules(&mut self) {
-        // O(N^2) but should be fine since there aren't many casts usually.
-        self.layout.with_windows_mut(|mapped, _| {
-            let id = mapped.id();=======
     #[allow(clippy::type_complexity)]
     fn render_for_screencopy_internal(
         renderer: &mut GlesRenderer,
@@ -7304,21 +7307,18 @@ impl Niri {
         states: RenderElementStates,
         screencopy: &Screencopy,
         reference_luminance: f64,
-    ) -> anyhow::Result<Option<SyncPoint>> {
-        let sync = match screencopy.buffer() {
-            ScreencopyBuffer::Dmabuf(dmabuf) => {
-                let sync = render_to_dmabuf(
-                    renderer,
-                    damage_tracker,
-                    dmabuf.clone(),
-                    elements,
-                    states,
-                    reference_luminance,
-                )
-                .context("error rendering to screencopy dmabuf")?;
-                Some(sync)
-            }
-            ScreencopyBuffer::Shm(wl_buffer) => {
+    ) -> anyhow::Result<SyncPoint> {
+        match screencopy.buffer() {
+            CaptureBuffer::Dma(dmabuf) => render_to_dmabuf(
+                renderer,
+                damage_tracker,
+                dmabuf.clone(),
+                elements,
+                states,
+                reference_luminance,
+            )
+            .context("error rendering to screencopy dmabuf"),
+            CaptureBuffer::Shm(wl_buffer) => {
                 render_to_shm(
                     renderer,
                     damage_tracker,
@@ -7328,9 +7328,15 @@ impl Niri {
                     reference_luminance,
                 )
                 .context("error rendering to screencopy shm buffer")?;
-                None
+                Ok(SyncPoint::signaled())
             }
-        };>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
+        }
+    }
+
+    pub fn refresh_mapped_cast_window_rules(&mut self) {
+        // O(N^2) but should be fine since there aren't many casts usually.
+        self.layout.with_windows_mut(|mapped, _| {
+            let id = mapped.id();
 
             let mut value = false;
             // Same as for IPC, one-shot screenshots aren't casts.
@@ -7747,7 +7753,7 @@ impl Niri {
         }
 
         // Now combine everything together.
-        let (mut texture, _sync, geo) = render_to_encompassing_texture(>>>>>>> 4a3a4540 (fix: convert HDR content for SDR captures)
+        let (mut texture, _sync, geo) = render_to_encompassing_texture(
             renderer,
             Scale::from(screenshot_scale),
             Transform::Normal,

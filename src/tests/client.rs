@@ -20,6 +20,8 @@ use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{self, WpImageDescriptionInfoV1};
 use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_v1::{self, WpImageDescriptionV1};
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
     zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -57,10 +59,10 @@ use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-||||||| parent of c2815929 (hdr: search the surface tree for HDR image descriptions)>>>>>>> c2815929 (hdr: search the surface tree for HDR image descriptions)
+
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
-use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_subsurface::{self, WlSubsurface};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
 use crate::utils::id::IdCounter;
@@ -96,8 +98,8 @@ pub struct State {
     pub popups: Vec<Popup>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
-    pub subcompositor: Option<WlSubcompositor>,
     pub color_manager: Option<WpColorManagerV1>,
+    pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     /// Feedback objects kept alive so preferred_changed events can arrive.
     pub surface_feedbacks: Vec<WpColorManagementSurfaceFeedbackV1>,
     /// Identities received in preferred_changed events, in order.
@@ -334,8 +336,8 @@ impl Client {
             popups: Vec::new(),
             spbm: None,
             viewporter: None,
-            subcompositor: None,
             color_manager: None,
+            ksim: None,
             surface_feedbacks: Vec::new(),
             preferred_changed: Vec::new(),
             ready_identities: Vec::new(),
@@ -886,8 +888,6 @@ impl Dispatch<WlRegistry, ()> for State {
                 if interface == WlCompositor::interface().name {
                     let version = min(version, WlCompositor::interface().version);
                     state.compositor = Some(registry.bind(name, version, qh, ()));
-                } else if interface == WlSubcompositor::interface().name {
-                    state.subcompositor = Some(registry.bind(name, 1, qh, ()));
                 } else if interface == ZwpIdleInhibitManagerV1::interface().name {
                     state.idle_inhibit_manager = Some(registry.bind(name, 1, qh, ()));
                 } else if interface == XdgWmBase::interface().name {
@@ -896,9 +896,6 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == ZwlrLayerShellV1::interface().name {
                     let version = min(version, ZwlrLayerShellV1::interface().version);
                     state.layer_shell = Some(registry.bind(name, version, qh, ()));
-                } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
-                    let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
-                    state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpSinglePixelBufferManagerV1::interface().name {
                     let version = min(version, WpSinglePixelBufferManagerV1::interface().version);
                     state.spbm = Some(registry.bind(name, version, qh, ()));
@@ -908,9 +905,17 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WlSubcompositor::interface().name {
                     let version = min(version, WlSubcompositor::interface().version);
                     state.subcompositor = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwlrForeignToplevelManagerV1::interface().name {
+                    state.foreign_toplevel_manager =
+                        Some(registry.bind(name, min(version, 3), qh, ()));
+                } else if interface == ExtSessionLockManagerV1::interface().name {
+                    state.session_lock_manager = Some(registry.bind(name, 1, qh, ()));
+                } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
+                    let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
+                    state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpColorManagerV1::interface().name {
                     let version = min(version, WpColorManagerV1::interface().version);
-                    state.color_manager = Some(registry.bind(name, version, qh, ()));>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
+                    state.color_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WlOutput::interface().name {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
@@ -1139,6 +1144,11 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
     }
 }
 
+wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(State: ZwpIdleInhibitManagerV1);
+wayland_client::delegate_noop!(State: ZwpIdleInhibitorV1);
+wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
+wayland_client::delegate_noop!(State: XdgPositioner);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
 
@@ -1462,4 +1472,137 @@ impl Dispatch<WpColorManagementSurfaceV1, ()> for State {
     ) {
         // No events.
     }
-}>>>>>>> 3b4455ed (feat: initial HDR support for fullscreen applications)
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _event: <ZwpKeyboardShortcutsInhibitManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitorV1,
+        event: <ZwpKeyboardShortcutsInhibitorV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => (),
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => (),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            state.foreign_toplevels.push(ForeignToplevel {
+                handle: toplevel,
+                title: String::new(),
+                app_id: String::new(),
+                states: Vec::new(),
+                closed: false,
+            });
+        }
+    }
+
+    wayland_client::event_created_child!(State, ZwlrForeignToplevelManagerV1, [
+        0 => (ZwlrForeignToplevelHandleV1, ())
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let window = state
+            .foreign_toplevels
+            .iter_mut()
+            .find(|w| w.handle == *proxy)
+            .unwrap();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => window.title = title,
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => window.app_id = app_id,
+            zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
+                window.states = state
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                    .filter_map(|value| {
+                        zwlr_foreign_toplevel_handle_v1::State::try_from(value).ok()
+                    })
+                    .collect();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => window.closed = true,
+            _ => (),
+        }
+    }
+}
+
+impl Client {
+    pub fn create_popup(&mut self, parent: &WlSurface) -> &mut Popup {
+        let parent = self.window(parent).xdg_surface.clone();
+        let state = &mut self.state;
+        let surface = state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&state.qh, ());
+        let wm_base = state.xdg_wm_base.as_ref().unwrap();
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &state.qh, ());
+        let positioner = wm_base.create_positioner(&state.qh, ());
+        positioner.set_size(10, 10);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        let popup = xdg_surface.get_popup(Some(&parent), &positioner, &state.qh, ());
+        positioner.destroy();
+        state.popups.push(Popup {
+            surface,
+            xdg_surface,
+            popup,
+            done: false,
+        });
+        state.popups.last_mut().unwrap()
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            state
+                .popups
+                .iter_mut()
+                .find(|popup| popup.popup == *proxy)
+                .unwrap()
+                .done = true;
+        }
+    }
+}
