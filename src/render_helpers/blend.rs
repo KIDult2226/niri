@@ -216,7 +216,11 @@ impl FrameBlendState {
             .user_data()
             .get()
             .expect("FrameBlendState::init() must be called when creating the renderer");
-        (state.hdr_pq.get(), state.ref_lum_scale.get(), state.gamma.get())
+        (
+            state.hdr_pq.get(),
+            state.ref_lum_scale.get(),
+            state.gamma.get(),
+        )
     }
 
     pub fn is_hdr_frame(frame: &GlesFrame) -> bool {

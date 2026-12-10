@@ -763,8 +763,9 @@ fn print_output(output: Output) -> anyhow::Result<()> {
 
     if hdr_max_luminance.is_some() || hdr_min_luminance.is_some() || hdr_max_fall.is_some() {
         let max = hdr_max_luminance.map_or("unknown".to_string(), |v| format!("{v} nits"));
-        let min = hdr_min_luminance
-            .map_or("unknown".to_string(), |v| format!("{} nits", v as f64 / 10000.));
+        let min = hdr_min_luminance.map_or("unknown".to_string(), |v| {
+            format!("{} nits", v as f64 / 10000.)
+        });
         let fall = hdr_max_fall.map_or("unknown".to_string(), |v| format!("{v} nits"));
         println!("  HDR luminance: max {max}, min {min}, max frame-average {fall}");
     }
