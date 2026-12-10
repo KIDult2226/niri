@@ -1,5 +1,7 @@
 use core::f64;
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
@@ -16,6 +18,7 @@ use super::{
     SizeFrac, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
+use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::layout::SizingMode;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
@@ -29,12 +32,15 @@ use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::{Xray, XrayPos};
-use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
+
+/// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
+/// card reached the window rect, reveal the window instead of keeping it invisible forever.
+const PLACEHOLDER_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Toplevel window with decorations.
 #[derive(Debug)]
@@ -108,6 +114,14 @@ pub struct Tile<W: LayoutElement> {
     /// Snapshot of the last render for use in the close animation.
     unmap_snapshot: Option<TileRenderSnapshot>,
     pub(super) minimize_animation_hidden: bool,
+
+    /// While set and unexpired, the tile must contribute zero render elements.
+    ///
+    /// A shell launch card is growing from the app icon to this window's final rect. The real
+    /// window (surface, border, shadow, blur, SSD titlebar, focus ring) must not be visible
+    /// behind the smaller card, so it is hidden until the shell sends
+    /// `FinishLaunchPlaceholder` or the safety timeout expires.
+    placeholder_hidden_until: Cell<Option<Instant>>,
 
     /// Extra damage for clipped surface corner radius changes.
     rounded_corner_damage: RoundedCornerDamage,
@@ -244,6 +258,7 @@ impl<W: LayoutElement> Tile<W> {
             interactive_move_offset: Point::from((0., 0.)),
             unmap_snapshot: None,
             minimize_animation_hidden: false,
+            placeholder_hidden_until: Cell::new(None),
             rounded_corner_damage: Default::default(),
             ssd,
             view_size,
@@ -472,6 +487,14 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn advance_animations(&mut self) {
+        if self
+            .placeholder_hidden_until
+            .get()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.placeholder_hidden_until.set(None);
+        }
+
         if let Some(open) = &mut self.open_animation {
             if open.is_done() {
                 self.open_animation = None;
@@ -520,7 +543,8 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
-        self.open_animation.is_some()
+        self.is_placeholder_hidden()
+            || self.open_animation.is_some()
             || self.resize_animation.is_some()
             || self.move_x_animation.is_some()
             || self.move_y_animation.is_some()
@@ -675,17 +699,53 @@ impl<W: LayoutElement> Tile<W> {
         self.open_origin
     }
 
-    /// Placeholder-managed launch: keep the origin for close symmetry, but
-    /// let the shell's launch card do the transition. Hide the first frames and
-    /// fade the real window in after the card has expanded.
+    /// Placeholder-managed launch: keep the origin for close symmetry, but let the shell's
+    /// launch card own the entire visual transition.
+    ///
+    /// The window is rendered as zero elements until [`Self::finish_placeholder_launch`] (the
+    /// shell's card has reached the window rect) or the safety timeout expires. This prevents
+    /// the real full-size window from appearing behind the still-small launch card.
     pub fn start_placeholder_launch(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.start_placeholder_launch_with_timeout(origin, PLACEHOLDER_LAUNCH_TIMEOUT);
+    }
+
+    /// [`Self::start_placeholder_launch`] with an explicit safety timeout (tests use a short
+    /// one).
+    pub fn start_placeholder_launch_with_timeout(
+        &mut self,
+        origin: Option<Point<f64, Logical>>,
+        timeout: Duration,
+    ) {
         self.open_origin = origin;
-        // The shell card owns the visual morph; niri only fades the real
-        // window in underneath it. Use the configured window-open timing so
-        // DMS's duration/slowdown and animations.off stay authoritative.
-        let mut config = self.options.animations.window_open.anim;
-        config.off = self.options.animations.off || config.off;
-        self.animate_alpha(0., 1., config);
+        self.placeholder_hidden_until
+            .set(Some(Instant::now() + timeout));
+    }
+
+    /// Whether the tile currently contributes no render elements because a shell launch card
+    /// is covering its final rect.
+    pub fn is_placeholder_hidden(&self) -> bool {
+        self.placeholder_hidden_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Reveals the window after the shell's launch card reached its final rect.
+    ///
+    /// Returns whether the window was still hidden (or had a pending placeholder state). The
+    /// reveal is a short alpha fade using the configured window-open timing; if the safety
+    /// timeout already elapsed, the window is (or is about to be) visible and no fade is
+    /// restarted.
+    pub fn finish_placeholder_launch(&mut self) -> bool {
+        let Some(until) = self.placeholder_hidden_until.take() else {
+            return false;
+        };
+
+        if Instant::now() < until {
+            let mut config = self.options.animations.window_open.anim;
+            config.off = self.options.animations.off || config.off;
+            self.animate_alpha(0., 1., config);
+        }
+        true
     }
 
     pub fn resize_animation(&self) -> Option<&Animation> {
@@ -1261,10 +1321,7 @@ impl<W: LayoutElement> Tile<W> {
             return None;
         }
 
-        let bar = Rectangle::new(
-            location,
-            Size::from((self.tile_size().w, height)),
-        );
+        let bar = Rectangle::new(location, Size::from((self.tile_size().w, height)));
 
         // Top corners follow the window's geometry radius unless the style overrides it; the
         // bottom of the bar meets the client surface squarely.
@@ -1276,13 +1333,7 @@ impl<W: LayoutElement> Tile<W> {
         radius.bottom_right = 0.;
         let radius = radius.fit_to(bar.size.w as f32, bar.size.h as f32);
 
-        ssd.render(
-            renderer.as_gles_renderer(),
-            location,
-            bar,
-            radius,
-            scale.x,
-        )
+        ssd.render(renderer.as_gles_renderer(), location, bar, radius, scale.x)
     }
 
     fn render_inner<R: NiriRenderer>(
@@ -1294,6 +1345,10 @@ impl<W: LayoutElement> Tile<W> {
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         let _span = tracy_client::span!("Tile::render_inner");
+
+        if self.is_placeholder_hidden() {
+            return;
+        }
 
         let scale = Scale::from(self.scale);
         let fullscreen_progress = self.fullscreen_progress();
@@ -1618,6 +1673,10 @@ impl<W: LayoutElement> Tile<W> {
 
         let _span = tracy_client::span!("Tile::render");
         if self.minimize_animation_hidden {
+            return;
+        }
+        if self.is_placeholder_hidden() {
+            // Zero elements: not even the border, shadow, blur or SSD titlebar.
             return;
         }
 

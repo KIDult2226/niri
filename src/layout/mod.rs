@@ -1577,11 +1577,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Sets the pressed titlebar button for the window with this surface.
-    pub fn set_ssd_pressed(
-        &mut self,
-        wl_surface: &WlSurface,
-        pressed: Option<SsdButton>,
-    ) -> bool {
+    pub fn set_ssd_pressed(&mut self, wl_surface: &WlSurface, pressed: Option<SsdButton>) -> bool {
         for ws in self.workspaces_mut() {
             for tile in ws.tiles_mut() {
                 if tile.window().is_wl_surface(wl_surface) {
@@ -1593,10 +1589,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// The tile rectangle of the window with this surface, in output-local coordinates.
-    pub fn ssd_bar_rect_for(
-        &self,
-        wl_surface: &WlSurface,
-    ) -> Option<Rectangle<f64, Logical>> {
+    pub fn ssd_bar_rect_for(&self, wl_surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
         for (_, _, ws) in self.workspaces() {
             for (tile, pos, _) in ws.tiles_with_render_positions() {
                 if tile.window().is_wl_surface(wl_surface) {
@@ -5079,6 +5072,17 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
+    }
+
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    ///
+    /// `window: None` reveals every hidden window. Returns whether anything was revealed.
+    pub fn finish_launch_placeholder(&mut self, window: Option<&W::Id>) -> bool {
+        let mut revealed = false;
+        for ws in self.workspaces_mut() {
+            revealed |= ws.finish_launch_placeholder(window);
+        }
+        revealed
     }
 
     pub fn start_open_animation_for_window(

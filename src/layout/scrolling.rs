@@ -1620,6 +1620,21 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         false
     }
 
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    ///
+    /// `id: None` reveals every hidden window on every workspace.
+    pub fn finish_launch_placeholder(&mut self, id: Option<&W::Id>) -> bool {
+        let mut revealed = false;
+        for col in &mut self.columns {
+            for tile in &mut col.tiles {
+                if id.is_none_or(|id| tile.window().id() == id) {
+                    revealed |= tile.finish_placeholder_launch();
+                }
+            }
+        }
+        revealed
+    }
+
     pub fn start_open_animation(
         &mut self,
         id: &W::Id,

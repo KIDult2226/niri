@@ -536,6 +536,10 @@ pub enum Action {
         x: PositionChange,
         y: PositionChange,
     },
+    #[knuffel(skip)]
+    FinishLaunchPlaceholder {
+        id: Option<u64>,
+    },
     ToggleWindowRuleOpacity,
     #[knuffel(skip)]
     ToggleWindowRuleOpacityById(u64),
@@ -940,6 +944,9 @@ impl From<niri_ipc::Action> for Action {
             }
             niri_ipc::Action::MoveFloatingWindow { id, x, y } => {
                 Self::MoveFloatingWindowById { id, x, y }
+            }
+            niri_ipc::Action::FinishLaunchPlaceholder { id } => {
+                Self::FinishLaunchPlaceholder { id }
             }
             niri_ipc::Action::ToggleWindowRuleOpacity { id: None } => Self::ToggleWindowRuleOpacity,
             niri_ipc::Action::ToggleWindowRuleOpacity { id: Some(id) } => {
@@ -1497,6 +1504,18 @@ impl FromStr for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_launch_placeholder_maps_from_ipc() {
+        assert_eq!(
+            Action::from(niri_ipc::Action::FinishLaunchPlaceholder { id: Some(42) }),
+            Action::FinishLaunchPlaceholder { id: Some(42) }
+        );
+        assert_eq!(
+            Action::from(niri_ipc::Action::FinishLaunchPlaceholder { id: None }),
+            Action::FinishLaunchPlaceholder { id: None }
+        );
+    }
 
     #[test]
     fn parse_minimize_and_restore_actions() {

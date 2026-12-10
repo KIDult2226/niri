@@ -657,7 +657,11 @@ impl<W: LayoutElement> FloatingSpace<W> {
         }
     }
 
-    pub fn preview_new_tile_rect(&self, width: f64, height: f64) -> Option<Rectangle<f64, Logical>> {
+    pub fn preview_new_tile_rect(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> Option<Rectangle<f64, Logical>> {
         if width <= 0. || height <= 0. {
             return None;
         }
@@ -736,6 +740,19 @@ impl<W: LayoutElement> FloatingSpace<W> {
         };
         self.tiles[idx].start_placeholder_launch(origin);
         true
+    }
+
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    ///
+    /// `id: None` reveals every hidden floating window.
+    pub fn finish_launch_placeholder(&mut self, id: Option<&W::Id>) -> bool {
+        let mut revealed = false;
+        for tile in &mut self.tiles {
+            if id.is_none_or(|id| tile.window().id() == id) {
+                revealed |= tile.finish_placeholder_launch();
+            }
+        }
+        revealed
     }
 
     pub fn start_open_animation(
