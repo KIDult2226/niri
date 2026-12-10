@@ -14,6 +14,7 @@ mod minimize;
 mod minimize_animation;
 mod minimize_capture;
 mod minimize_ipc;
+mod pointer_warping;
 mod remove_output;
 mod transactions;
 mod virtual_pointer;
