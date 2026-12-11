@@ -75,9 +75,24 @@ impl SsdHit {
 
 /// The bar's rectangle inside a tile of `tile_size`.
 pub fn bar_rect(tile_size: Size<f64, Logical>, style: &SsdTitlebar) -> Rectangle<f64, Logical> {
+    bar_rect_inset(tile_size, style, 0.)
+}
+
+/// The bar's rectangle inside a tile, inset by the window border.
+///
+/// Keeping the bar inside the border makes it share the client's width; together with the
+/// border this forms one KDE-style server-side decoration frame instead of a full-tile strip
+/// sitting outside the client.
+pub fn bar_rect_inset(
+    tile_size: Size<f64, Logical>,
+    style: &SsdTitlebar,
+    border: f64,
+) -> Rectangle<f64, Logical> {
+    let border = border.max(0.);
+    let width = (tile_size.w - border * 2.).max(0.);
     Rectangle::new(
-        Point::from((0., 0.)),
-        Size::from((tile_size.w, style.height)),
+        Point::from((border, border)),
+        Size::from((width, style.height)),
     )
 }
 
@@ -677,6 +692,14 @@ mod tests {
         );
         assert_eq!(hit(size, &style, Point::from((10., 16.))), Some(SsdHit::Title));
         assert_eq!(hit(size, &style, Point::from((10., 40.))), None);
+    }
+
+    #[test]
+    fn inset_bar_matches_client_width() {
+        let style = style();
+        let bar = bar_rect_inset(Size::from((400., 32.)), &style, 2.);
+        assert_eq!(bar.loc, Point::from((2., 2.)));
+        assert_eq!(bar.size.w, 396.);
     }
 
     #[test]

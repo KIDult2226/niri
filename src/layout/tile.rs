@@ -958,9 +958,11 @@ impl<W: LayoutElement> Tile<W> {
         if height <= 0. {
             return None;
         }
-        Some(ssd_titlebar::bar_rect(
+        let border = self.effective_border_width().unwrap_or(0.);
+        Some(ssd_titlebar::bar_rect_inset(
             Size::from((self.tile_size().w, height)),
             ssd.style(),
+            border,
         ))
     }
 
@@ -995,7 +997,8 @@ impl<W: LayoutElement> Tile<W> {
         if self.ssd_bar_height() <= 0. {
             return None;
         }
-        ssd_titlebar::hit(self.tile_size(), ssd.style(), point)
+        let bar = self.ssd_bar_rect()?;
+        ssd_titlebar::hit(bar.size, ssd.style(), point - bar.loc)
     }
 
     /// Returns the location of the window's visual geometry within this Tile.
@@ -1321,7 +1324,8 @@ impl<W: LayoutElement> Tile<W> {
             return None;
         }
 
-        let bar = Rectangle::new(location, Size::from((self.tile_size().w, height)));
+        let mut bar = self.ssd_bar_rect()?;
+        bar.loc += location;
 
         // Top corners follow the window's geometry radius unless the style overrides it; the
         // bottom of the bar meets the client surface squarely.
