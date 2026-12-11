@@ -427,7 +427,12 @@ impl SsdTitlebarState {
             *cache = Some(key);
         }
 
-        element.clone()
+        // The texture is cached across frames, but scrolling and window movement change the
+        // bar location. Re-place the cached element every frame instead of returning the stale
+        // first-render location.
+        element
+            .clone()
+            .map(|elem| PrimaryGpuTextureRenderElement(elem.0.with_location(bar.loc)))
     }
 }
 
