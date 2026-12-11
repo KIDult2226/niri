@@ -1637,6 +1637,7 @@ impl State {
         };
 
         let mut changed = false;
+        let had_hover = self.niri.ssd_hover_surface.is_some();
         if let Some(old) = self.niri.ssd_hover_surface.take() {
             if Some(&old) != surface.as_ref() {
                 changed |= self.niri.layout.set_ssd_hover(&old, None);
@@ -1645,6 +1646,18 @@ impl State {
         if let Some(surface) = &surface {
             changed |= self.niri.layout.set_ssd_hover(surface, hover);
             self.niri.ssd_hover_surface = Some(surface.clone());
+            let icon = if hover.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::Named(icon));
+        } else if had_hover {
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
         }
         changed
     }

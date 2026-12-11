@@ -1384,7 +1384,6 @@ impl<W: LayoutElement> Tile<W> {
         let window_size = self.window_size();
         let animated_window_size = self.animated_window_size();
         let window_render_loc = location + window_loc;
-        let area = Rectangle::new(window_render_loc, animated_window_size);
         xray_pos = xray_pos.offset(window_loc);
 
         let rules = self.window.rules();
@@ -1392,10 +1391,34 @@ impl<W: LayoutElement> Tile<W> {
         // Clip to geometry including during the fullscreen animation to help with buggy clients
         // that submit a full-sized buffer before acking the fullscreen state (Firefox).
         let clip_to_geometry = fullscreen_progress < 1. && rules.clip_to_geometry == Some(true);
-        let radius = self
+        let ssd_bar = self.ssd_bar_height();
+        let mut radius = self
             .window
             .geometry_corner_radius()
             .scaled_by(1. - expanded_progress as f32);
+        // The titlebar covers the top of the frame. Its client-side top corners must be square
+        // so that the bar and the client meet without transparent notches; only the bottom
+        // corners belong to the client.
+        let mut container_radius = radius;
+        if ssd_bar > 0. {
+            radius.top_left = 0.;
+            radius.top_right = 0.;
+            if let Some(ssd_style) = self.ssd_style() {
+                let bar_radius = ssd_style
+                    .corner_radius
+                    .unwrap_or_else(|| self.window.geometry_corner_radius());
+                container_radius.top_left = bar_radius.top_left;
+                container_radius.top_right = bar_radius.top_right;
+            }
+        }
+        let area = Rectangle::new(window_render_loc, animated_window_size);
+        let mut bg_area = area;
+        let mut bg_xray_pos = xray_pos;
+        if ssd_bar > 0. {
+            bg_area.loc.y -= ssd_bar;
+            bg_area.size.h += ssd_bar;
+            bg_xray_pos = xray_pos.offset(Point::from((0., -ssd_bar)));
+        }
 
         // Popups go on top, whether it's resize or not.
         self.window.render_popups(
@@ -1568,11 +1591,11 @@ impl<W: LayoutElement> Tile<W> {
                 });
         }
 
-        // Compositor-drawn titlebar on top of the client surface.
-        if !pushed_resize {
-            if let Some(elem) = self.render_ssd(ctx.renderer, location, scale) {
-                push(elem.into());
-            }
+        // Compositor-drawn titlebar on top of the client surface. Keep drawing it during
+        // maximize/unmaximize resizes; otherwise the client shader briefly exposes the bare
+        // window background where the bar should be.
+        if let Some(elem) = self.render_ssd(ctx.renderer, location, scale) {
+            push(elem.into());
         }
 
         if fullscreen_progress > 0. {
@@ -1641,12 +1664,12 @@ impl<W: LayoutElement> Tile<W> {
         let surface_anim_scale = animated_window_size / window_size;
         self.window.render_background_effect(
             ctx.as_gles(),
-            area,
+            bg_area,
             self.scale,
             clip_to_geometry,
             surface_anim_scale,
-            radius,
-            xray_pos,
+            container_radius,
+            bg_xray_pos,
             &mut |elem| push(elem.into()),
         );
     }
