@@ -544,6 +544,27 @@ fn rasterize(
             };
             set_source(&cr, tint, highlight);
             cr.fill()?;
+
+            // A clear hover/press outline: the configured hover tint alone is too subtle at
+            // small button sizes, especially on touch.
+            let outline = (scale).max(1.);
+            set_source(
+                &cr,
+                if focus > 0.5 {
+                    style.active_text
+                } else {
+                    style.inactive_text
+                },
+                highlight * 0.35,
+            );
+            cr.set_line_width(outline);
+            cr.rectangle(
+                x + outline / 2.,
+                y + outline / 2.,
+                (bw - outline).max(1.),
+                (bh - outline).max(1.),
+            );
+            cr.stroke()?;
         }
 
         let size_glyph = (bw.min(bh) * 0.42).max(3.);
