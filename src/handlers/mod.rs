@@ -62,6 +62,9 @@ use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
+    ContentHint, ContentPurpose,
+};
 use smithay::wayland::text_input::TextInputActivation;
 use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler};
 use smithay::wayland::xdg_activation::{
@@ -118,6 +121,12 @@ impl SeatHandler for State {
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
+
+        // Smithay calls TextInputActivation::deactivated only for an explicit client disable or
+        // for the focused text-input object being destroyed; keyboard leave just clears the
+        // text-input focus internally. Report the loss here so shells never keep edit focus
+        // active after a window switch, lock, or focus loss.
+        self.niri.set_text_input_active(false);
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: keyboard::LedState) {
@@ -279,7 +288,18 @@ impl InputMethodHandler for State {
     }
 }
 
-impl TextInputActivation for State {}
+impl TextInputActivation for State {
+    fn activated(&mut self, _content_type: Option<(ContentHint, ContentPurpose)>) {
+        // Only a real text-input-v3 enable commit reaches this callback while the client has
+        // keyboard focus. Never report activation while a lock is requested or active.
+        self.niri
+            .set_text_input_active(!self.niri.is_locking_or_locked());
+    }
+
+    fn deactivated(&mut self) {
+        self.niri.set_text_input_active(false);
+    }
+}
 
 impl KeyboardShortcutsInhibitHandler for State {
     fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {

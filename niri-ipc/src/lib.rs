@@ -2313,6 +2313,14 @@ pub enum Event {
         /// disabled in hardware, or via `input { touchpad { off; } }`—this is not reflected here.
         on: bool,
     },
+    /// A text-input-v3 client gained or lost edit focus.
+    ///
+    /// One-shot event: it is not part of the replicated event-stream state. The only field is
+    /// `active`; no text, application, window, or coordinate information is included.
+    TextInputActiveChanged {
+        /// Whether a text-input client currently holds edit focus.
+        active: bool,
+    },
 }
 
 impl From<Duration> for Timestamp {
@@ -2704,6 +2712,22 @@ mod tests {
             },
             "focus_timestamp": null
         })
+    }
+
+    #[test]
+    fn text_input_active_changed_has_exact_json() {
+        for (active, wire) in [
+            (true, r#"{"TextInputActiveChanged":{"active":true}}"#),
+            (false, r#"{"TextInputActiveChanged":{"active":false}}"#),
+        ] {
+            let event = Event::TextInputActiveChanged { active };
+            assert_eq!(serde_json::to_string(&event).unwrap(), wire);
+            let back: Event = serde_json::from_str(wire).unwrap();
+            assert!(matches!(
+                back,
+                Event::TextInputActiveChanged { active: decoded } if decoded == active
+            ));
+        }
     }
 
     #[test]

@@ -468,7 +468,7 @@ fn normal_release_without_net_layout_change_has_single_end() {
 #[test]
 fn destroyed_window_during_touch_move_has_no_terminal_phase() {
     let mut f = setup();
-    let (client, _id, window, surface) = map_window(&mut f);
+    let (client, id, window, surface) = map_window(&mut f);
     let (_start_output, _target_output, start, target) = positions(&mut f, &window);
     let rx = subscribe(&mut f);
 
@@ -512,6 +512,12 @@ fn destroyed_window_during_touch_move_has_no_terminal_phase() {
             }
         )),
         "a destroyed window must not emit a drop or cancel terminal phase: {events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::WindowClosed { id: closed } if *closed == id.get())),
+        "consumers must still get WindowClosed to finish the move: {events:#?}"
     );
     assert!(!f.niri().layout.interactive_move_is_moving());
 }
@@ -672,6 +678,12 @@ fn closed_window_does_not_emit_a_snapping_end_event() {
             }
         )),
         "a vanished window must not produce a terminal phase: {events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::WindowClosed { id: closed } if *closed == id.get())),
+        "consumers must get WindowClosed to clear the move UI: {events:#?}"
     );
     assert!(!f.niri().layout.interactive_move_is_moving());
 }

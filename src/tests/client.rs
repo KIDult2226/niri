@@ -26,6 +26,10 @@ use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
     zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
@@ -100,6 +104,8 @@ pub struct State {
     pub viewporter: Option<WpViewporter>,
     pub color_manager: Option<WpColorManagerV1>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub text_input_manager: Option<ZwpTextInputManagerV3>,
+    pub input_method_manager: Option<ZwpInputMethodManagerV2>,
     /// Feedback objects kept alive so preferred_changed events can arrive.
     pub surface_feedbacks: Vec<WpColorManagementSurfaceFeedbackV1>,
     /// Identities received in preferred_changed events, in order.
@@ -338,6 +344,8 @@ impl Client {
             viewporter: None,
             color_manager: None,
             ksim: None,
+            text_input_manager: None,
+            input_method_manager: None,
             surface_feedbacks: Vec::new(),
             preferred_changed: Vec::new(),
             ready_identities: Vec::new(),
@@ -374,6 +382,26 @@ impl Client {
         self.display.sync(&self.qh, data.clone());
         self.connection.flush().unwrap();
         data
+    }
+
+    pub fn create_input_method(&mut self) -> ZwpInputMethodV2 {
+        let manager = self
+            .state
+            .input_method_manager
+            .clone()
+            .expect("input method manager not bound");
+        let seat = self.state.seat.clone().expect("seat not bound");
+        manager.get_input_method(&seat, &self.qh, ())
+    }
+
+    pub fn create_text_input(&mut self) -> ZwpTextInputV3 {
+        let manager = self
+            .state
+            .text_input_manager
+            .clone()
+            .expect("text input manager not bound");
+        let seat = self.state.seat.clone().expect("seat not bound");
+        manager.get_text_input(&seat, &self.qh, ())
     }
 
     pub fn create_window(&mut self) -> &mut Window {
@@ -925,6 +953,12 @@ impl Dispatch<WlRegistry, ()> for State {
                     let seat: WlSeat = registry.bind(name, version, qh, ());
                     state.seat = Some(seat.clone());
                     state.seats.insert(seat, Seat::default());
+                } else if interface == ZwpInputMethodManagerV2::interface().name {
+                    let version = min(version, ZwpInputMethodManagerV2::interface().version);
+                    state.input_method_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpTextInputManagerV3::interface().name {
+                    let version = min(version, ZwpTextInputManagerV3::interface().version);
+                    state.text_input_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ZwpKeyboardShortcutsInhibitManagerV1::interface().name {
                     let version = min(
                         version,
@@ -1336,6 +1370,54 @@ impl Dispatch<WpViewport, ()> for State {
         _qhandle: &QueueHandle<Self>,
     ) {
         unreachable!()
+    }
+}
+
+impl Dispatch<ZwpInputMethodManagerV2, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpInputMethodManagerV2,
+        _event: <ZwpInputMethodManagerV2 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpInputMethodV2, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpInputMethodV2,
+        _event: <ZwpInputMethodV2 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: <ZwpTextInputManagerV3 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        _event: <ZwpTextInputV3 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
     }
 }
 
