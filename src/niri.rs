@@ -1662,24 +1662,25 @@ impl State {
         changed
     }
 
-    /// Broadcasts the pointer's position during an interactive move.
-    pub fn send_interactive_move(
+    /// Broadcasts an interactive move event at a specific output-local placement.
+    ///
+    /// The placement must be the one the layout committed to (or the start placement before any
+    /// movement), so the shell never sees an end event that disagrees with the published layout.
+    pub fn send_interactive_move_at(
         &self,
         window_id: u64,
-        location: Point<f64, Logical>,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
         phase: niri_ipc::InteractiveMovePhase,
     ) {
-        let Some((output, pos)) = self.niri.output_under(location) else {
-            return;
-        };
         let Some(server) = &self.niri.ipc_server else {
             return;
         };
         server.send_event(niri_ipc::Event::InteractiveMove {
             window_id,
             output: output.name(),
-            x: pos.x,
-            y: pos.y,
+            x: pos_within_output.x,
+            y: pos_within_output.y,
             phase,
         });
     }

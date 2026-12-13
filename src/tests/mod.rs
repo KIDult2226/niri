@@ -9,6 +9,7 @@ mod animations;
 mod color_management;
 mod floating;
 mod fullscreen;
+mod interactive_move_ipc;
 mod launch_placeholder;
 mod layer_shell;
 mod minimize;

@@ -4500,15 +4500,22 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn interactive_move_end(&mut self, window: &W::Id) {
+    /// Ends an interactive move and returns the output/pointer position the move committed to.
+    ///
+    /// `None` means the move never left the starting state or the window wasn't being moved, in
+    /// which case the caller should use its own start placement for the final IPC event.
+    pub fn interactive_move_end(
+        &mut self,
+        window: &W::Id,
+    ) -> Option<(Output, Point<f64, Logical>)> {
         let Some(move_) = &self.interactive_move else {
-            return;
+            return None;
         };
 
         let move_ = match move_ {
             InteractiveMoveState::Starting { window_id, .. } => {
                 if window_id != window {
-                    return;
+                    return None;
                 }
 
                 let Some(InteractiveMoveState::Starting { window_id, .. }) =
@@ -4541,18 +4548,22 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
-                return;
+                return None;
             }
             InteractiveMoveState::Moving(move_) => move_,
         };
 
         if window != move_.tile.window().id() {
-            return;
+            return None;
         }
 
         let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
             unreachable!()
         };
+
+        // This is the placement the move committed to. The IPC end event must report exactly
+        // this, even if the final pointer position has no output under it.
+        let end_placement = (move_.output.clone(), move_.pointer_pos_within_output);
 
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
@@ -4753,6 +4764,8 @@ impl<W: LayoutElement> Layout<W> {
                 );
             }
         }
+
+        Some(end_placement)
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {

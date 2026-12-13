@@ -86,6 +86,17 @@ struct EventStreamSender {
 }
 
 impl IpcServer {
+    /// Subscribes an in-process receiver to the event stream (tests only).
+    #[cfg(test)]
+    pub(crate) fn test_event_subscription(&self) -> Receiver<Event> {
+        let (events, receiver) = async_channel::unbounded();
+        let (disconnect, _keep_alive) = async_channel::unbounded();
+        self.event_streams
+            .borrow_mut()
+            .push(EventStreamSender { events, disconnect });
+        receiver
+    }
+
     pub fn start(
         event_loop: &LoopHandle<'static, State>,
         wayland_socket_name: Option<&OsStr>,
