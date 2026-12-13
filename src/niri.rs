@@ -113,7 +113,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
-use smithay::wayland::text_input::TextInputManagerState;
+use smithay::wayland::text_input::{TextInputManagerState, TextInputSeat};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::virtual_pointer::VirtualPointerManagerState;
@@ -533,6 +533,11 @@ pub struct Niri {
     pub ipc_server: Option<IpcServer>,
     pub ipc_outputs_changed: bool,
 
+    /// Whether a text-input-v3 client currently holds edit focus.
+    ///
+    /// Published as a one-shot [`niri_ipc::Event::TextInputActiveChanged`] on transitions.
+    pub text_input_active: bool,
+
     pub satellite: Option<Satellite>,
 
     #[cfg(feature = "xdp-gnome-screencast")]
@@ -949,6 +954,11 @@ impl State {
         // Needs to be called after updating the keyboard focus.
         self.niri.refresh_layout();
 
+        // Reconcile edit focus with Smithay's active text-input instance. This catches an
+        // object destroyed by the client (destroyed() does not always call deactivated()) and
+        // any other path that cleared the active input without a focus change.
+        self.refresh_text_input_active();
+
         self.niri.cursor_manager.check_cursor_image_surface_alive();
         self.niri.refresh_pointer_outputs();
         self.niri.global_space.refresh();
@@ -976,6 +986,22 @@ impl State {
         // Needs to be called after updating the keyboard focus.
         #[cfg(feature = "dbus")]
         self.niri.refresh_a11y();
+    }
+
+    fn refresh_text_input_active(&mut self) {
+        if !self.niri.text_input_active {
+            return;
+        }
+
+        let mut active = false;
+        self.niri
+            .seat
+            .text_input()
+            .with_active_text_input(|_, _| active = true);
+
+        if !active {
+            self.niri.set_text_input_active(false);
+        }
     }
 
     /// Stop sessions whose source is gone and sync buffer constraints. Runs as
@@ -3827,6 +3853,7 @@ impl Niri {
             gnome_shell: None,
 
             ipc_server,
+            text_input_active: false,
             ipc_outputs_changed: false,
 
             satellite: None,
@@ -8086,7 +8113,32 @@ impl Niri {
         }
     }
 
+    /// Whether a lock is requested or active.
+    ///
+    /// Unlike [`Self::is_locked`], this is also true while waiting for lock surfaces, which is
+    /// when app text input must already stop being reported as active.
+    pub fn is_locking_or_locked(&self) -> bool {
+        !matches!(self.lock_state, LockState::Unlocked)
+    }
+
+    /// Publishes a text-input edit-focus transition once per change.
+    pub fn set_text_input_active(&mut self, active: bool) {
+        if self.text_input_active == active {
+            return;
+        }
+
+        self.text_input_active = active;
+
+        let Some(server) = &self.ipc_server else {
+            return;
+        };
+        server.send_event(niri_ipc::Event::TextInputActiveChanged { active });
+    }
+
     pub fn lock(&mut self, confirmation: SessionLocker) {
+        // Locking must retract any reported edit focus before lock surfaces appear.
+        self.set_text_input_active(false);
+
         // Check if another client is in the process of locking.
         if matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
             // If the client is dead, this will refuse a new one, but that's fine since this state
