@@ -3566,6 +3566,7 @@ impl State {
         let button_state = event.state();
 
         if ButtonState::Pressed == button_state {
+            self.niri.finish_rotation_at(pointer.current_location());
             self.niri
                 .last_pointer_press
                 .set(Some((pointer.current_location(), Instant::now())));
@@ -4518,6 +4519,7 @@ impl State {
                 self.niri.cancel_interrupted_release_binds();
 
                 if let Some(pos) = self.niri.tablet_cursor_location {
+                    self.niri.finish_rotation_at(pos);
                     let under = self.niri.contents_under(pos);
 
                     let mod_key = self.backend.mod_key(&self.niri.config.borrow());
@@ -5171,6 +5173,7 @@ impl State {
         let Some(pos) = self.compute_touch_location(&evt) else {
             return;
         };
+        self.niri.finish_rotation_at(pos);
         let slot = evt.slot();
 
         self.niri

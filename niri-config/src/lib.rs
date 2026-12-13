@@ -2441,6 +2441,22 @@ mod tests {
                         ),
                     },
                 ),
+                screen_rotation: ScreenRotationAnim(
+                    Animation {
+                        off: false,
+                        kind: Easing(
+                            EasingParams {
+                                duration_ms: 380,
+                                curve: CubicBezier(
+                                    0.36,
+                                    0.0,
+                                    0.18,
+                                    1.0,
+                                ),
+                            },
+                        ),
+                    },
+                ),
                 screenshot_ui_open: ScreenshotUiOpenAnim(
                     Animation {
                         off: false,

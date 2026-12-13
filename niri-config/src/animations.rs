@@ -24,6 +24,7 @@ pub struct Animations {
     pub window_resize: WindowResizeAnim,
     pub config_notification_open_close: ConfigNotificationOpenCloseAnim,
     pub exit_confirmation_open_close: ExitConfirmationOpenCloseAnim,
+    pub screen_rotation: ScreenRotationAnim,
     pub screenshot_ui_open: ScreenshotUiOpenAnim,
     pub overview_open_close: OverviewOpenCloseAnim,
     pub recent_windows_close: RecentWindowsCloseAnim,
@@ -44,6 +45,7 @@ impl Default for Animations {
             window_resize: Default::default(),
             config_notification_open_close: Default::default(),
             exit_confirmation_open_close: Default::default(),
+            screen_rotation: Default::default(),
             screenshot_ui_open: Default::default(),
             overview_open_close: Default::default(),
             recent_windows_close: Default::default(),
@@ -96,6 +98,8 @@ pub struct AnimationsPart {
     #[knuffel(child)]
     pub exit_confirmation_open_close: Option<ExitConfirmationOpenCloseAnim>,
     #[knuffel(child)]
+    pub screen_rotation: Option<ScreenRotationAnim>,
+    #[knuffel(child)]
     pub screenshot_ui_open: Option<ScreenshotUiOpenAnim>,
     #[knuffel(child)]
     pub overview_open_close: Option<OverviewOpenCloseAnim>,
@@ -126,6 +130,7 @@ impl MergeWith<AnimationsPart> for Animations {
             window_resize,
             config_notification_open_close,
             exit_confirmation_open_close,
+            screen_rotation,
             screenshot_ui_open,
             overview_open_close,
             recent_windows_close,
@@ -371,6 +376,21 @@ impl Default for ExitConfirmationOpenCloseAnim {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRotationAnim(pub Animation);
+
+impl Default for ScreenRotationAnim {
+    fn default() -> Self {
+        Self(Animation {
+            off: false,
+            kind: Kind::Easing(EasingParams {
+                duration_ms: 380,
+                curve: Curve::CubicBezier(0.36, 0., 0.18, 1.),
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenshotUiOpenAnim(pub Animation);
 
 impl Default for ScreenshotUiOpenAnim {
@@ -580,6 +600,18 @@ impl<S> knuffel::Decode<S> for ExitConfirmationOpenCloseAnim
 where
     S: knuffel::traits::ErrorSpan,
 {
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let default = Self::default().0;
+        Ok(Self(Animation::decode_node(node, ctx, default, |_, _| {
+            Ok(false)
+        })?))
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for ScreenRotationAnim {
     fn decode_node(
         node: &knuffel::ast::SpannedNode<S>,
         ctx: &mut knuffel::decode::Context<S>,
