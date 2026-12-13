@@ -36,12 +36,13 @@ tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
 git = "https://github.com/KIDult2226/smithay.git"
-rev = "9c8190a260551e66cf473b445cd648d82ab48cad"
+rev = "4d8e9d9a1228d9932c9c419d7018ca853635e0cd"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 git = "https://github.com/KIDult2226/smithay.git"
-rev = "9c8190a260551e66cf473b445cd648d82ab48cad"
+rev = "4d8e9d9a1228d9932c9c419d7018ca853635e0cd"
+# path = "../smithay/smithay-drm-extras"
 
 [package]
 name = "niri"
