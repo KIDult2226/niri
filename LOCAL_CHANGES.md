@@ -5,6 +5,7 @@
 
 ## 工作分支
 
+- 构建分支 [`integration/desktop`](https://github.com/KIDult2226/niri/tree/integration/desktop)，整屏旋转见 [`545cd9ec`](https://github.com/KIDult2226/niri/commit/545cd9ecadb86671289ba373cd1a52baf118dfba)。下列两个分支仅供追溯。
 - `niri-local`（`fc306534`）：原生窗口最小化 + 可配置 Genie 最小化效果。
 - `touch-rebase`（`33077419`）：在 `niri-local` 之上的 31 个提交，包含触摸手势补丁集和 AOSP 开窗/关窗动画。
 
@@ -14,17 +15,20 @@
 
 ## 已实现
 
+- `integration/desktop` 整合 HDR、触摸、拖动取消与 text-input-v3 编辑状态。方向改变时，合成器在一个矩形内旋转窗口、顶栏与软键盘，默认 380 ms。中途反转从屏上画面继续，按下鼠标、触摸或落笔立即完成该屏的过渡。截图与录屏使用各自的遮挡规则，不显示转屏快照。可用 `animations { screen-rotation { off; }; }` 关闭此动画。
 - 原生窗口最小化与 Genie 最小化：`b61ac603`、`30f3d947`、`5c222b99`、`47212ed5`、`99bf0d8f`、`67660c1b`、`fc306534`。
 - 触摸手势（GGEZUS 原作，本机 rebase/适配）：单指边缘/角落滑动、点击、3/4 指离散滑动、hold-swipe 移动窗口、横向列宽调整、触摸流归属/闩锁、触摸点可视化、配置/文档/测试。
 - 开窗/关窗动画：从最近一次指针按下的位置长出窗口（`b71ce6de`）、Genie 与容器变形两条路径（`dfd4499f`）、关闭反向折回（`4340f6dc`）、Dux 占位 + niri initial configure 预测目标（`5b071fd3`、`db1d4f4b`）、对称二维 AOSP OpenMorph（`ecd6ca23`、`33077419`）。
 
 ## 验证
 
-- 已安装 `niri-edge-touch-git 26.04.r389.g33077419-1`，当前运行的 `niri --version` 即 `v26.04-389-g33077419`，与 `touch-rebase` 头一致。
+- x86_64：`cargo test -p niri --lib -- screen_rotation::` 覆盖 90°、180°、270°、中途反转、缩放、输入、锁屏与截图遮挡。另在隔离的 Wayland 会话验证 Dux、GTK 4 和虚拟键盘一起旋转。
+- 历史安装记录：`niri-edge-touch-git 26.04.r389.g33077419-1` 对应 `touch-rebase`，不包含整屏旋转。
 - 仓库内 `egl_export_open_origin_sequence` headless 测试覆盖开窗起点、关窗回原点、Genie bbox 与 morph 矩形（该系列在 r383 验证过；r389 未重跑 headless 套件）。
 
 ## TODO
 
+- Y900 实测传感器方向、面板刷新、触摸和笔坐标，另验 HDR 面板与外接屏。
 - 多 output 下用真实点击验证 Dux 启动占位；合成指针定位不可靠。
 - niri 在 `xdg_toplevel` 初始 configure 时通过 IPC 暴露 pending geometry，Dux 才能把占位精确画到目标矩形。
 - 把手势补丁集与动画系列拆成上游可评审的 PR。
@@ -33,6 +37,5 @@
 ## 复现
 
 ```bash
-git clone -b niri-local   https://github.com/KIDult2226/niri.git
-git clone -b touch-rebase https://github.com/KIDult2226/niri.git
+git clone -b integration/desktop https://github.com/KIDult2226/niri.git
 ```
