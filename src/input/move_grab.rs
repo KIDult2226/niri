@@ -105,12 +105,22 @@ impl MoveGrab {
                 layout.activate_window(&self.window);
             }
             GestureState::Move => {
-                layout.interactive_move_end(&self.window);
+                let end_placement = layout.interactive_move_end(&self.window);
+
+                // Publish the committed window/workspace/layout state to the same IPC stream
+                // before the end event, so a shell reading the layout on `end` never sees the
+                // pre-drop positions. This is a single refresh at the end of the move, not a
+                // per-frame one.
+                data.ipc_refresh_layout();
+
                 if let Some(id) = self.window_id(data) {
-                    let location = self.last_location;
-                    data.send_interactive_move(
+                    let (output, pos) = end_placement.unwrap_or_else(|| {
+                        (self.start_output.clone(), self.start_pos_within_output)
+                    });
+                    data.send_interactive_move_at(
                         id,
-                        location,
+                        &output,
+                        pos,
                         niri_ipc::InteractiveMovePhase::End,
                     );
                 }
@@ -151,8 +161,12 @@ impl MoveGrab {
         self.gesture = GestureState::Move;
 
         if let Some(id) = self.window_id(data) {
-            let location = self.last_location;
-            data.send_interactive_move(id, location, niri_ipc::InteractiveMovePhase::Begin);
+            data.send_interactive_move_at(
+                id,
+                &self.start_output,
+                self.start_pos_within_output,
+                niri_ipc::InteractiveMovePhase::Begin,
+            );
         }
 
         if !self.start_data.is_touch() {
@@ -259,14 +273,15 @@ impl MoveGrab {
                 let ongoing = data.niri.layout.interactive_move_update(
                     &self.window,
                     delta,
-                    output,
+                    output.clone(),
                     pos_within_output,
                 );
                 if ongoing {
                     if let Some(id) = self.window_id(data) {
-                        data.send_interactive_move(
+                        data.send_interactive_move_at(
                             id,
-                            self.last_location,
+                            &output,
+                            pos_within_output,
                             niri_ipc::InteractiveMovePhase::Update,
                         );
                     }
