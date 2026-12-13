@@ -2080,6 +2080,12 @@ pub enum InteractiveMovePhase {
     Update,
     /// The move ended; the window is where it was dropped.
     End,
+    /// The touch sequence was cancelled (not a drop).
+    ///
+    /// The compositor clears the interactive-move state and publishes the layout, but the
+    /// window was not intentionally dropped. Shells must not apply a snap-zone drop for this
+    /// terminal phase and should just discard their move UI.
+    Cancel,
 }
 
 /// Phase of a continuous edge gesture reported through [`Event::EdgeGestureProgress`].
@@ -2727,6 +2733,28 @@ mod tests {
             (42, "eDP-1", 120.5, 340.25)
         );
         assert_eq!(phase, InteractiveMovePhase::Update);
+
+        for (phase, wire) in [
+            (InteractiveMovePhase::Begin, "begin"),
+            (InteractiveMovePhase::Update, "update"),
+            (InteractiveMovePhase::End, "end"),
+            (InteractiveMovePhase::Cancel, "cancel"),
+        ] {
+            let event = Event::InteractiveMove {
+                window_id: 42,
+                output: "eDP-1".to_owned(),
+                x: 1.,
+                y: 2.,
+                phase,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["InteractiveMove"]["phase"], wire);
+            let back: Event = serde_json::from_value(json).unwrap();
+            let Event::InteractiveMove { phase: back, .. } = back else {
+                panic!("wrong variant");
+            };
+            assert_eq!(back, phase);
+        }
 
         let event = Event::SsdZonePickerRequested {
             window_id: 7,

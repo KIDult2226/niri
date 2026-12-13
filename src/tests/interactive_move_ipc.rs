@@ -2,7 +2,8 @@
 //!
 //! A shell (Dux Zones) reads the layout when it receives the final `InteractiveMove` end event.
 //! The compositor must publish the committed window/workspace/layout state to the same event
-//! stream before that single end event, for pointer and touch alike.
+//! stream before that single end event, for pointer and touch alike. A cancelled touch sequence
+//! has its own terminal `cancel` phase and must never look like a normal drop.
 
 use async_channel::Receiver;
 use niri_ipc::{Event, InteractiveMovePhase};
@@ -278,6 +279,244 @@ fn touch_move_publishes_layout_before_single_end() {
 }
 
 #[test]
+fn touch_cancel_emits_cancel_not_end_and_finalizes_once() {
+    let mut f = setup();
+    let (_client, id, window, _surface) = map_window(&mut f);
+    let (_start_output, target_output, start, target) = positions(&mut f, &window);
+    let rx = subscribe(&mut f);
+
+    let touch = f.niri().seat.add_touch();
+    let slot = Some(0).into();
+    let grab = MoveGrab::new(
+        f.niri_state(),
+        AnyStartData::Touch(TouchGrabStartData {
+            focus: None,
+            slot,
+            location: start,
+        }),
+        window,
+        false,
+        None,
+    )
+    .unwrap();
+    touch.set_grab(f.niri_state(), grab, SERIAL_COUNTER.next_serial());
+
+    touch.motion(
+        f.niri_state(),
+        None,
+        &touch::MotionEvent {
+            slot,
+            location: target,
+            time: InputTime::now(),
+        },
+    );
+    touch.frame(f.niri_state());
+    assert!(f.niri().layout.interactive_move_is_moving());
+
+    // A second finger joins the same multi-touch sequence before it is cancelled.
+    let second_slot = Some(1).into();
+    touch.down(
+        f.niri_state(),
+        None,
+        &touch::DownEvent {
+            slot: second_slot,
+            location: target + Point::from((20., 20.)),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::now(),
+        },
+    );
+    touch.frame(f.niri_state());
+
+    // Real cancellation path: Smithay calls TouchGrab::cancel for a cancelled stream.
+    touch.cancel(f.niri_state());
+    // A repeated cancel/up for the same multi-touch sequence must not finalize again.
+    touch.cancel(f.niri_state());
+    for released in [slot, second_slot] {
+        touch.up(
+            f.niri_state(),
+            &touch::UpEvent {
+                slot: released,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            },
+        );
+    }
+
+    let events = collect(&rx);
+    let terminal: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::InteractiveMove { phase, output, .. } => Some((*phase, output.clone())),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        terminal
+            .iter()
+            .filter(|(phase, _)| *phase == InteractiveMovePhase::Cancel)
+            .count(),
+        1,
+        "exactly one cancel terminal phase: {events:#?}"
+    );
+    assert!(
+        !terminal
+            .iter()
+            .any(|(phase, _)| *phase == InteractiveMovePhase::End),
+        "cancel must not emit a normal end: {events:#?}"
+    );
+    assert_eq!(
+        terminal.last().unwrap().0,
+        InteractiveMovePhase::Cancel,
+        "cancel must be the last phase: {events:#?}"
+    );
+    assert_eq!(terminal.last().unwrap().1, target_output.name());
+    assert!(!f.niri().layout.interactive_move_is_moving());
+
+    // No residual drag state: the window is back in a workspace.
+    let window = f.niri().find_window_by_id(id).unwrap();
+    assert!(f
+        .niri()
+        .layout
+        .workspaces()
+        .any(|(_, _, ws)| ws.has_window(&window)));
+}
+
+#[test]
+fn normal_release_without_net_layout_change_has_single_end() {
+    let mut f = setup();
+    let (_client, id, window, _surface) = map_window(&mut f);
+    let (_start_output, _other_output, start, _other_target) = positions(&mut f, &window);
+    let rx = subscribe(&mut f);
+
+    let pointer = f.niri().seat.get_pointer().unwrap();
+    pointer.motion(
+        f.niri_state(),
+        None,
+        &MotionEvent {
+            location: start,
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::now(),
+        },
+    );
+    let grab = MoveGrab::new(
+        f.niri_state(),
+        AnyStartData::Pointer(GrabStartData {
+            focus: None,
+            button: 0x110,
+            location: start,
+        }),
+        window,
+        false,
+        None,
+    )
+    .unwrap();
+    pointer.set_grab(
+        f.niri_state(),
+        grab,
+        SERIAL_COUNTER.next_serial(),
+        Focus::Clear,
+    );
+
+    let nudged = start + Point::from((40., 40.));
+    for location in [nudged, start] {
+        pointer.motion(
+            f.niri_state(),
+            None,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            },
+        );
+        pointer.frame(f.niri_state());
+    }
+    pointer.unset_grab(
+        f.niri_state(),
+        SERIAL_COUNTER.next_serial(),
+        InputTime::now(),
+    );
+
+    let events = collect(&rx);
+    let terminal: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::InteractiveMove { phase, .. } => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminal,
+        [
+            InteractiveMovePhase::Begin,
+            InteractiveMovePhase::Update,
+            InteractiveMovePhase::Update,
+            InteractiveMovePhase::End
+        ],
+        "a no-net-change release still has exactly one end: {events:#?}"
+    );
+    assert!(!f.niri().layout.interactive_move_is_moving());
+
+    let window = f.niri().find_window_by_id(id).unwrap();
+    assert!(f
+        .niri()
+        .layout
+        .workspaces()
+        .any(|(_, _, ws)| ws.has_window(&window)));
+}
+
+#[test]
+fn destroyed_window_during_touch_move_has_no_terminal_phase() {
+    let mut f = setup();
+    let (client, _id, window, surface) = map_window(&mut f);
+    let (_start_output, _target_output, start, target) = positions(&mut f, &window);
+    let rx = subscribe(&mut f);
+
+    let touch = f.niri().seat.add_touch();
+    let slot = Some(0).into();
+    let grab = MoveGrab::new(
+        f.niri_state(),
+        AnyStartData::Touch(TouchGrabStartData {
+            focus: None,
+            slot,
+            location: start,
+        }),
+        window,
+        false,
+        None,
+    )
+    .unwrap();
+    touch.set_grab(f.niri_state(), grab, SERIAL_COUNTER.next_serial());
+    touch.motion(
+        f.niri_state(),
+        None,
+        &touch::MotionEvent {
+            slot,
+            location: target,
+            time: InputTime::now(),
+        },
+    );
+    touch.frame(f.niri_state());
+
+    f.client(client).window(&surface).xdg_toplevel.destroy();
+    f.double_roundtrip(client);
+    touch.cancel(f.niri_state());
+
+    let events = collect(&rx);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::InteractiveMove {
+                phase: InteractiveMovePhase::End | InteractiveMovePhase::Cancel,
+                ..
+            }
+        )),
+        "a destroyed window must not emit a drop or cancel terminal phase: {events:#?}"
+    );
+    assert!(!f.niri().layout.interactive_move_is_moving());
+}
+
+#[test]
 fn move_with_no_output_under_final_pointer_ends_at_last_committed_placement() {
     let mut f = setup();
     let (_client, id, window, _surface) = map_window(&mut f);
@@ -428,11 +667,11 @@ fn closed_window_does_not_emit_a_snapping_end_event() {
         !events.iter().any(|e| matches!(
             e,
             Event::InteractiveMove {
-                phase: InteractiveMovePhase::End,
+                phase: InteractiveMovePhase::End | InteractiveMovePhase::Cancel,
                 ..
             }
         )),
-        "a vanished window must not produce a snapping end: {events:#?}"
+        "a vanished window must not produce a terminal phase: {events:#?}"
     );
     assert!(!f.niri().layout.interactive_move_is_moving());
 }
