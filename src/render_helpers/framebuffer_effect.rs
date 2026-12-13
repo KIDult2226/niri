@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::Once;
+use std::sync::{LazyLock, Once};
 
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
@@ -166,7 +166,11 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
         cache: &UserDataMap,
     ) -> Result<(), GlesError> {
         let _span = tracy_client::span!("FramebufferEffectElement::capture_framebuffer");
-        if self.rotation.as_ref().is_some_and(|r| !r.needs_live_frame()) {
+        if self
+            .rotation
+            .as_ref()
+            .is_some_and(|r| !r.needs_live_frame())
+        {
             return Ok(());
         }
         let location = gpu_span_location!("FramebufferEffectElement::capture_framebuffer");
@@ -229,7 +233,29 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 .to_physical_precise_round(self.scale);
             let size = transform.transform_size(size);
 
-            let size = size.to_logical(1).to_buffer(1, Transform::Normal);
+            let mut size = size.to_logical(1).to_buffer(1, Transform::Normal);
+
+            // The outermost down/up pair is also the most expensive one. For broad
+            // blurs let the linear framebuffer blit downsample directly to level 1,
+            // then let the final composite upscale. Keep all deeper levels at their
+            // original sizes so the blur radius doesn't double. Only the intermediate
+            // texture changes size: clipping, damage and rotation stay in output pixels.
+            static HALF_RES_LIVE_BLUR: LazyLock<bool> = LazyLock::new(|| {
+                std::env::var_os("NIRI_HALF_RES_LIVE_BLUR").is_some_and(|v| v == "1")
+            });
+            let mut blur_options = self.blur_options;
+            if let Some(options) = &mut blur_options {
+                if options.passes >= 3
+                    && options.offset >= 1.
+                    && size.w >= 8
+                    && size.h >= 8
+                    && *HALF_RES_LIVE_BLUR
+                {
+                    size.w /= 2;
+                    size.h /= 2;
+                    options.passes = options.passes.min(31) - 1;
+                }
+            }
 
             // Recreate framebuffer if needed.
             if inner
@@ -249,7 +275,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             };
 
             // Prepare blur textures.
-            let mut blur = Option::zip(inner.blur.as_mut(), self.blur_options);
+            let mut blur = Option::zip(inner.blur.as_mut(), blur_options);
             if let Some((b, options)) = &mut blur {
                 let renderer = guard.as_mut();
                 if let Err(err) = b.prepare_textures(
@@ -480,5 +506,85 @@ impl Inner {
             intermediate: None,
             subregion_damage: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::renderer::{
+        Bind as _, Color32F, ExportMem as _, Frame as _, Renderer as _,
+    };
+
+    use super::*;
+    use crate::backend::Headless;
+    use crate::render_helpers::{copy_framebuffer, create_texture};
+
+    #[test]
+    fn egl_live_blur_tracks_changes_after_capture_at_fractional_scale() {
+        let mut headless = Headless::new();
+        headless.add_renderer().unwrap();
+        headless.with_primary_renderer(|renderer| {
+            let size = (513, 127).into();
+            let full = Rectangle::from_size(size);
+            let format = Fourcc::Abgr8888;
+            let mut texture = create_texture(renderer, size, format).unwrap();
+            let mut target = renderer.bind(&mut texture).unwrap();
+            let cache = UserDataMap::new();
+            let scale = 2.5;
+            let fx = FramebufferEffect::new().render(
+                None,
+                RenderParams {
+                    geometry: full.to_f64().to_logical(scale),
+                    scale,
+                    clip: None,
+                    subregion: None,
+                },
+                Some(BlurOptions {
+                    passes: 3,
+                    offset: 3.6,
+                }),
+                0.,
+                1.,
+            );
+
+            // Reuse both the framebuffer and the blur chain across a screenshot.
+            let samples = [144, 368].map(|edge| {
+                let mut frame = renderer
+                    .render(&mut target, size, Transform::Normal)
+                    .unwrap();
+                let left = Rectangle::from_size((edge, size.h).into());
+                frame.clear(Color32F::new(0., 0., 1., 1.), &[full]).unwrap();
+                frame.clear(Color32F::new(1., 0., 0., 1.), &[left]).unwrap();
+                RenderElement::<GlesRenderer>::capture_framebuffer(
+                    &fx,
+                    &mut frame,
+                    fx.src(),
+                    full,
+                    &cache,
+                )
+                .unwrap();
+                RenderElement::<GlesRenderer>::draw(
+                    &fx,
+                    &mut frame,
+                    fx.src(),
+                    full,
+                    &[full],
+                    &[],
+                    Some(&cache),
+                )
+                .unwrap();
+                let _ = frame.finish().unwrap();
+                let map = copy_framebuffer(renderer, &target, format).unwrap();
+                let pixels = renderer.map_texture(&map).unwrap();
+                let red = |x: i32| pixels[((size.h / 2 * size.w + x) * 4) as usize];
+                [red(0), red(edge), red(size.w / 2), red(size.w - 1)]
+            });
+            drop(target);
+            for [left, edge, _, right] in samples {
+                assert!(left > 250 && right < 5, "wrapped edges: {left}, {right}");
+                assert!((80..180).contains(&edge), "missing blur: {edge}");
+            }
+            assert_eq!(samples.map(|row| row[2]), [0, 255]);
+        });
     }
 }
