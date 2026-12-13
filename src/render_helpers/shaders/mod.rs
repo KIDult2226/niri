@@ -20,6 +20,7 @@ pub struct Shaders {
     pub resize: Option<ShaderProgram>,
     pub genie: Option<ShaderProgram>,
     pub open_morph: Option<ShaderProgram>,
+    pub screen_rotation: Option<ShaderProgram>,
     pub gradient_fade: Option<GlesTexProgram>,
     pub blur: Option<BlurProgram>,
     pub custom_resize: RefCell<Option<ShaderProgram>>,
@@ -51,6 +52,7 @@ pub enum ProgramType {
     Open,
     Genie,
     OpenMorph,
+    ScreenRotation,
 }
 
 impl Shaders {
@@ -231,6 +233,20 @@ impl Shaders {
         .map_err(|err| warn!("error compiling open morph shader; using scale: {err:?}"))
         .ok();
 
+        let screen_rotation = ShaderProgram::compile(
+            renderer,
+            include_str!("screen_rotation.frag"),
+            &[
+                UniformName::new("previous_uv", UniformType::_4f),
+                UniformName::new("rotation", UniformType::_2f),
+                UniformName::new("shape", UniformType::_4f),
+                UniformName::new("backdrop", UniformType::_4f),
+            ],
+            &["previous", "current"],
+        )
+        .map_err(|err| warn!("error compiling screen rotation shader: {err:?}"))
+        .ok();
+
         let mut gradient_fade_uniforms = vec![
             UniformName::new("cutoff", UniformType::_2f),
             UniformName::new("niri_hdr_pq", UniformType::_1f),
@@ -267,6 +283,7 @@ impl Shaders {
             resize,
             genie,
             open_morph,
+            screen_rotation,
             gradient_fade,
             blur,
             custom_resize: RefCell::new(None),
@@ -322,6 +339,7 @@ impl Shaders {
             ProgramType::Open => self.custom_open.borrow().clone(),
             ProgramType::Genie => self.genie.clone(),
             ProgramType::OpenMorph => self.open_morph.clone(),
+            ProgramType::ScreenRotation => self.screen_rotation.clone(),
         }
     }
 }

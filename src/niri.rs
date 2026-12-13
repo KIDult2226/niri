@@ -180,6 +180,7 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::screen_rotation::ScreenRotation;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
@@ -615,6 +616,7 @@ pub struct OutputState {
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
+    screen_rotation: Option<ScreenRotation>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
     /// The blend-space image description last notified to color-management clients for this
@@ -2247,6 +2249,11 @@ impl State {
         self.niri
             .clock
             .set_complete_instantly(config.animations.off);
+        if config.animations.off || config.animations.screen_rotation.0.off {
+            for state in self.niri.output_state.values_mut() {
+                state.screen_rotation = None;
+            }
+        }
 
         *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 
@@ -2536,14 +2543,7 @@ impl State {
             if output.current_scale().fractional_scale() != scale
                 || output.current_transform() != transform
             {
-                output.change_current_state(
-                    None,
-                    Some(transform),
-                    Some(output::Scale::Fractional(scale)),
-                    None,
-                );
-                self.niri.ipc_outputs_changed = true;
-                resized_outputs.push(output.clone());
+                resized_outputs.push((output.clone(), transform, scale));
             }
 
             let mut backdrop_color = config
@@ -2581,8 +2581,30 @@ impl State {
             }
         }
 
-        for output in resized_outputs {
+        for (output, transform, scale) in resized_outputs {
+            // Capture before either the output or any of its layers is reconfigured.
+            let rotation = if output.current_transform() != transform && self.backend.is_active() {
+                self.backend
+                    .with_primary_renderer(|renderer| {
+                        self.niri.prepare_screen_rotation(renderer, &output, transform)
+                    })
+                    .flatten()
+            } else {
+                None
+            };
+            output.change_current_state(
+                None,
+                Some(transform),
+                Some(output::Scale::Fractional(scale)),
+                None,
+            );
+            self.niri.ipc_outputs_changed = true;
             self.niri.output_resized(&output);
+            let state = self.niri.output_state.get_mut(&output).unwrap();
+            if rotation.is_some() {
+                state.screen_transition = None;
+            }
+            state.screen_rotation = rotation;
         }
 
         for output in recolored_outputs {
@@ -4116,6 +4138,7 @@ impl Niri {
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             screen_transition: None,
+            screen_rotation: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
             blend_description: None,
         };
@@ -4236,6 +4259,10 @@ impl Niri {
         self.layout.update_output_size(output);
 
         if let Some(state) = self.output_state.get_mut(output) {
+            // Layer-shell commits call this too, even when the output has not resized.
+            if state.backdrop_buffer.size() != output_size {
+                state.screen_rotation = None;
+            }
             state.backdrop_buffer.resize(output_size);
 
             state.lock_color_buffer.resize(output_size);
@@ -4276,6 +4303,9 @@ impl Niri {
         }
 
         self.monitors_active = false;
+        for state in self.output_state.values_mut() {
+            state.screen_rotation = None;
+        }
         backend.set_monitors_active(false);
     }
 
@@ -4301,6 +4331,19 @@ impl Niri {
                 .to_f64();
 
         Some((output, pos_within_output))
+    }
+
+    pub(crate) fn finish_rotation_at(&mut self, pos: Point<f64, Logical>) {
+        if !self.output_state.values().any(|s| s.screen_rotation.is_some()) {
+            return;
+        }
+        let Some(output) = self.global_space.output_under(pos).next().cloned() else {
+            return;
+        };
+        let state = self.output_state.get_mut(&output).unwrap();
+        if state.screen_rotation.take().is_some() {
+            self.queue_redraw(&output);
+        }
     }
 
     /// Origin for a window-open animation, relative to the window's top-left.
@@ -5488,6 +5531,11 @@ impl Niri {
         self.window_mru_ui.advance_animations();
 
         for state in self.output_state.values_mut() {
+            if let Some(rotation) = &mut state.screen_rotation {
+                if rotation.advance() {
+                    state.screen_rotation = None;
+                }
+            }
             if let Some(transition) = &mut state.screen_transition {
                 if transition.is_done() {
                     state.screen_transition = None;
@@ -5640,6 +5688,19 @@ impl Niri {
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+        }
+
+        // Captures use the live layout and their own block-out rules. Never export a
+        // presentation snapshot or let it cover the lock or screenshot UI.
+        if ctx.target == RenderTarget::Output
+            && !self.is_locking_or_locked()
+            && !self.screenshot_ui.is_open()
+        {
+            if let Some(rotation) = &state.screen_rotation {
+                if let Some(frame) = rotation.render(&state.backdrop_buffer, output_scale.x) {
+                    push(frame.into());
+                }
+            }
         }
 
         // Next, the screen transition texture.
@@ -6122,6 +6183,7 @@ impl Niri {
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
+            state.unfinished_animations_remain |= state.screen_rotation.is_some();
 
             // Also keep redrawing if the current cursor is animated.
             state.unfinished_animations_remain |= self
@@ -8188,6 +8250,10 @@ impl Niri {
     }
 
     pub fn lock(&mut self, confirmation: SessionLocker) {
+        for state in self.output_state.values_mut() {
+            state.screen_rotation = None;
+            state.screen_transition = None;
+        }
         // Locking must retract any reported edit focus before lock surfaces appear.
         self.set_text_input_active(false);
 
@@ -8620,6 +8686,65 @@ impl Niri {
         }
     }
 
+    fn prepare_screen_rotation(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        output: &Output,
+        transform: Transform,
+    ) -> Option<ScreenRotation> {
+        let config = self.config.borrow().animations.screen_rotation.0;
+        let old = output.current_transform();
+        if config.off
+            || self.clock.should_complete_instantly()
+            || !self.monitors_active
+            || self.is_locking_or_locked()
+            || self.screenshot_ui.is_open()
+            || old.flipped()
+            || transform.flipped()
+            || !ScreenRotation::supported(renderer)
+        {
+            return None;
+        }
+
+        let animation = crate::animation::Animation::new(self.clock.clone(), 0., 1., 0., config);
+        if animation.is_clamped_done() {
+            return None;
+        }
+        self.update_render_elements(Some(output));
+        let elements = self.render_to_vec(
+            RenderCtx {
+                renderer,
+                target: RenderTarget::Output,
+                xray: None,
+            },
+            output,
+            false,
+        );
+        let size = old.transform_size(output.current_mode().unwrap().size);
+        let scale = Scale::from(output.current_scale().fractional_scale());
+        set_sdr_capture_blend(renderer, self.output_capture_reference_luminance(output));
+        let snapshot = render_to_texture(
+            renderer,
+            size,
+            scale,
+            Transform::Normal,
+            Fourcc::Abgr8888,
+            elements.iter().rev(),
+        );
+        crate::render_helpers::blend::set_frame_blend(renderer, None, None);
+        let (previous, _) = snapshot
+            .inspect_err(|err| warn!("could not snapshot {} for rotation: {err:?}", output.name()))
+            .ok()?;
+        let state = &self.output_state[output];
+        Some(ScreenRotation::new(
+            animation,
+            previous,
+            old,
+            transform,
+            state.screen_rotation.as_ref(),
+        ))
+    }
+
     pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {
         let _span = tracy_client::span!("Niri::do_screen_transition");
 
@@ -8628,6 +8753,8 @@ impl Niri {
         let textures: Vec<_> = self
             .output_state
             .keys()
+            // A theme transition must not freeze an in-flight rotation and replay it later.
+            .filter(|output| self.output_state[*output].screen_rotation.is_none())
             .cloned()
             .filter_map(|output| {
                 let size = output.current_mode().unwrap().size;
@@ -8952,6 +9079,7 @@ niri_render_elements! {
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
+        Rotation = crate::render_helpers::framebuffer_effect::FramebufferEffectElement,
         Minimize = crate::layout::minimize_animation::MinimizeAnimationRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,

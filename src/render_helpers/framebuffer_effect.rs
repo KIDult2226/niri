@@ -19,6 +19,7 @@ use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blend::FrameBlendState;
 use crate::render_helpers::blur::{Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
+use crate::render_helpers::screen_rotation::RotationFrame;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
 
@@ -40,6 +41,7 @@ pub struct FramebufferEffectElement {
     blur_options: Option<BlurOptions>,
     noise: f32,
     saturation: f32,
+    pub(super) rotation: Option<RotationFrame>,
 }
 
 #[derive(Debug)]
@@ -91,6 +93,7 @@ impl FramebufferEffect {
             blur_options,
             noise,
             saturation,
+            rotation: None,
         }
     }
 }
@@ -163,6 +166,9 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
         cache: &UserDataMap,
     ) -> Result<(), GlesError> {
         let _span = tracy_client::span!("FramebufferEffectElement::capture_framebuffer");
+        if self.rotation.as_ref().is_some_and(|r| !r.needs_live_frame()) {
+            return Ok(());
+        }
         let location = gpu_span_location!("FramebufferEffectElement::capture_framebuffer");
         frame.with_gpu_span(location, |frame| {
             let output_rect = Rectangle::from_size(frame.output_size());
@@ -338,6 +344,13 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
         _opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
+        if let Some(rotation) = &self.rotation {
+            let live = cache
+                .and_then(|c| c.get::<RefCell<Inner>>())
+                .and_then(|c| c.borrow().intermediate.clone());
+            return rotation.draw(frame, self.geometry.size, self.scale, dst, damage, live);
+        }
+
         let Some(cache) = cache else {
             return Ok(());
         };
