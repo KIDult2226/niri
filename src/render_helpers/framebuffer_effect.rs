@@ -438,14 +438,26 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             clamped_dst.size.to_f64().upscale(dst_to_src).to_logical(1.),
         );
 
-        let program = Shaders::get_from_frame(frame).postprocess_and_clip.clone();
-        let uniforms = program.is_some().then(|| {
-            let mut uniforms = self.compute_uniforms(crop, frame.transformation()).to_vec();
-            // The sampled framebuffer content is already in the frame blend space.
-            uniforms.extend(FrameBlendState::uniforms_for_blend_space(frame));
-            uniforms
-        });
-        let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
+        // The sampled framebuffer is already in the frame blend space, even for HDR.
+        let transform = frame.transformation();
+        let shaders = Shaders::get_from_frame(frame);
+        let base;
+        let converted;
+        let (program, uniforms): (_, &[_]) = if let Some(full) = &shaders.postprocess_and_clip {
+            base = self.compute_uniforms(crop, transform);
+            if let Some(identity) = &shaders.postprocess_and_clip_identity {
+                (Some(identity.clone()), &base)
+            } else {
+                let program = full.clone();
+                converted = base
+                    .into_iter()
+                    .chain(FrameBlendState::uniforms_for_blend_space(frame))
+                    .collect::<Vec<_>>();
+                (Some(program), &converted)
+            }
+        } else {
+            (None, &[])
+        };
 
         frame.render_texture_from_to(
             texture,
