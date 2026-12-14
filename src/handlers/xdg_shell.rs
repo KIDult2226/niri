@@ -1147,6 +1147,57 @@ fn launch_hint_dir() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(runtime).join("niri/launch-hints"))
 }
 
+/// Index of the hint that belongs to the window that just requested its initial
+/// configure.
+///
+/// Several launches of the same app can leave hints behind: a drawer launch
+/// whose window never mapped keeps its shell-placeholder hint for up to 30 s,
+/// and a Dock click right after writes a newer origin-only hint for the same
+/// app_id. The window belongs to the newest launch, so the newest match must
+/// win instead of whichever file the directory happens to return first;
+/// otherwise the Dock click is turned into a shell placeholder card and the
+/// launch animation never runs.
+///
+/// The app_id-less fallback (a window that has not committed an app_id yet)
+/// only runs when the caller allows it and nothing matched.
+fn select_launch_hint(
+    candidates: &[(std::path::PathBuf, LaunchHintFile)],
+    app_id: &str,
+    allow_fallback: bool,
+) -> Option<usize> {
+    let mut newest_match: Option<usize> = None;
+    let mut newest_fallback: Option<usize> = None;
+
+    for (index, (_, hint)) in candidates.iter().enumerate() {
+        let hint_id = normalize_launch_app_id(&hint.app_id);
+        let hint_matches = |candidate: &str| {
+            let c = normalize_launch_app_id(candidate);
+            c == app_id
+                || (!c.is_empty()
+                    && !app_id.is_empty()
+                    && (c.contains(app_id) || app_id.contains(&c)))
+        };
+
+        if hint_matches(&hint_id) || hint.aliases.iter().any(|a| hint_matches(a)) {
+            if newest_match
+                .is_none_or(|current: usize| hint.created > candidates[current].1.created)
+            {
+                newest_match = Some(index);
+            }
+            continue;
+        }
+
+        if allow_fallback
+            && newest_fallback
+                .is_none_or(|current: usize| hint.created > candidates[current].1.created)
+        {
+            newest_fallback = Some(index);
+        }
+    }
+
+    newest_match.or(newest_fallback)
+}
+
 fn parse_placeholder_env(env: &[u8]) -> Option<PlaceholderLaunch> {
     let mut marked = false;
     let mut origin = None;
@@ -1262,8 +1313,8 @@ impl State {
         // no app_id yet. Otherwise a background popup or an unrelated window
         // could steal a launch hint from the app that was actually clicked.
         let allow_fallback = app_id.is_empty();
-        let mut exact = None;
-        let mut fallback: Option<(u64, std::path::PathBuf, LaunchHintFile)> = None;
+
+        let mut candidates = Vec::new();
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return None;
         };
@@ -1286,30 +1337,17 @@ impl State {
             if !hint.origin.iter().all(|v| v.is_finite()) {
                 continue;
             }
-
-            let hint_id = normalize_launch_app_id(&hint.app_id);
-            let hint_matches = |candidate: &str| {
-                let c = normalize_launch_app_id(candidate);
-                c == app_id
-                    || (!c.is_empty()
-                        && !app_id.is_empty()
-                        && (c.contains(&app_id) || app_id.contains(&c)))
-            };
-            let matched = hint_matches(&hint_id) || hint.aliases.iter().any(|a| hint_matches(a));
-            if matched {
-                exact = Some((path, hint));
-                break;
-            }
-            if allow_fallback
-                && fallback
-                    .as_ref()
-                    .is_none_or(|(created, _, _)| hint.created > *created)
-            {
-                fallback = Some((hint.created, path, hint));
-            }
+            candidates.push((path, hint));
         }
 
-        let (path, hint) = exact.or_else(|| fallback.map(|(_, path, hint)| (path, hint)))?;
+        // The window belongs to the newest launch of its app, not to whichever
+        // hint the directory returns first. Hints of other launches are left
+        // alone: an on-screen shell card still needs its own hold for the window
+        // it is waiting for, and the shell withdraws its own hint when the card
+        // ends. They simply expire after 30 s.
+        let chosen = select_launch_hint(&candidates, &app_id, allow_fallback)?;
+        let (path, hint) = &candidates[chosen];
+
         let _ = std::fs::remove_file(path);
         Some(PlaceholderLaunch {
             origin: Some(Point::from((hint.origin[0], hint.origin[1]))),
@@ -1960,5 +1998,83 @@ mod placeholder_tests {
         assert_eq!(no_origin.origin, None);
 
         assert!(parse_placeholder_env(b"OTHER=1\0").is_none());
+    }
+
+    fn hint(app_id: &str, created: u64, shell_placeholder: bool) -> LaunchHintFile {
+        LaunchHintFile {
+            app_id: app_id.to_owned(),
+            aliases: Vec::new(),
+            origin: [100., 900.],
+            icon_size: Some(32.),
+            shell_placeholder,
+            created,
+        }
+    }
+
+    fn candidates(hints: &[(&str, u64, bool)]) -> Vec<(std::path::PathBuf, LaunchHintFile)> {
+        hints
+            .iter()
+            .enumerate()
+            .map(|(i, (app_id, created, placeholder))| {
+                (
+                    std::path::PathBuf::from(format!("/launch-hints/{i}.json")),
+                    hint(app_id, *created, *placeholder),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn newest_hint_wins_over_a_stale_drawer_placeholder() {
+        // A drawer launch whose window never mapped left its shell-placeholder
+        // hint behind; a Dock click then wrote an origin-only hint for the same
+        // app. Whichever order the directory lists them in, the window belongs
+        // to the Dock click, so the genie must run instead of a placeholder card.
+        let stale_first = candidates(&[("kitty", 1_000, true), ("kitty", 5_000, false)]);
+        let chosen = select_launch_hint(&stale_first, "kitty", false).unwrap();
+        assert_eq!(chosen, 1);
+        assert!(!stale_first[chosen].1.shell_placeholder);
+
+        let stale_last = candidates(&[("kitty", 5_000, false), ("kitty", 1_000, true)]);
+        let chosen = select_launch_hint(&stale_last, "kitty", false).unwrap();
+        assert_eq!(chosen, 0);
+        assert_eq!(stale_last[chosen].1.origin, [100., 900.]);
+
+        // Ids differ only by normalization; the same rule applies.
+        let mixed = candidates(&[("Kitty.desktop", 1_000, true), ("kitty", 5_000, false)]);
+        assert_eq!(select_launch_hint(&mixed, "kitty", false), Some(1));
+    }
+
+    #[test]
+    fn newest_launch_wins_even_when_it_is_the_drawer() {
+        // Dock click first, drawer launch second: the window that maps now is the
+        // drawer's, so its placeholder hint is the right one. Both hints stay on
+        // disk, since the other launch may still be waiting for its own window.
+        let c = candidates(&[("kitty", 1_000, false), ("kitty", 5_000, true)]);
+        let chosen = select_launch_hint(&c, "kitty", false).unwrap();
+        assert_eq!(chosen, 1);
+        assert!(c[chosen].1.shell_placeholder);
+        // The older launch is still selectable for the next window of the app.
+        let rest = candidates(&[("kitty", 1_000, false)]);
+        assert_eq!(select_launch_hint(&rest, "kitty", false), Some(0));
+    }
+
+    #[test]
+    fn hints_for_other_apps_are_never_consumed() {
+        let c = candidates(&[("firefox", 1_000, false), ("firefox", 9_000, false)]);
+        assert_eq!(select_launch_hint(&c, "kitty", false), None);
+
+        // An app_id-less window may still take the newest fresh hint, otherwise a
+        // launch from a window that has not committed its app_id gets no animation.
+        assert_eq!(select_launch_hint(&c, "", true), Some(1));
+        assert_eq!(select_launch_hint(&c, "", false), None);
+    }
+
+    #[test]
+    fn alias_hints_still_match_when_the_ids_differ() {
+        let mut nautilus = hint("org.gnome.Nautilus", 2_000, false);
+        nautilus.aliases = vec!["nautilus".to_owned()];
+        let c = vec![(std::path::PathBuf::from("/h.json"), nautilus)];
+        assert_eq!(select_launch_hint(&c, "nautilus", false), Some(0));
     }
 }

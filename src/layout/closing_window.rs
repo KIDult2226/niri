@@ -327,8 +327,9 @@ impl ClosingWindow {
         Some(elem.into())
     }
 
-    /// Close counterpart of the opening genie/container transform: fold the
-    /// snapshot back into the point the window was launched from.
+    /// Close counterpart of the opening dispatch: an exterior launch origin folds
+    /// back through the same genie funnel, an interior one uses the container
+    /// transform in reverse.
     fn render_origin(
         &self,
         renderer: &mut GlesRenderer,
@@ -338,13 +339,47 @@ impl ClosingWindow {
         buffer_offset: Point<f64, Logical>,
         progress: f64,
     ) -> Option<ShaderRenderElement> {
-        let origin = self.open_origin?;
-        let p = progress.clamp(0., 1.);
         let window = Rectangle::new(self.pos - view_rect.loc, self.geo_size);
+        let genie = Shaders::get(renderer)
+            .program(ProgramType::Genie)
+            .is_some();
+
+        if let super::open_morph::LaunchStyle::Genie(face) =
+            super::open_morph::launch_style(window, self.open_origin, genie)
+        {
+            if let Some(elem) =
+                self.render_genie_origin(window, scale, buffer, buffer_offset, progress, face)
+            {
+                return Some(elem);
+            }
+        }
+
+        if Shaders::get(renderer)
+            .program(ProgramType::OpenMorph)
+            .is_some()
+        {
+            return self.render_morph_origin(window, scale, buffer, buffer_offset, progress);
+        }
+
+        None
+    }
+
+    /// Fold the closing snapshot back through `face` into the icon at the launch
+    /// origin. Mirrors `OpenAnimation::render_genie`: the shape only depends on
+    /// `morph`, which runs 0 (window) -> 1 (icon) here and 1 -> 0 when opening.
+    fn render_genie_origin(
+        &self,
+        window: Rectangle<f64, Logical>,
+        scale: Scale<f64>,
+        buffer: &TextureBuffer<GlesTexture>,
+        buffer_offset: Point<f64, Logical>,
+        progress: f64,
+        face: super::open_morph::LaunchFace,
+    ) -> Option<ShaderRenderElement> {
+        let origin = self.open_origin?;
         let icon_size = self.icon_size;
-        let center = origin;
         let icon = Rectangle::new(
-            Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
+            Point::from((origin.x - icon_size / 2., origin.y - icon_size / 2.)),
             Size::from((icon_size, icon_size)),
         );
 
@@ -365,113 +400,132 @@ impl ClosingWindow {
             ]
         };
 
-        let morph = Shaders::get(renderer)
-            .program(ProgramType::OpenMorph)
-            .is_some();
-        let genie = Shaders::get(renderer)
-            .program(ProgramType::Genie)
-            .is_some();
+        let mut area = window.merge(icon);
+        let pad = Point::from((
+            buffer_offset
+                .x
+                .abs()
+                .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
+                / self.geo_size.w
+                * area.size.w,
+            buffer_offset
+                .y
+                .abs()
+                .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
+                / self.geo_size.h
+                * area.size.h,
+        ));
+        area.loc -= pad;
+        area.size.w += 2. * pad.x;
+        area.size.h += 2. * pad.y;
+        let area = area
+            .to_physical_precise_up::<f64, i32>(scale.x)
+            .to_f64()
+            .to_logical(scale.x);
 
-        if morph {
-            // Closing uses the symmetric forward AOSP morph from window -> icon,
-            // matching opening's curve, timing, corner radius, and fade.
-            let current = super::open_morph::morph_rect_with_bounce(window, icon, p, 1.0);
-            let mut area = window.merge(icon).merge(current);
-            let pad = Point::from((
-                buffer_offset
-                    .x
-                    .abs()
-                    .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
-                    / self.geo_size.w
-                    * area.size.w,
-                buffer_offset
-                    .y
-                    .abs()
-                    .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
-                    / self.geo_size.h
-                    * area.size.h,
-            ));
-            area.loc -= pad;
-            area.size.w += 2. * pad.x;
-            area.size.h += 2. * pad.y;
-            let area = area
-                .to_physical_precise_up::<f64, i32>(scale.x)
-                .to_f64()
-                .to_logical(scale.x);
-            let alpha = ((1. - p) / 0.08).clamp(0., 1.) as f32;
-            let corner_radius = super::open_morph::closing_corner_radius(p);
-            return Some(
-                ShaderRenderElement::new(
-                    ProgramType::OpenMorph,
-                    area.size,
-                    None,
-                    scale.x as f32,
-                    alpha,
-                    Rc::new([
-                        Uniform::new("window_rect", uniform_rect(window)),
-                        Uniform::new("current_rect", uniform_rect(current)),
-                        Uniform::new("texture_rect", texture_rect),
-                        Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
-                        Uniform::new("corner_radius", corner_radius),
-                    ]),
-                    HashMap::from([(String::from("niri_tex"), texture.clone())]),
-                    Kind::Unspecified,
-                )
-                .with_location(area.loc),
-            );
-        }
+        let morph = progress.clamp(0., 1.);
+        Some(
+            ShaderRenderElement::new(
+                ProgramType::Genie,
+                area.size,
+                None,
+                scale.x as f32,
+                super::open_morph::genie_alpha(morph),
+                Rc::new([
+                    Uniform::new("window_rect", uniform_rect(window)),
+                    Uniform::new("target_rect", uniform_rect(icon)),
+                    Uniform::new("texture_rect", texture_rect),
+                    Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
+                    Uniform::new("edge", face.shader_index()),
+                    Uniform::new("morph", morph as f32),
+                ]),
+                HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                Kind::Unspecified,
+            )
+            .with_location(area.loc),
+        )
+    }
 
-        // Kept only as a fallback for renderers without the OpenMorph shader.
-        if genie {
-            let Some((edge, _delta)) = super::nearest_outer_edge(window, center) else {
-                return None;
-            };
-            let mut area = window.merge(icon);
-            let pad = Point::from((
-                buffer_offset
-                    .x
-                    .abs()
-                    .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
-                    / self.geo_size.w
-                    * area.size.w,
-                buffer_offset
-                    .y
-                    .abs()
-                    .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
-                    / self.geo_size.h
-                    * area.size.h,
-            ));
-            area.loc -= pad;
-            area.size.w += 2. * pad.x;
-            area.size.h += 2. * pad.y;
-            let area = area
-                .to_physical_precise_up::<f64, i32>(scale.x)
-                .to_f64()
-                .to_logical(scale.x);
-            let t = ((1. - p) / 0.06).clamp(0., 1.);
-            let alpha = (t * t * (3. - 2. * t)) as f32;
-            return Some(
-                ShaderRenderElement::new(
-                    ProgramType::Genie,
-                    area.size,
-                    None,
-                    scale.x as f32,
-                    alpha,
-                    Rc::new([
-                        Uniform::new("window_rect", uniform_rect(window)),
-                        Uniform::new("target_rect", uniform_rect(icon)),
-                        Uniform::new("texture_rect", texture_rect),
-                        Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
-                        Uniform::new("edge", edge),
-                        Uniform::new("morph", p as f32),
-                    ]),
-                    HashMap::from([(String::from("niri_tex"), texture.clone())]),
-                    Kind::Unspecified,
-                )
-                .with_location(area.loc),
-            );
-        }
+    /// Container transform in reverse: stretch the window snapshot back into an
+    /// icon-sized rect at the launch origin.
+    fn render_morph_origin(
+        &self,
+        window: Rectangle<f64, Logical>,
+        scale: Scale<f64>,
+        buffer: &TextureBuffer<GlesTexture>,
+        buffer_offset: Point<f64, Logical>,
+        progress: f64,
+    ) -> Option<ShaderRenderElement> {
+        let origin = self.open_origin?;
+        let p = progress.clamp(0., 1.);
+        let icon_size = self.icon_size;
+        let icon = Rectangle::new(
+            Point::from((origin.x - icon_size / 2., origin.y - icon_size / 2.)),
+            Size::from((icon_size, icon_size)),
+        );
 
-        None
+        let texture = buffer.texture();
+        let texture_size = buffer.logical_size();
+        let texture_rect = [
+            (buffer_offset.x / self.geo_size.w) as f32,
+            (buffer_offset.y / self.geo_size.h) as f32,
+            (texture_size.w / self.geo_size.w) as f32,
+            (texture_size.h / self.geo_size.h) as f32,
+        ];
+        let uniform_rect = |r: Rectangle<f64, Logical>| {
+            [
+                r.loc.x as f32,
+                r.loc.y as f32,
+                r.size.w as f32,
+                r.size.h as f32,
+            ]
+        };
+
+        // Closing uses the symmetric forward AOSP morph from window -> icon,
+        // matching opening's curve, timing, corner radius, and fade.
+        let current = super::open_morph::morph_rect_with_bounce(window, icon, p, 1.0);
+        let mut area = window.merge(icon).merge(current);
+        let pad = Point::from((
+            buffer_offset
+                .x
+                .abs()
+                .max((buffer_offset.x + texture_size.w - self.geo_size.w).abs())
+                / self.geo_size.w
+                * area.size.w,
+            buffer_offset
+                .y
+                .abs()
+                .max((buffer_offset.y + texture_size.h - self.geo_size.h).abs())
+                / self.geo_size.h
+                * area.size.h,
+        ));
+        area.loc -= pad;
+        area.size.w += 2. * pad.x;
+        area.size.h += 2. * pad.y;
+        let area = area
+            .to_physical_precise_up::<f64, i32>(scale.x)
+            .to_f64()
+            .to_logical(scale.x);
+        let alpha = ((1. - p) / 0.08).clamp(0., 1.) as f32;
+        let corner_radius = super::open_morph::closing_corner_radius(p);
+        Some(
+            ShaderRenderElement::new(
+                ProgramType::OpenMorph,
+                area.size,
+                None,
+                scale.x as f32,
+                alpha,
+                Rc::new([
+                    Uniform::new("window_rect", uniform_rect(window)),
+                    Uniform::new("current_rect", uniform_rect(current)),
+                    Uniform::new("texture_rect", texture_rect),
+                    Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
+                    Uniform::new("corner_radius", corner_radius),
+                ]),
+                HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                Kind::Unspecified,
+            )
+            .with_location(area.loc),
+        )
     }
 }

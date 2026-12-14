@@ -127,6 +127,8 @@ impl SeatHandler for State {
         // text-input focus internally. Report the loss here so shells never keep edit focus
         // active after a window switch, lock, or focus loss.
         self.niri.set_text_input_active(false);
+        // A tap that started in the old focus must not count as a retap in the new one.
+        self.niri.text_input_retap.cancel_touch();
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: keyboard::LedState) {
