@@ -67,6 +67,7 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::{self, WlSubsurface};
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
 use crate::utils::id::IdCounter;
@@ -171,18 +172,44 @@ pub struct LayerSurface {
 #[derive(Debug, Default)]
 pub struct Seat {
     pub keyboard: Option<Keyboard>,
+    pub touch: Option<Touch>,
 }
 
 #[derive(Debug)]
 pub struct Surface {
     pub keyboard_events_received: Vec<KeyboardEvent>,
     pub keyboard_events_looked_at: usize,
+    pub touch_events_received: Vec<TouchEvent>,
+    pub touch_events_looked_at: usize,
 }
 
 #[derive(Debug)]
 pub struct Keyboard {
     pub proxy: WlKeyboard,
     pub surface: Option<WlSurface>,
+}
+
+#[derive(Debug)]
+pub struct Touch {
+    pub proxy: WlTouch,
+    pub surface: Option<WlSurface>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TouchEvent {
+    Down {
+        id: i32,
+        position: (f64, f64),
+    },
+    Motion {
+        id: i32,
+        position: (f64, f64),
+    },
+    Up {
+        id: i32,
+    },
+    Cancel,
+    Frame,
 }
 
 #[derive(Debug)]
@@ -600,6 +627,8 @@ impl State {
             Surface {
                 keyboard_events_received: Vec::new(),
                 keyboard_events_looked_at: 0,
+                touch_events_received: Vec::new(),
+                touch_events_looked_at: 0,
             },
         );
         surface
@@ -1030,6 +1059,20 @@ impl Dispatch<WlSeat, ()> for State {
                         keyboard.proxy.release();
                     }
                 }
+
+                if capabilities.contains(wl_seat::Capability::Touch) {
+                    if data.touch.is_none() {
+                        let touch = Touch {
+                            proxy: seat.get_touch(qh, seat.clone()),
+                            surface: None,
+                        };
+                        data.touch = Some(touch);
+                    }
+                } else {
+                    if let Some(touch) = data.touch.take() {
+                        touch.proxy.release();
+                    }
+                }
             }
             wl_seat::Event::Name { .. } => (),
             _ => unreachable!(),
@@ -1103,6 +1146,68 @@ impl Dispatch<WlKeyboard, WlSeat> for State {
                 surface.keyboard_events_received.push(event);
             }
             wl_keyboard::Event::RepeatInfo { .. } => (),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<WlTouch, WlSeat> for State {
+    fn event(
+        state: &mut Self,
+        _touch: &WlTouch,
+        event: <WlTouch as wayland_client::Proxy>::Event,
+        seat: &WlSeat,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let seat = state.seats.get_mut(seat).unwrap();
+        let touch = seat.touch.as_mut().unwrap();
+
+        match event {
+            wl_touch::Event::Down {
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                touch.surface = Some(surface.clone());
+                let event = TouchEvent::Down {
+                    id,
+                    position: (x, y),
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(event);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let surface = touch.surface.clone().unwrap();
+                let event = TouchEvent::Motion {
+                    id,
+                    position: (x, y),
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(event);
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let surface = touch.surface.clone().unwrap();
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Up { id });
+            }
+            wl_touch::Event::Cancel => {
+                // wl_touch.cancel applies to every active point and ends the
+                // sequence for this client, so it does not name a surface.
+                let surface = touch.surface.take().unwrap();
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Cancel);
+            }
+            wl_touch::Event::Frame => {
+                let Some(surface) = touch.surface.clone() else {
+                    return;
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Frame);
+            }
+            wl_touch::Event::Shape { .. } | wl_touch::Event::Orientation { .. } => (),
             _ => unreachable!(),
         }
     }
