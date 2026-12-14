@@ -9,7 +9,7 @@ use niri_config::{Config, OutputName};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::egl::EGLDevice;
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{InputEvent, InputTime};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{Color32F, DebugFlags, ImportDma, ImportEgl, Renderer};
@@ -160,7 +160,22 @@ impl Winit {
                     // but not for size-only changes. Even if this is the second call, it's fine.
                     state.niri.output_resized(&output);
                 }
-                WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Input(event) => {
+                    // Winit has no TouchFrame events. A client must see the press before
+                    // the release, even for a perfectly stationary tap.
+                    let touch_frame = matches!(
+                        event,
+                        InputEvent::TouchDown { .. }
+                            | InputEvent::TouchMotion { .. }
+                            | InputEvent::TouchUp { .. }
+                    );
+                    state.process_input_event(event);
+                    if touch_frame {
+                        if let Some(touch) = state.niri.seat.get_touch() {
+                            touch.frame(state);
+                        }
+                    }
+                }
                 WinitEvent::Focus(false) => {
                     // Lost focus. Reset key pressed (like alt or windows key)
                     state.release_held_inputs(InputTime::now());

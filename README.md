@@ -73,7 +73,7 @@ Here are some points you may have questions about:
 - **Floating windows**: yes, starting from niri 25.01.
 - **Input devices**: niri supports tablets, touchpads, and touchscreens.
 You can map the tablet to a specific monitor, or use [OpenTabletDriver].
-We have touchpad gestures, but no touchscreen gestures yet.
+This fork also handles touchscreen gestures. A wake confirmation on an already active display no longer interrupts a tap or drag. Nested sessions deliver touch presses and releases in separate frames.
 - **Wlr protocols**: yes, we have most of the important ones like layer-shell, gamma-control, screencopy.
 You can check on [wayland.app](https://wayland.app) at the bottom of each protocol's page.
 - **Performance**: while I run niri on beefy machines, I try to stay conscious of performance.
