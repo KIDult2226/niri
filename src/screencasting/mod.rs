@@ -412,7 +412,9 @@ impl State {
                         };
 
                         let (size, refresh) = cast_params_for_output(output);
-                        (CastTarget::output(output), size, refresh, false)
+                        // Offer BGRA alongside BGRx so portal consumers that only accept
+                        // alpha-capable formats (e.g. Tencent Meeting) can negotiate a stream.
+                        (CastTarget::output(output), size, refresh, true)
                     }
                     StreamTargetId::Window { id }
                         if id == self.niri.casting.dynamic_cast_id_for_portal.get() =>
