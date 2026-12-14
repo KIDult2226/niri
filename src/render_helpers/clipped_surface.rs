@@ -108,6 +108,32 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
         Shaders::get(renderer).clipped_surface.as_ref()
     }
 
+    /// The program and uniforms for one draw of this element.
+    ///
+    /// Where `niri_blend` is the numeric identity for this content in this frame, the
+    /// specialization without that stage is used, skipping a measured per-fragment cost; the
+    /// stored full program remains the fallback if the specialization failed to compile.
+    fn draw_program(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+    ) -> (GlesTexProgram, Vec<Uniform<'static>>) {
+        let hdr_frame = FrameBlendState::is_hdr_frame(frame);
+        let identity = if self.content.blend_is_identity(hdr_frame) {
+            Shaders::get_from_frame(frame)
+                .clipped_surface_identity
+                .clone()
+        } else {
+            None
+        };
+
+        let mut uniforms = self.compute_uniforms();
+        let Some(program) = identity else {
+            uniforms.extend(FrameBlendState::uniforms_for_content(frame, self.content));
+            return (self.program.clone(), uniforms);
+        };
+        (program, uniforms)
+    }
+
     pub fn will_clip(
         elem: &WaylandSurfaceRenderElement<R>,
         scale: Scale<f64>,
@@ -243,10 +269,9 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        let mut uniforms = self.compute_uniforms();
-        uniforms.extend(FrameBlendState::uniforms_for_content(frame, self.content));
+        let (program, uniforms) = self.draw_program(frame);
         let saved = frame.take_tex_program_override();
-        frame.override_default_tex_program(self.program.clone(), uniforms);
+        frame.override_default_tex_program(program, uniforms);
         let res = RenderElement::<GlesRenderer>::draw(
             &self.inner,
             frame,
@@ -280,13 +305,9 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         cache: Option<&UserDataMap>,
     ) -> Result<(), TtyRendererError<'render>> {
         let gles_frame = frame.as_gles_frame();
-        let mut uniforms = self.compute_uniforms();
-        uniforms.extend(FrameBlendState::uniforms_for_content(
-            gles_frame,
-            self.content,
-        ));
+        let (program, uniforms) = self.draw_program(gles_frame);
         let saved = gles_frame.take_tex_program_override();
-        gles_frame.override_default_tex_program(self.program.clone(), uniforms);
+        gles_frame.override_default_tex_program(program, uniforms);
         let res = RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
         frame.as_gles_frame().set_tex_program_override(saved);
         res

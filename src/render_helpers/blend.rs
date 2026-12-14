@@ -154,6 +154,22 @@ impl ContentColor {
             ContentColor::Sdr
         }
     }
+
+    /// Whether `niri_blend` returns this content's color unchanged in a frame of the given
+    /// blend space, so a shader can drop the stage without changing pixels.
+    ///
+    /// Mirrors `uniforms_for_content` feeding `niri_blend`'s early returns in `hdr.frag`:
+    /// SDR content on an SDR frame (the `niri_hdr_pq`/`niri_linear`/`niri_hdr_to_sdr` inputs
+    /// are all zero), and content already encoded in the frame blend space on an HDR frame
+    /// (PQ on HDR). SDR content on HDR frames is encoded, and extended-linear content is
+    /// transformed in both blend spaces, so neither is ever an identity.
+    pub fn blend_is_identity(self, hdr_frame: bool) -> bool {
+        if hdr_frame {
+            self == ContentColor::HdrPq
+        } else {
+            self == ContentColor::Sdr
+        }
+    }
 }
 
 /// The blend state of the frame currently being rendered, stored in the renderer's EGL user
@@ -670,6 +686,27 @@ mod tests {
             ContentColor::from_description(Some(ImageDescription::WINDOWS_BT2100)),
             ContentColor::HdrPq
         );
+    }
+
+    #[test]
+    fn blend_identity_covers_only_passthrough_draws() {
+        let linear = ContentColor::Linear {
+            bt2020: false,
+            max_lum: 80,
+            ref_lum: 203,
+        };
+
+        // SDR frame: plain SDR content is a passthrough; HDR PQ content must still be tone
+        // mapped back to SDR, and extended-linear content must still be encoded.
+        assert!(ContentColor::Sdr.blend_is_identity(false));
+        assert!(!ContentColor::HdrPq.blend_is_identity(false));
+        assert!(!linear.blend_is_identity(false));
+
+        // HDR frame: PQ content already lives in the blend space; SDR content must still be
+        // encoded into it.
+        assert!(!ContentColor::Sdr.blend_is_identity(true));
+        assert!(ContentColor::HdrPq.blend_is_identity(true));
+        assert!(!linear.blend_is_identity(true));
     }
 
     /// Reference implementation of the HDR->SDR shoulder in `shaders/hdr.frag`

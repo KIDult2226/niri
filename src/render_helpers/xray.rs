@@ -339,12 +339,30 @@ impl RenderElement<GlesRenderer> for XrayElement {
             damage
         };
 
-        let uniforms = self.program.is_some().then(|| {
-            let mut uniforms = self.compute_uniforms().to_vec();
-            uniforms.extend(FrameBlendState::uniforms(frame));
-            uniforms
-        });
-        let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
+        // Unlike the framebuffer, the backdrop is SDR and needs encoding on HDR frames.
+        let base;
+        let converted;
+        let (program, uniforms): (_, &[_]) = if let Some(full) = &self.program {
+            base = self.compute_uniforms();
+            let identity = if FrameBlendState::is_hdr_frame(frame) {
+                None
+            } else {
+                Shaders::get_from_frame(frame)
+                    .postprocess_and_clip_identity
+                    .clone()
+            };
+            if let Some(program) = identity {
+                (Some(program), &base)
+            } else {
+                converted = base
+                    .into_iter()
+                    .chain(FrameBlendState::uniforms(frame))
+                    .collect::<Vec<_>>();
+                (Some(full.clone()), &converted)
+            }
+        } else {
+            (None, &[])
+        };
 
         frame.render_texture_from_to(
             &texture,
@@ -355,7 +373,7 @@ impl RenderElement<GlesRenderer> for XrayElement {
             &[],
             Transform::Normal,
             1.,
-            self.program.as_ref(),
+            program.as_ref(),
             uniforms,
         )
     }

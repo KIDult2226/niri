@@ -16,7 +16,14 @@ pub struct Shaders {
     pub border: Option<ShaderProgram>,
     pub shadow: Option<ShaderProgram>,
     pub clipped_surface: Option<GlesTexProgram>,
+    /// `clipped_surface` with the `niri_blend` stage replaced by the identity. Same pixels
+    /// wherever the frame blend state makes that stage a numeric no-op; picked per draw.
+    pub clipped_surface_identity: Option<GlesTexProgram>,
     pub postprocess_and_clip: Option<GlesTexProgram>,
+    /// `postprocess_and_clip` with the `niri_blend` stage replaced by the identity, for draws
+    /// whose content is already in the frame blend space or plain SDR content on an SDR
+    /// frame, i.e. where every blend input is zero.
+    pub postprocess_and_clip_identity: Option<GlesTexProgram>,
     pub resize: Option<ShaderProgram>,
     pub genie: Option<ShaderProgram>,
     pub open_morph: Option<ShaderProgram>,
@@ -137,19 +144,16 @@ impl Shaders {
         })
         .ok();
 
-        let mut clipped_surface_uniforms = vec![
+        // Both clipped shaders share the same prefix. The passthrough variants need
+        // only the suffix: no colorspace conversion or gamma ramp uniforms.
+        let mut clip_uniforms = texture_hdr_uniforms;
+        let blend_count = clip_uniforms.len();
+        clip_uniforms.extend([
             UniformName::new("niri_scale", UniformType::_1f),
             UniformName::new("geo_size", UniformType::_2f),
             UniformName::new("corner_radius", UniformType::_4f),
             UniformName::new("input_to_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_hdr_pq", UniformType::_1f),
-            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-            UniformName::new("niri_linear", UniformType::_1f),
-            UniformName::new("niri_linear_scale", UniformType::_1f),
-            UniformName::new("niri_linear_to_ref", UniformType::_1f),
-            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-        ];
-        clipped_surface_uniforms.extend(gamma_uniform_names());
+        ]);
         let clipped_surface = renderer
             .compile_custom_texture_shader(
                 concat!(
@@ -158,29 +162,34 @@ impl Shaders {
                     include_str!("hdr.frag"),
                     "\nvec4 postprocess(vec4 color) { return color; }",
                 ),
-                &clipped_surface_uniforms,
+                &clip_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling clipped surface shader: {err:?}");
             })
             .ok();
 
-        let mut postprocess_uniforms = vec![
-            UniformName::new("niri_scale", UniformType::_1f),
-            UniformName::new("geo_size", UniformType::_2f),
-            UniformName::new("corner_radius", UniformType::_4f),
-            UniformName::new("input_to_geo", UniformType::Matrix3x3),
+        // A runtime branch inside niri_blend still costs GPU time on Adreno.
+        let clipped_surface_identity = renderer
+            .compile_custom_texture_shader(
+                concat!(
+                    include_str!("clipped_surface.frag"),
+                    include_str!("rounding_alpha.frag"),
+                    "\nvec4 postprocess(vec4 color) { return color; }",
+                    "\nvec4 niri_blend(vec4 color) { return color; }",
+                ),
+                &clip_uniforms[blend_count..],
+            )
+            .map_err(|err| {
+                warn!("error compiling identity-blend clipped surface shader: {err:?}");
+            })
+            .ok();
+
+        clip_uniforms.extend([
             UniformName::new("noise", UniformType::_1f),
             UniformName::new("saturation", UniformType::_1f),
             UniformName::new("bg_color", UniformType::_4f),
-            UniformName::new("niri_hdr_pq", UniformType::_1f),
-            UniformName::new("niri_ref_lum_scale", UniformType::_1f),
-            UniformName::new("niri_linear", UniformType::_1f),
-            UniformName::new("niri_linear_scale", UniformType::_1f),
-            UniformName::new("niri_linear_to_ref", UniformType::_1f),
-            UniformName::new("niri_hdr_to_sdr", UniformType::_1f),
-        ];
-        postprocess_uniforms.extend(gamma_uniform_names());
+        ]);
         let postprocess_and_clip = renderer
             .compile_custom_texture_shader(
                 concat!(
@@ -189,10 +198,26 @@ impl Shaders {
                     include_str!("postprocess.frag"),
                     include_str!("hdr.frag"),
                 ),
-                &postprocess_uniforms,
+                &clip_uniforms,
             )
             .map_err(|err| {
                 warn!("error compiling postprocess_and_clip shader: {err:?}");
+            })
+            .ok();
+
+        // This also covers effects sampling the framebuffer in its own blend space.
+        let postprocess_and_clip_identity = renderer
+            .compile_custom_texture_shader(
+                concat!(
+                    include_str!("clipped_surface.frag"),
+                    include_str!("rounding_alpha.frag"),
+                    include_str!("postprocess.frag"),
+                    "\nvec4 niri_blend(vec4 color) { return color; }",
+                ),
+                &clip_uniforms[blend_count..],
+            )
+            .map_err(|err| {
+                warn!("error compiling identity-blend postprocess_and_clip shader: {err:?}");
             })
             .ok();
 
@@ -279,7 +304,9 @@ impl Shaders {
             border,
             shadow,
             clipped_surface,
+            clipped_surface_identity,
             postprocess_and_clip,
+            postprocess_and_clip_identity,
             resize,
             genie,
             open_morph,
