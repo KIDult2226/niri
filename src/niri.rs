@@ -266,7 +266,17 @@ pub struct Niri {
     /// Last pointer or touch press, used to anchor window-open animations.
     pub last_pointer_press: Cell<Option<(Point<f64, Logical>, Instant)>>,
 
-    /// PIDs whose first toplevel was already handed to the shell placeholder.
+    /// Directory the shell drops launch hints into.
+    ///
+    /// `XDG_RUNTIME_DIR/niri/launch-hints` in a real session; tests point it at
+    /// a temporary directory so they never read or consume the user's hints.
+    pub launch_hint_dir: Option<std::path::PathBuf>,
+
+    /// PIDs whose launch environment was already spent by a toplevel.
+    ///
+    /// The client process keeps the launch environment for its whole life, so
+    /// this keeps a second window of the same process from being morphed out of
+    /// the same click. A toplevel destroyed before mapping releases its pid.
     pub consumed_placeholder_pids: std::collections::HashSet<u32>,
 
     /// Whether the at-startup=true window rules are active.
@@ -3121,6 +3131,12 @@ fn reset_damage_tracker_if_changed(
     }
 }
 
+/// The shell's launch hint directory, `$XDG_RUNTIME_DIR/niri/launch-hints`.
+fn default_launch_hint_dir() -> Option<std::path::PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    Some(std::path::PathBuf::from(runtime).join("niri/launch-hints"))
+}
+
 impl Niri {
     /// Replace `owner`'s dock edge hot zones. Zones live as long as the IPC connection.
     pub fn set_dock_edge_zones(
@@ -3722,6 +3738,9 @@ impl Niri {
             is_session_instance,
             start_time: Instant::now(),
             last_pointer_press: Cell::new(None),
+            // Tests set this explicitly; reading the session's hint directory
+            // from a test process would consume the user's real launch hints.
+            launch_hint_dir: (!cfg!(test)).then(default_launch_hint_dir).flatten(),
             consumed_placeholder_pids: std::collections::HashSet::new(),
             is_at_startup: true,
             clock: animation_clock,

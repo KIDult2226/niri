@@ -22,7 +22,8 @@ use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::utils::{is_mapped, send_scale_transform};
+use crate::handlers::xdg_shell::normalize_launch_app_id;
+use crate::utils::{is_mapped, send_scale_transform, with_toplevel_role};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
@@ -86,11 +87,31 @@ impl CompositorHandler for State {
                         activation_token_data,
                         wants_minimized,
                         placeholder_launch,
+                        placeholder_pid: _,
+                        launch_hint_deferred,
                     } = entry.remove();
 
                     window.on_commit();
 
                     let toplevel = window.toplevel().expect("no X11 support");
+
+                    // The app_id may only arrive in the commit that maps the
+                    // window. Claim the hint again with it — origin only, exact
+                    // app — so a slow launch still folds out of its icon. A
+                    // window that already had its app_id at the initial
+                    // configure keeps that answer, so a hint of a later launch
+                    // of the same app is never stolen.
+                    let placeholder_launch = if launch_hint_deferred {
+                        placeholder_launch.or_else(|| {
+                            let app_id = with_toplevel_role(toplevel, |role| {
+                                normalize_launch_app_id(role.app_id.as_deref().unwrap_or(""))
+                            });
+                            self.take_launch_hint(&app_id, true)
+                        })
+                    } else {
+                        placeholder_launch
+                    };
+
                     // A dialog created by a hidden parent must not appear on its own or steal
                     // focus. It remains independently restorable through the normal window ID.
                     let wants_minimized = wants_minimized
