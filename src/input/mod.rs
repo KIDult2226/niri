@@ -6040,10 +6040,20 @@ impl State {
             self.niri.queue_redraw(&output);
         }
 
-        let under = self.niri.contents_under(pos);
+        // Touch focus is fixed at down. Only DnD needs to hit-test the drop target on motion.
+        let is_dnd_grab = handle
+            .with_grab(|_, grab| Self::is_dnd_grab(grab.as_any()))
+            .unwrap_or(false);
+
+        let focus = if is_dnd_grab {
+            self.niri.contents_under(pos).surface
+        } else {
+            None
+        };
+
         handle.motion(
             self,
-            under.surface,
+            focus,
             &TouchMotionEvent {
                 slot,
                 location: pos,
@@ -6052,9 +6062,6 @@ impl State {
         );
 
         // Inform the layout of an ongoing DnD operation.
-        let is_dnd_grab = handle
-            .with_grab(|_, grab| Self::is_dnd_grab(grab.as_any()))
-            .unwrap_or(false);
         if is_dnd_grab {
             if let Some((output, pos_within_output)) = self.niri.output_under(pos) {
                 let output = output.clone();
