@@ -265,6 +265,10 @@ fn touch_move_publishes_layout_before_single_end() {
     touch.frame(f.niri_state());
     assert!(f.niri().layout.interactive_move_is_moving());
 
+    // A shell wake confirmation during the grab must not turn this drop into a cancel.
+    f.niri_state()
+        .do_action(niri_config::Action::PowerOnMonitors, false, InputTime::now());
+
     touch.up(
         f.niri_state(),
         &touch::UpEvent {

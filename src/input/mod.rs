@@ -1007,6 +1007,12 @@ impl State {
             return;
         }
 
+        // The shell can confirm monitor power in response to the very touch
+        // that woke it. A redundant wake must not cancel that contact.
+        if matches!(action, Action::PowerOnMonitors) && self.niri.monitors_active {
+            return;
+        }
+
         if let Some(touch) = self.niri.seat.get_touch() {
             touch.cancel(self);
         }
