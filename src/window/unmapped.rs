@@ -30,6 +30,17 @@ pub struct Unmapped {
     pub wants_minimized: bool,
     /// Set when the launcher is showing a placeholder for this window.
     pub placeholder_launch: Option<PlaceholderLaunch>,
+    /// Client PID whose launch environment this toplevel spent, if any.
+    ///
+    /// The launch environment of the app process is good for one window. If
+    /// this toplevel is destroyed before its first buffer, the pid is released
+    /// again so the app's real window can still use it.
+    pub placeholder_pid: Option<u32>,
+    /// The toplevel had no app_id when its initial configure was sent.
+    ///
+    /// Its launch hint claim is deferred to the first frame, when the app_id
+    /// committed with it is known.
+    pub launch_hint_deferred: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -107,6 +118,8 @@ impl Unmapped {
             activation_token_data: None,
             wants_minimized: false,
             placeholder_launch: None,
+            placeholder_pid: None,
+            launch_hint_deferred: false,
         }
     }
 

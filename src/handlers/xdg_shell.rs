@@ -58,9 +58,12 @@ impl XdgShellHandler for State {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface().clone();
-        let placeholder_launch = self.read_placeholder_launch(&wl_surface);
+        let launch = self.read_placeholder_launch(&wl_surface);
         let mut unmapped = Unmapped::new(Window::new_wayland_window(surface));
-        unmapped.placeholder_launch = placeholder_launch;
+        if let Some((placeholder, pid)) = launch {
+            unmapped.placeholder_launch = Some(placeholder);
+            unmapped.placeholder_pid = Some(pid);
+        }
         let existing = self.niri.unmapped_windows.insert(wl_surface, unmapped);
         assert!(existing.is_none());
     }
@@ -914,13 +917,15 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        if self
-            .niri
-            .unmapped_windows
-            .remove(surface.wl_surface())
-            .is_some()
-        {
+        if let Some(unmapped) = self.niri.unmapped_windows.remove(surface.wl_surface()) {
             // An unmapped toplevel got destroyed.
+            //
+            // If it had already spent its process's launch environment, give it
+            // back: the launch may still map the app's real window, and a click
+            // that never produced a window must not go to another one.
+            if let Some(pid) = unmapped.placeholder_pid {
+                self.niri.consumed_placeholder_pids.remove(&pid);
+            }
             return;
         }
 
@@ -1135,20 +1140,80 @@ struct LaunchHintFile {
     created: u64,
 }
 
-fn normalize_launch_app_id(id: &str) -> String {
+pub(crate) fn normalize_launch_app_id(id: &str) -> String {
     id.trim()
         .strip_suffix(".desktop")
         .unwrap_or(id.trim())
         .to_ascii_lowercase()
 }
 
-fn launch_hint_dir() -> Option<std::path::PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    Some(std::path::PathBuf::from(runtime).join("niri/launch-hints"))
+/// Maximum age of a launch hint, in milliseconds.
+///
+/// A cold start can take many seconds between the click and the first initial
+/// configure, so the hint has to outlive the click; hints of launches that never
+/// produced a window must not linger for later windows of the same app either.
+const LAUNCH_HINT_MAX_AGE_MS: u64 = 30_000;
+
+fn is_app_id_separator(byte: u8) -> bool {
+    !byte.is_ascii_alphanumeric()
 }
 
-/// Index of the hint that belongs to the window that just requested its initial
-/// configure.
+/// Whether `needle` appears in `haystack` as a whole app-id segment.
+///
+/// Reverse-DNS ids prefix the executable name (`org.gnome.Nautilus` for
+/// `nautilus`), so either side may contain the other — but only between
+/// separators. A plain substring test would let `code` claim `vscode`.
+fn contains_app_id_segment(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    (0..=haystack.len() - needle.len()).any(|index| {
+        haystack[index..].starts_with(needle)
+            && index
+                .checked_sub(1)
+                .map(|i| haystack[i])
+                .is_none_or(is_app_id_separator)
+            && haystack
+                .get(index + needle.len())
+                .copied()
+                .is_none_or(is_app_id_separator)
+    })
+}
+
+/// Matches two normalized app ids, tolerating the spellings a desktop entry and
+/// a Wayland `app_id` use for the same app.
+fn launch_app_ids_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || contains_app_id_segment(a, b) || contains_app_id_segment(b, a)
+}
+
+fn hint_matches_app_id(hint: &LaunchHintFile, app_id: &str) -> bool {
+    if app_id.is_empty() {
+        return false;
+    }
+    let hint_id = normalize_launch_app_id(&hint.app_id);
+    launch_app_ids_match(&hint_id, app_id)
+        || hint
+            .aliases
+            .iter()
+            .any(|alias| launch_app_ids_match(&normalize_launch_app_id(alias), app_id))
+}
+
+/// Index of the hint that belongs to the window that just asked for a launch
+/// origin.
+///
+/// Only an app_id or alias match may claim a hint. Every other toplevel that
+/// opens while a hint is fresh (background dialogs, portals, unrelated apps)
+/// must not spend it, and there is no safe way to recognize an app_id-less
+/// client as the launch target: a process started around the same time is not
+/// the same thing as the process the shell spawned. Such a window can still use
+/// the launch environment of its own process, and its app_id may arrive before
+/// the first frame, where [`State::take_launch_hint`] is retried once with
+/// `origin_only`.
 ///
 /// Several launches of the same app can leave hints behind: a drawer launch
 /// whose window never mapped keeps its shell-placeholder hint for up to 30 s,
@@ -1158,44 +1223,29 @@ fn launch_hint_dir() -> Option<std::path::PathBuf> {
 /// otherwise the Dock click is turned into a shell placeholder card and the
 /// launch animation never runs.
 ///
-/// The app_id-less fallback (a window that has not committed an app_id yet)
-/// only runs when the caller allows it and nothing matched.
+/// `origin_only` skips shell-placeholder hints: a card claimed after the first
+/// frame cannot be revealed by its own surface anymore, so the window must not
+/// be held for it.
 fn select_launch_hint(
     candidates: &[(std::path::PathBuf, LaunchHintFile)],
     app_id: &str,
-    allow_fallback: bool,
+    origin_only: bool,
 ) -> Option<usize> {
-    let mut newest_match: Option<usize> = None;
-    let mut newest_fallback: Option<usize> = None;
+    let mut newest: Option<usize> = None;
 
     for (index, (_, hint)) in candidates.iter().enumerate() {
-        let hint_id = normalize_launch_app_id(&hint.app_id);
-        let hint_matches = |candidate: &str| {
-            let c = normalize_launch_app_id(candidate);
-            c == app_id
-                || (!c.is_empty()
-                    && !app_id.is_empty()
-                    && (c.contains(app_id) || app_id.contains(&c)))
-        };
-
-        if hint_matches(&hint_id) || hint.aliases.iter().any(|a| hint_matches(a)) {
-            if newest_match
-                .is_none_or(|current: usize| hint.created > candidates[current].1.created)
-            {
-                newest_match = Some(index);
-            }
+        if origin_only && hint.shell_placeholder {
             continue;
         }
-
-        if allow_fallback
-            && newest_fallback
-                .is_none_or(|current: usize| hint.created > candidates[current].1.created)
-        {
-            newest_fallback = Some(index);
+        if !hint_matches_app_id(hint, app_id) {
+            continue;
+        }
+        if newest.is_none_or(|current: usize| hint.created > candidates[current].1.created) {
+            newest = Some(index);
         }
     }
 
-    newest_match.or(newest_fallback)
+    newest
 }
 
 fn parse_placeholder_env(env: &[u8]) -> Option<PlaceholderLaunch> {
@@ -1271,7 +1321,7 @@ fn placeholder_env_for_pid(mut pid: u32) -> Option<PlaceholderLaunch> {
 }
 
 impl State {
-    fn read_placeholder_launch(&mut self, surface: &WlSurface) -> Option<PlaceholderLaunch> {
+    fn read_placeholder_launch(&mut self, surface: &WlSurface) -> Option<(PlaceholderLaunch, u32)> {
         let credentials = get_credentials_for_surface(surface)?;
         let pid = u32::try_from(credentials.pid).ok()?;
 
@@ -1287,6 +1337,10 @@ impl State {
         }
 
         let mut hint = placeholder_env_for_pid(pid)?;
+        // Spend the launch environment here rather than at the first frame: a
+        // second toplevel of the same process must not animate from the same
+        // click while the first one is still unmapped. If the first toplevel is
+        // destroyed without mapping, `toplevel_destroyed` gives it back.
         self.niri.consumed_placeholder_pids.insert(pid);
 
         if hint.origin.is_none() {
@@ -1294,28 +1348,37 @@ impl State {
                 (time.elapsed() < std::time::Duration::from_secs(5)).then_some(pos)
             });
         }
-        Some(hint)
+        Some((hint, pid))
     }
 
-    fn take_launch_hint(&self, toplevel: &ToplevelSurface) -> Option<PlaceholderLaunch> {
-        let dir = launch_hint_dir()?;
-        let _ = std::fs::create_dir_all(&dir);
-        let app_id = with_toplevel_role(toplevel, |role| {
-            normalize_launch_app_id(role.app_id.as_deref().unwrap_or(""))
-        });
+    /// Claims the launch hint of `toplevel`'s app, if one is waiting.
+    ///
+    /// The shell writes one hint per launch. niri reads it at the first initial
+    /// configure, when the app_id is already known for well-behaved clients, and
+    /// retries at the first frame (`origin_only`) for an app_id that arrived
+    /// late, so a slow launch still folds out of its icon.
+    pub(crate) fn take_launch_hint(
+        &self,
+        app_id: &str,
+        origin_only: bool,
+    ) -> Option<PlaceholderLaunch> {
+        let dir = self.niri.launch_hint_dir.as_ref()?;
+
+        // Without an app_id the toplevel cannot be told apart from any other
+        // window that opens while a hint is fresh, so it never takes one. Its
+        // process environment can still carry the launch of the shell that
+        // spawned it, and its app_id may still arrive before the first frame.
+        if app_id.is_empty() {
+            return None;
+        }
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_millis() as u64;
 
-        // Only allow the newest-fresh-hint fallback when the window itself has
-        // no app_id yet. Otherwise a background popup or an unrelated window
-        // could steal a launch hint from the app that was actually clicked.
-        let allow_fallback = app_id.is_empty();
-
         let mut candidates = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             return None;
         };
         for entry in entries.flatten() {
@@ -1330,7 +1393,7 @@ impl State {
                 let _ = std::fs::remove_file(&path);
                 continue;
             };
-            if now.saturating_sub(hint.created) > 30_000 {
+            if now.saturating_sub(hint.created) > LAUNCH_HINT_MAX_AGE_MS {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
@@ -1345,9 +1408,12 @@ impl State {
         // alone: an on-screen shell card still needs its own hold for the window
         // it is waiting for, and the shell withdraws its own hint when the card
         // ends. They simply expire after 30 s.
-        let chosen = select_launch_hint(&candidates, &app_id, allow_fallback)?;
+        let chosen = select_launch_hint(&candidates, app_id, origin_only)?;
         let (path, hint) = &candidates[chosen];
 
+        // The hint is one-shot: the chosen window owns this launch origin, and
+        // later windows of the app must not be morphed out of a click that was
+        // not theirs.
         let _ = std::fs::remove_file(path);
         Some(PlaceholderLaunch {
             origin: Some(Point::from((hint.origin[0], hint.origin[1]))),
@@ -1361,11 +1427,18 @@ impl State {
     pub fn send_initial_configure(&mut self, toplevel: &ToplevelSurface) {
         let _span = tracy_client::span!("State::send_initial_configure");
 
-        let launch_hint = self.take_launch_hint(toplevel);
+        let app_id = with_toplevel_role(toplevel, |role| {
+            normalize_launch_app_id(role.app_id.as_deref().unwrap_or(""))
+        });
+        let launch_hint = self.take_launch_hint(&app_id, false);
         let Some(unmapped) = self.niri.unmapped_windows.get_mut(toplevel.wl_surface()) else {
             error!("window must be present in unmapped_windows in send_initial_configure()");
             return;
         };
+        // A client that commits its app_id together with its first buffer still
+        // has a chance at its launch origin, but only for a hint of its own app
+        // and only for the origin (see `select_launch_hint`).
+        unmapped.launch_hint_deferred = app_id.is_empty();
         if let Some(hint) = launch_hint {
             unmapped.placeholder_launch = Some(hint);
         }
@@ -2024,6 +2097,12 @@ mod placeholder_tests {
             .collect()
     }
 
+    /// Selects for a window with an app_id; the caller's app_id is the only
+    /// identity niri has, so no clock or process check is involved.
+    fn select_by_app_id(c: &[(std::path::PathBuf, LaunchHintFile)], app_id: &str) -> Option<usize> {
+        select_launch_hint(c, app_id, false)
+    }
+
     #[test]
     fn newest_hint_wins_over_a_stale_drawer_placeholder() {
         // A drawer launch whose window never mapped left its shell-placeholder
@@ -2031,18 +2110,18 @@ mod placeholder_tests {
         // app. Whichever order the directory lists them in, the window belongs
         // to the Dock click, so the genie must run instead of a placeholder card.
         let stale_first = candidates(&[("kitty", 1_000, true), ("kitty", 5_000, false)]);
-        let chosen = select_launch_hint(&stale_first, "kitty", false).unwrap();
+        let chosen = select_by_app_id(&stale_first, "kitty").unwrap();
         assert_eq!(chosen, 1);
         assert!(!stale_first[chosen].1.shell_placeholder);
 
         let stale_last = candidates(&[("kitty", 5_000, false), ("kitty", 1_000, true)]);
-        let chosen = select_launch_hint(&stale_last, "kitty", false).unwrap();
+        let chosen = select_by_app_id(&stale_last, "kitty").unwrap();
         assert_eq!(chosen, 0);
         assert_eq!(stale_last[chosen].1.origin, [100., 900.]);
 
         // Ids differ only by normalization; the same rule applies.
         let mixed = candidates(&[("Kitty.desktop", 1_000, true), ("kitty", 5_000, false)]);
-        assert_eq!(select_launch_hint(&mixed, "kitty", false), Some(1));
+        assert_eq!(select_by_app_id(&mixed, "kitty"), Some(1));
     }
 
     #[test]
@@ -2051,23 +2130,34 @@ mod placeholder_tests {
         // drawer's, so its placeholder hint is the right one. Both hints stay on
         // disk, since the other launch may still be waiting for its own window.
         let c = candidates(&[("kitty", 1_000, false), ("kitty", 5_000, true)]);
-        let chosen = select_launch_hint(&c, "kitty", false).unwrap();
+        let chosen = select_by_app_id(&c, "kitty").unwrap();
         assert_eq!(chosen, 1);
         assert!(c[chosen].1.shell_placeholder);
         // The older launch is still selectable for the next window of the app.
         let rest = candidates(&[("kitty", 1_000, false)]);
-        assert_eq!(select_launch_hint(&rest, "kitty", false), Some(0));
+        assert_eq!(select_by_app_id(&rest, "kitty"), Some(0));
     }
 
     #[test]
     fn hints_for_other_apps_are_never_consumed() {
         let c = candidates(&[("firefox", 1_000, false), ("firefox", 9_000, false)]);
-        assert_eq!(select_launch_hint(&c, "kitty", false), None);
-
-        // An app_id-less window may still take the newest fresh hint, otherwise a
-        // launch from a window that has not committed its app_id gets no animation.
-        assert_eq!(select_launch_hint(&c, "", true), Some(1));
+        assert_eq!(select_by_app_id(&c, "kitty"), None);
+        // A window that has not committed an app_id cannot be told apart from
+        // any other window, so it never takes a hint at all.
         assert_eq!(select_launch_hint(&c, "", false), None);
+        assert_eq!(select_launch_hint(&c, "", true), None);
+    }
+
+    #[test]
+    fn origin_only_retry_skips_shell_placeholder_hints() {
+        // The late-app_id retry runs when the window is about to map; a card
+        // claimed that late could not be revealed by its own surface anymore.
+        let card = candidates(&[("wechat", 9_000, true)]);
+        assert_eq!(select_launch_hint(&card, "wechat", false), Some(0));
+        assert_eq!(select_launch_hint(&card, "wechat", true), None);
+
+        let origin = candidates(&[("wechat", 9_000, false)]);
+        assert_eq!(select_launch_hint(&origin, "wechat", true), Some(0));
     }
 
     #[test]
@@ -2075,6 +2165,40 @@ mod placeholder_tests {
         let mut nautilus = hint("org.gnome.Nautilus", 2_000, false);
         nautilus.aliases = vec!["nautilus".to_owned()];
         let c = vec![(std::path::PathBuf::from("/h.json"), nautilus)];
-        assert_eq!(select_launch_hint(&c, "nautilus", false), Some(0));
+        assert_eq!(select_by_app_id(&c, "nautilus"), Some(0));
+    }
+
+    #[test]
+    fn app_id_matching_requires_segment_boundaries() {
+        // A bare substring must not let an unrelated app claim the hint:
+        // `vscode` contains `code`, but those are different apps.
+        let c = candidates(&[("code", 1_000, false)]);
+        assert_eq!(select_by_app_id(&c, "vscode"), None);
+        let c = candidates(&[("vscode", 1_000, false)]);
+        assert_eq!(select_by_app_id(&c, "code"), None);
+
+        // Reverse-DNS ids name the executable as one of their segments.
+        let c = candidates(&[("org.gnome.Nautilus", 1_000, false)]);
+        assert_eq!(select_by_app_id(&c, "nautilus"), Some(0));
+        let c = candidates(&[("nautilus", 1_000, false)]);
+        assert_eq!(select_by_app_id(&c, "org.gnome.nautilus"), Some(0));
+
+        // A dash-delimited spelling of the same app still matches.
+        let c = candidates(&[("code", 1_000, false)]);
+        assert_eq!(select_by_app_id(&c, "code-url-handler"), Some(0));
+
+        // Aliases go through the same matcher.
+        let mut entry = hint("org.gnome.Software", 1_000, false);
+        entry.aliases = vec!["gnome-software".to_owned()];
+        let c = vec![(std::path::PathBuf::from("/h.json"), entry)];
+        assert_eq!(select_by_app_id(&c, "gnome-software"), Some(0));
+        // A whole segment matches even inside a reverse-DNS id, exactly like the
+        // shell's matcher; a fragment of a segment does not.
+        assert_eq!(select_by_app_id(&c, "software"), Some(0));
+        assert_eq!(select_by_app_id(&c, "soft"), None);
+
+        // A client may report a non-ASCII app_id; matching must not split one.
+        assert!(launch_app_ids_match("café", "café"));
+        assert!(!launch_app_ids_match("café", "fé"));
     }
 }
