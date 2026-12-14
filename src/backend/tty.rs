@@ -26,7 +26,7 @@ use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneE
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     Colorspace, ConnectorColorState, CtaCoordinate, DrmDevice, DrmDeviceFd, DrmEvent,
-    DrmEventMetadata, DrmEventTime, DrmNode, Eotf, HdrOutputMetadata, NodeType, VrrSupport,
+    DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, Eotf, HdrOutputMetadata, NodeType, VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
@@ -89,11 +89,8 @@ const SUPPORTED_COLOR_FORMATS_10BIT: [Fourcc; 3] =
 
 /// Opt-in SDR 10-bit scanout format (`max-bpc 10` with no `hdr` node).
 ///
-/// ARGB2101010 is the only 10-bit fourcc that both the Y900 msm/DPU primary
-/// plane advertises and Mesa can actually allocate, import and render into
-/// (QCOM_COMPRESSED and LINEAR). XRGB2101010 is advertised by the plane but is
-/// not framebuffer-complete in Mesa on this stack, and ABGR2101010 is absent
-/// from the plane list. 8-bit fallbacks are appended from SDR_COLOR_FORMATS.
+/// The msm/DPU primary plane accepts AR30, including on Mesa stacks where
+/// XR30 is advertised but can't be rendered into. Keep this opt-in narrow.
 const SDR_10BIT_COLOR_FORMAT: Fourcc = Fourcc::Argb2101010;
 
 /// Whether the output explicitly asks for 10-bit SDR scanout.
@@ -178,20 +175,27 @@ const SDR_COLOR_FORMATS: [Fourcc; 4] = [
     Fourcc::Abgr8888,
 ];
 
-const HDR_TEN_BIT_COLOR_FORMATS: [Fourcc; 4] = [
+// Prefer FP16 where both KMS and the renderer accept it, then try 10-bit.
+const HDR_COLOR_FORMATS: [Fourcc; 5] = [
+    Fourcc::Abgr16161616f,
     Fourcc::Xrgb2101010,
     Fourcc::Xbgr2101010,
     Fourcc::Argb2101010,
     Fourcc::Abgr2101010,
 ];
 
-/// 16-bit half-float HDR scanout formats, probed before the 10-bit ones.
-///
-/// The framebuffer still holds PQ-encoded values (the connector is signalled as BT.2020/PQ),
-/// so semantics are unchanged; the extra precision removes the banding that 10-bit PQ shows
-/// in dark tones and smooth gradients. Drivers that cannot scan out or render into FP16 fail
-/// the probe and fall back to 10-bit, then 8-bit.
-const HDR_FP16_COLOR_FORMATS: [Fourcc; 1] = [Fourcc::Abgr16161616f];
+/// Explicit high-depth formats to render-test, followed by the regular scanout list.
+/// The upstream list also contains AB30, so explicitly forcing 8-bit must bypass it.
+fn scanout_formats(mode: TenBitMode, eight_bit_only: bool) -> (&'static [Fourcc], &'static [Fourcc]) {
+    if eight_bit_only {
+        return (&[], &SUPPORTED_COLOR_FORMATS);
+    }
+    match mode {
+        TenBitMode::Off => (&[], &SUPPORTED_COLOR_FORMATS_10BIT),
+        TenBitMode::Sdr => (&[SDR_10BIT_COLOR_FORMAT], &SDR_COLOR_FORMATS),
+        TenBitMode::Hdr => (&HDR_COLOR_FORMATS, &SDR_COLOR_FORMATS),
+    }
+}
 
 pub struct Tty {
     config: Rc<RefCell<Config>>,
@@ -571,6 +575,36 @@ impl EdidHdrInfo {
             max_frame_avg_luminance: lum_u16(hdr.desired_content_max_frame_avg_luminance),
         }
     }
+}
+
+fn connector_color_caps(
+    device: &DrmDevice,
+    surface: &DrmSurface,
+    connector: connector::Handle,
+) -> (Option<RangeInclusive<u32>>, bool, EdidHdrInfo) {
+    let max_bpc_range = surface
+        .max_bpc_range(connector)
+        .map_err(|err| warn!("error querying max bpc range: {err:?}"))
+        .ok()
+        .flatten();
+    let supports_bt2020 = surface
+        .supported_colorspaces(connector)
+        .map_err(|err| warn!("error querying supported colorspaces: {err:?}"))
+        .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
+    let supports_hdr_metadata = surface.hdr_metadata_supported(connector).unwrap_or(false);
+    let edid = get_edid_info(device, connector)
+        .map(|info| EdidHdrInfo::from_edid(&info))
+        .unwrap_or_default();
+    debug!(
+        supports_bt2020,
+        supports_hdr_metadata,
+        edid_pq = edid.pq,
+        edid_bt2020_rgb = edid.bt2020_rgb,
+        ?max_bpc_range,
+        "connector color capabilities"
+    );
+    let supported = supports_bt2020 && supports_hdr_metadata && edid.pq;
+    (max_bpc_range, supported, edid)
 }
 
 struct GammaProps {
@@ -1222,58 +1256,37 @@ impl Tty {
                         warn!("changed connector missing from known crtcs");
                     }
 
-                    // Re-probe HDR caps: the EDID/modes may have changed (e.g. a TV finishing
-                    // its HDR handshake flips edid_pq false->true). Update the output's caps
-                    // so output_blend_description() reports PQ/BT.2020 instead of SDR.
-                    //
-                    // The scanout format stays part of the gate: the compositor keeps the
-                    // swapchain format it was created with, so a connector-only re-probe must
-                    // not advertise HDR on an output that is scanning out 8-bit.
-                    let scanout_hdr_capable = device
-                        .surfaces
-                        .get(&crtc)
-                        .is_some_and(|surface| surface.hdr_scanout_capable);
-                    if let Some((mode, _fallback)) = pick_mode(&connector, None) {
-                        if let Ok(surface) =
-                            device.drm.create_surface(crtc, mode, &[connector.handle()])
-                        {
-                            let _max_bpc_range = surface
-                                .max_bpc_range(connector.handle())
-                                .map_err(|err| warn!("error querying max bpc range: {err:?}"))
-                                .ok()
-                                .flatten();
-                            let supports_bt2020 = surface
-                                .supported_colorspaces(connector.handle())
-                                .map_err(|err| {
-                                    warn!("error querying supported colorspaces: {err:?}")
-                                })
-                                .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
-                            let supports_hdr_metadata = surface
-                                .hdr_metadata_supported(connector.handle())
-                                .unwrap_or(false);
-                            let edid_hdr = get_edid_info(&device.drm, connector.handle())
-                                .map(|info| EdidHdrInfo::from_edid(&info))
-                                .unwrap_or_default();
-                            let caps = OutputHdrCaps {
-                                supported: supports_bt2020
-                                    && supports_hdr_metadata
-                                    && edid_hdr.pq
-                                    && scanout_hdr_capable,
-                                max_luminance: edid_hdr.max_luminance,
-                                min_luminance: edid_hdr.min_luminance,
-                                max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
-                            };
-                            for output in niri.global_space.outputs() {
-                                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
-                                if tty_state.node == node && tty_state.crtc == crtc {
-                                    output
-                                        .user_data()
-                                        .get_or_insert(|| Mutex::new(caps))
-                                        .lock()
-                                        .unwrap()
-                                        .clone_from(&caps);
-                                }
-                            }
+                    // Query the live surface. Dropping a temporary DrmSurface disables its
+                    // CRTC, even if it was only used to read properties. An output without a
+                    // surface will read these properties when it connects.
+                    let Some(live) = device.surfaces.get_mut(&crtc) else {
+                        continue;
+                    };
+                    let (bpc, supported, edid) = connector_color_caps(
+                        &device.drm,
+                        live.compositor.surface(),
+                        connector.handle(),
+                    );
+                    live.max_bpc_range = bpc;
+                    live.hdr_connector_supported = supported;
+                    live.hdr_supported = supported && live.hdr_scanout_capable;
+                    live.edid_hdr = edid;
+                    live.failed_color_state = None;
+                    let caps = OutputHdrCaps {
+                        supported: live.hdr_supported,
+                        max_luminance: edid.max_luminance,
+                        min_luminance: edid.min_luminance,
+                        max_frame_avg_luminance: edid.max_frame_avg_luminance,
+                    };
+                    for output in niri.global_space.outputs() {
+                        let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+                        if tty_state.node == node && tty_state.crtc == crtc {
+                            output
+                                .user_data()
+                                .get_or_insert(|| Mutex::new(caps))
+                                .lock()
+                                .unwrap()
+                                .clone_from(&caps);
                         }
                     }
                 }
@@ -1594,37 +1607,10 @@ impl Tty {
         // Probe the connector's color/HDR capabilities: HDR signalling needs the Colorspace
         // (with BT2020_RGB) and HDR_OUTPUT_METADATA properties from the driver, plus a sink
         // that accepts the PQ EOTF per its EDID.
-        let max_bpc_range = surface
-            .max_bpc_range(connector.handle())
-            .map_err(|err| warn!("error querying max bpc range: {err:?}"))
-            .ok()
-            .flatten();
-        let supports_bt2020 = surface
-            .supported_colorspaces(connector.handle())
-            .map_err(|err| warn!("error querying supported colorspaces: {err:?}"))
-            .is_ok_and(|cs| cs.contains(&Colorspace::Bt2020Rgb));
-        let supports_hdr_metadata = surface
-            .hdr_metadata_supported(connector.handle())
-            .unwrap_or(false);
-        let edid_hdr = get_edid_info(&device.drm, connector.handle())
-            .map(|info| EdidHdrInfo::from_edid(&info))
-            .unwrap_or_default();
-        let hdr_connector_supported = supports_bt2020 && supports_hdr_metadata && edid_hdr.pq;
-        debug!(
-            supports_bt2020,
-            supports_hdr_metadata,
-            edid_pq = edid_hdr.pq,
-            edid_bt2020_rgb = edid_hdr.bt2020_rgb,
-            ?max_bpc_range,
-            "connector color capabilities"
-        );
+        let (max_bpc_range, hdr_connector_supported, edid_hdr) =
+            connector_color_caps(&device.drm, &surface, connector.handle());
         if config.hdr.is_some() && !hdr_connector_supported {
-            warn!(
-                "output {connector_name}: hdr is enabled in the config, but the driver or \
-                 display does not support it (Colorspace BT2020_RGB: {supports_bt2020}, \
-                 HDR_OUTPUT_METADATA: {supports_hdr_metadata}, EDID PQ: {})",
-                edid_hdr.pq,
-            );
+            warn!("output {connector_name}: HDR requires BT2020_RGB, HDR metadata and a PQ sink");
         }
 
         // Try to enable VRR if requested.
@@ -1699,7 +1685,7 @@ impl Tty {
         // would still be a bad idea to remove this until Smithay has some kind of full-device
         // modesetting test that is able to "downgrade" existing connector modifiers to get enough
         // bandwidth for a newly connected one.
-        let render_formats = render_formats
+        let mut render_formats = render_formats
             .iter()
             .copied()
             .filter(|format| {
@@ -1728,18 +1714,7 @@ impl Tty {
             })
             .collect::<FormatSet>();
 
-        // 10-bit scanout is negotiated per output: either HDR opted in (probe every HDR
-        // format) or the user explicitly asked for 10-bit SDR with `max-bpc 10`. Without
-        // either, the upstream default list is used unchanged; drivers that don't advertise
-        // its 10-bit entry resolve it to 8-bit inside Smithay. Requesting a 10-bit framebuffer
-        // unconditionally hangs the initial modeset on some drivers (notably nvidia), hence
-        // the opt-in.
-        //
-        // Diagnostic escape hatch: NIRI_HDR_FORCE_8BIT forces the 8-bit format list, so the
-        // framebuffer stays 8-bit while HDR colorspace/metadata signalling is still emitted
-        // (see hdr_supported_on_scanout()). This isolates a driver that hangs on 10-bit scanout
-        // (set the var -> boots fine) from one that hangs on the HDR infoframe commit itself
-        // (still hangs). Remove once HDR on nvidia is understood.
+        // NIRI_HDR_FORCE_8BIT isolates scanout failures from HDR signalling failures.
         let force_8bit = std::env::var_os("NIRI_HDR_FORCE_8BIT").is_some();
         let disable_10bit = self.config.borrow().debug.disable_10bit_output;
         let ten_bit = ten_bit_mode(
@@ -1748,231 +1723,94 @@ impl Tty {
             sdr_10bit_requested(config.max_bpc),
             force_8bit,
         );
-        let hdr_formats = ten_bit == TenBitMode::Hdr;
-        let mut using_10bit_formats = ten_bit != TenBitMode::Off && !disable_10bit;
-        let mut hdr_color_formats = Vec::new();
+        let (probes, fallbacks) = scanout_formats(ten_bit, disable_10bit || force_8bit);
+        let formats = || probes.iter().chain(fallbacks).copied();
+        debug!(?probes, ?fallbacks, force_8bit, "creating DRM compositor");
 
-        let mut color_formats: &[Fourcc] = if disable_10bit || force_8bit {
-            // `disable-10bit-output` and the NIRI_HDR_FORCE_8BIT diagnostic both ask for a
-            // genuinely 8-bit framebuffer. Don't fall through to the upstream list here: its
-            // first entry is 10-bit and a driver that advertises it would silently stay 10-bit,
-            // defeating the diagnostic.
-            &SUPPORTED_COLOR_FORMATS[..]
-        } else if ten_bit == TenBitMode::Off {
-            &SUPPORTED_COLOR_FORMATS_10BIT[..]
-        } else {
-            {
-                // HDR probes every HDR format separately; the SDR opt-in only
-                // probes its single plane-supported 10-bit format.
-                let probe_formats: Vec<Fourcc> = if hdr_formats {
-                    HDR_FP16_COLOR_FORMATS
-                        .iter()
-                        .chain(HDR_TEN_BIT_COLOR_FORMATS.iter())
-                        .copied()
-                        .collect()
-                } else {
-                    vec![SDR_10BIT_COLOR_FORMAT]
-                };
-
-                // Do a throwaway compositor + render_frame probe for each HDR format separately.
-                // Some drivers can render into AR30/AB30 but not XR30/XB30; treating 10-bit as a
-                // boolean capability would either pick a broken format or fall back too far to
-                // 8-bit. FP16 is probed first: when it works it has 16-bit precision instead of 10.
-                for format in probe_formats {
-                    let surface = match device.drm.create_surface(crtc, mode, &[connector.handle()])
-                    {
-                        Ok(surface) => surface,
-                        // Preserve the HDR path's abort-on-failure behavior.
-                        Err(err) if hdr_formats => return Err(err.into()),
-                        // The SDR opt-in must fall back to 8-bit instead.
-                        Err(err) => {
-                            warn!(
-                                connector = connector_name,
-                                ?format,
-                                "could not create a DRM surface to probe 10-bit format: {err:?}"
-                            );
-                            continue;
-                        }
-                    };
-
-                    let mut compositor: GbmDrmCompositor = match DrmCompositor::new(
-                        OutputModeSource::Auto(output.downgrade()),
-                        surface,
-                        None,
-                        device.allocator.clone(),
-                        GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-                        std::iter::once(format),
-                        render_formats.clone(),
-                        device.drm.cursor_size(),
-                        Some(device.gbm.clone()),
-                    ) {
-                        Ok(compositor) => compositor,
-                        Err(err) => {
-                            warn!(
-                                connector = connector_name,
-                                ?format,
-                                "HDR format is not usable for DRM compositor creation: {err:?}"
-                            );
-                            continue;
-                        }
-                    };
-
-                    let render_ok = match self.gpu_manager.renderer(
-                        &self.primary_render_node,
-                        &render_node,
-                        compositor.format(),
-                    ) {
-                        Ok(mut renderer) => {
-                            let no_elements: [SolidColorRenderElement; 0] = [];
-                            match compositor.render_frame(
-                                &mut renderer,
-                                &no_elements,
-                                [0.; 4],
-                                FrameFlags::empty(),
-                            ) {
-                                Ok(_) => true,
-                                Err(err) => {
-                                    warn!(
-                                        connector = connector_name,
-                                        ?format,
-                                        "HDR format is not renderable: {err:?}"
-                                    );
-                                    false
-                                }
-                            }
-                        }
-                        // Couldn't build a renderer to probe with; don't block startup — keep the
-                        // format and let the real render path try, as the previous probe did.
-                        // FP16 is the exception: if EGL can't render into it now, every HDR
-                        // frame would fail, so drop it and use 10-bit instead.
-                        Err(err) => {
-                            warn!(
-                                connector = connector_name,
-                                ?format,
-                                "could not probe HDR format renderability: {err:?}"
-                            );
-                            // In HDR mode keep non-FP16 formats for the real
-                            // render path; the SDR opt-in must fall back.
-                            hdr_formats && format != Fourcc::Abgr16161616f
-                        }
-                    };
-
-                    compositor.reset_buffers();
-
-                    if render_ok {
-                        debug!(
-                            connector = connector_name,
-                            ?format,
-                            "keeping renderable HDR format"
-                        );
-                        hdr_color_formats.push(format);
-                    }
-                }
-
-                if hdr_color_formats.is_empty() {
-                    if hdr_formats {
-                        warn!(
-                            connector = connector_name,
-                            "GPU can scan out but not render into any HDR format; \
-                             falling back to an 8-bit framebuffer (HDR stays off unless \
-                             NIRI_HDR_FORCE_8BIT is set)"
-                        );
-                    } else {
-                        warn!(
-                            connector = connector_name,
-                            "10-bit SDR scanout is not usable; using an 8-bit framebuffer"
-                        );
-                    }
-                    using_10bit_formats = false;
-                } else {
-                    hdr_color_formats.extend(SDR_COLOR_FORMATS);
-                }
-            }
-
-            if using_10bit_formats {
-                &hdr_color_formats
-            } else {
-                &SUPPORTED_COLOR_FORMATS[..]
-            }
-        };
-        // Create the compositor.
-        debug!(
-            ?color_formats,
-            force_8bit,
-            hdr = config.hdr.is_some(),
-            "creating DRM compositor"
-        );
-        let mut res = DrmCompositor::new(
-            OutputModeSource::Auto(output.downgrade()),
-            surface,
-            None,
-            device.allocator.clone(),
-            GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-            color_formats.iter().copied(),
-            // This is only used to pick a good internal format, so it can use the surface's render
-            // formats, even though we only ever render on the primary GPU.
-            render_formats.clone(),
-            device.drm.cursor_size(),
-            Some(device.gbm.clone()),
-        );
-
-        // If 10-bit formats didn't work out, fall back to plain 8-bit before trying anything
-        // else. HDR is gated on the actual scanout format below, so this fallback means the
-        // output stays SDR (unless NIRI_HDR_FORCE_8BIT asked for 8-bit HDR signalling).
-        if res.is_err() && using_10bit_formats {
-            let err = res.as_ref().err().unwrap();
-            warn!("error creating DRM compositor with 10-bit formats, retrying 8-bit: {err:?}");
-            color_formats = &SDR_COLOR_FORMATS;
-
-            // DrmCompositor::new() consumed the surface...
-            let surface = device
-                .drm
-                .create_surface(crtc, mode, &[connector.handle()])?;
-
-            res = DrmCompositor::new(
+        // Smithay tries the whole list with TEST_ONLY on one surface. Never create a
+        // throwaway compositor for a format: even a failed constructor drops its surface
+        // and clears the inherited CRTC, powering down the panel during greeter handoff.
+        let cursor_size = device.drm.cursor_size();
+        let create = |surface, renderer_formats: FormatSet| {
+            DrmCompositor::new(
                 OutputModeSource::Auto(output.downgrade()),
                 surface,
                 None,
                 device.allocator.clone(),
                 GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-                color_formats.iter().copied(),
-                render_formats.clone(),
-                device.drm.cursor_size(),
+                formats(),
+                renderer_formats,
+                cursor_size,
                 Some(device.gbm.clone()),
-            );
-        }
-
-        let mut compositor = match res {
-            Ok(x) => x,
+            )
+        };
+        let mut compositor: GbmDrmCompositor = match create(surface, render_formats.clone()) {
+            Ok(compositor) => compositor,
             Err(err) => {
+                // Only recreate the surface if even the regular formats failed.
                 warn!("error creating DRM compositor, will try with invalid modifier: {err:?}");
-
-                let render_formats = render_formats
+                render_formats = render_formats
                     .iter()
                     .copied()
                     .filter(|format| format.modifier == Modifier::Invalid)
-                    .collect::<FormatSet>();
-
-                // DrmCompositor::new() consumed the surface...
+                    .collect();
                 let surface = device
                     .drm
                     .create_surface(crtc, mode, &[connector.handle()])?;
-
-                DrmCompositor::new(
-                    OutputModeSource::Auto(output.downgrade()),
-                    surface,
-                    None,
-                    device.allocator.clone(),
-                    GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-                    color_formats.iter().copied(),
-                    render_formats,
-                    device.drm.cursor_size(),
-                    Some(device.gbm.clone()),
-                )
-                .context("error creating DRM compositor")?
+                create(surface, render_formats.clone()).context("error creating DRM compositor")?
             }
         };
-        debug!("DRM compositor created");
+
+        // KMS acceptance doesn't guarantee an EGL framebuffer is renderable. Test the
+        // selected swapchain without queueing the frame. If EGL rejects it, set_format
+        // tests the remaining candidates against the same plane without dropping it.
+        let selected = compositor.format();
+        let mut remaining = formats().skip_while(|&f| f != selected).skip(1);
+        while probes.contains(&compositor.format()) {
+            let format = compositor.format();
+            let render_ok = match self.gpu_manager.renderer(
+                &self.primary_render_node,
+                &render_node,
+                format,
+            ) {
+                Ok(mut renderer) => {
+                    let no_elements: [SolidColorRenderElement; 0] = [];
+                    match compositor.render_frame(
+                        &mut renderer,
+                        &no_elements,
+                        [0.; 4],
+                        FrameFlags::empty(),
+                    ) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            warn!(?format, "scanout format is not renderable: {err:?}");
+                            false
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(?format, "could not probe scanout renderability: {err:?}");
+                    // Preserve the multi-GPU HDR path's 10-bit best effort, but never
+                    // risk FP16 or opt-in SDR if we couldn't construct a renderer.
+                    ten_bit == TenBitMode::Hdr && format != Fourcc::Abgr16161616f
+                }
+            };
+            if render_ok {
+                break;
+            }
+            loop {
+                let next = remaining.next().context("no renderable scanout format")?;
+                let modifiers = render_formats
+                    .iter()
+                    .filter(|f| f.code == next)
+                    .map(|f| f.modifier);
+                match compositor.set_format(device.allocator.clone(), next, modifiers) {
+                    Ok(()) => break,
+                    Err(err) => debug!(?next, "unsupported scanout format: {err:?}"),
+                }
+            }
+        }
+        debug!(format = ?compositor.format(), "DRM compositor created");
 
         // HDR/PQ signalling is only honest when the framebuffer can hold it: a PQ signal in an
         // 8-bit framebuffer collapses its dark half into a few codes and bands visibly. The
@@ -4442,9 +4280,8 @@ mod tests {
 
     use crate::backend::tty::{
         build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,
-        format_carries_hdr, gamma_lut_transition, hdr_supported_on_scanout, sdr_10bit_requested,
-        ten_bit_mode, EdidHdrInfo, GammaLutTransition, TenBitMode, SDR_10BIT_COLOR_FORMAT,
-        SDR_COLOR_FORMATS,
+        format_carries_hdr, gamma_lut_transition, hdr_supported_on_scanout, scanout_formats,
+        sdr_10bit_requested, ten_bit_mode, EdidHdrInfo, GammaLutTransition, TenBitMode,
     };
 
     #[test]
@@ -4731,14 +4568,26 @@ mod tests {
     }
 
     #[test]
-    fn sdr_10bit_uses_ar30_and_keeps_8bit_fallbacks() {
-        // ARGB2101010 is the only 10-bit fourcc accepted by both the Y900 DPU
-        // plane and Mesa; XRGB2101010 is not framebuffer-complete there and
-        // ABGR2101010 is not in the plane list.
-        assert_eq!(SDR_10BIT_COLOR_FORMAT, Fourcc::Argb2101010);
-        assert_ne!(SDR_10BIT_COLOR_FORMAT, Fourcc::Xrgb2101010);
-        assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Argb8888));
-        assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Xrgb8888));
+    fn explicit_depth_negotiation_keeps_an_eight_bit_escape() {
+        for mode in [TenBitMode::Hdr, TenBitMode::Sdr] {
+            let (probes, fallback) = scanout_formats(mode, false);
+            assert!(probes.contains(&Fourcc::Argb2101010));
+            assert!(probes.iter().copied().all(format_carries_hdr));
+            assert!(fallback.contains(&Fourcc::Argb8888));
+            assert!(fallback.iter().copied().all(|f| !format_carries_hdr(f)));
+        }
+        // The diagnostic and disable-10bit-output must not select even the upstream AB30.
+        for mode in [TenBitMode::Off, TenBitMode::Sdr, TenBitMode::Hdr] {
+            let (probes, fallback) = scanout_formats(mode, true);
+            assert!(probes.is_empty());
+            assert!(fallback.contains(&Fourcc::Argb8888));
+            assert!(fallback.iter().copied().all(|f| !format_carries_hdr(f)));
+        }
+        let (sdr, _) = scanout_formats(TenBitMode::Sdr, false);
+        assert_eq!(sdr, [Fourcc::Argb2101010]);
+        let (hdr, _) = scanout_formats(TenBitMode::Hdr, false);
+        assert_eq!(hdr[0], Fourcc::Abgr16161616f);
+        assert!(hdr.contains(&Fourcc::Xrgb2101010));
     }
 
     #[test]
