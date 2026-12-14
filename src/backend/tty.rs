@@ -107,6 +107,68 @@ fn sdr_10bit_requested(max_bpc: Option<niri_config::output::MaxBpc>) -> bool {
     max_bpc.is_some_and(|bpc| bpc.0 == niri_ipc::MaxBpc::_10)
 }
 
+/// Whether a framebuffer format can carry PQ-encoded HDR content without losing most of it.
+///
+/// PQ is absolute and highly non-linear: an 8-bit PQ framebuffer quantizes the dark half of the
+/// signal into a handful of codes and bands visibly. HDR signalling is therefore gated on the
+/// compositor actually scanning out a format with at least 10 bits per channel.
+fn format_carries_hdr(format: Fourcc) -> bool {
+    matches!(
+        format,
+        Fourcc::Argb2101010
+            | Fourcc::Abgr2101010
+            | Fourcc::Xrgb2101010
+            | Fourcc::Xbgr2101010
+            | Fourcc::Argb16161616f
+            | Fourcc::Abgr16161616f
+            | Fourcc::Xrgb16161616f
+            | Fourcc::Xbgr16161616f
+    )
+}
+
+/// Whether HDR can be signalled on this output: the connector must support it (driver
+/// properties plus the sink's EDID) *and* the compositor must scan out a format that can hold
+/// the PQ signal.
+///
+/// `force_8bit` is the `NIRI_HDR_FORCE_8BIT` diagnostic escape hatch: it deliberately signals
+/// HDR on an 8-bit framebuffer to tell a driver that hangs on 10-bit scanout (boots fine) apart
+/// from one that hangs on the HDR infoframe commit itself (still hangs).
+fn hdr_supported_on_scanout(connector_supported: bool, format: Fourcc, force_8bit: bool) -> bool {
+    connector_supported && (force_8bit || format_carries_hdr(format))
+}
+
+/// Which 10-bit scanout formats to negotiate when creating the DRM compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenBitMode {
+    /// No opt-in: use the upstream default `SUPPORTED_COLOR_FORMATS_10BIT` list, which drivers
+    /// that don't advertise its 10-bit entry resolve to 8-bit inside Smithay.
+    Off,
+    /// Opt-in 10-bit SDR (`max-bpc 10` without an `hdr` node, or an `hdr` node on an output
+    /// that cannot signal HDR): probe AR30, then the 8-bit fallbacks.
+    Sdr,
+    /// HDR: probe FP16, then the 10-bit formats, then the 8-bit fallbacks.
+    Hdr,
+}
+
+fn ten_bit_mode(
+    hdr_configured: bool,
+    connector_hdr_supported: bool,
+    max_bpc_10: bool,
+    force_8bit: bool,
+) -> TenBitMode {
+    if force_8bit {
+        TenBitMode::Off
+    } else if hdr_configured && connector_hdr_supported {
+        TenBitMode::Hdr
+    } else if max_bpc_10 {
+        // `max-bpc 10` keeps meaning "10-bit scanout buffer" even when HDR is configured but
+        // the output can't signal it, instead of silently falling back to 8-bit.
+        TenBitMode::Sdr
+    } else {
+        TenBitMode::Off
+    }
+}
+
 // Smithay should fall back to Xrgb/Xbgr automatically if needed.
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
 
@@ -432,8 +494,14 @@ struct Surface {
     connector: connector::Handle,
     /// Whether the driver and sink can do HDR on this connector: the connector exposes the
     /// `Colorspace` (with BT2020_RGB) and `HDR_OUTPUT_METADATA` properties, and the sink's EDID
-    /// advertises the PQ EOTF.
+    /// advertises the PQ EOTF. This does not include the scanout format; `hdr_supported` is the
+    /// conjunction of this and `hdr_scanout_capable`.
     hdr_supported: bool,
+    /// Whether the compositor's scanout format can carry a PQ signal (10-bit or wider), or
+    /// 8-bit HDR signalling was forced for diagnosis (`NIRI_HDR_FORCE_8BIT`).
+    hdr_scanout_capable: bool,
+    /// Whether the connector supports HDR signalling regardless of the scanout format.
+    hdr_connector_supported: bool,
     /// HDR capabilities parsed from the sink's EDID.
     edid_hdr: EdidHdrInfo,
     /// Valid range of the connector's `max bpc` property, if it has one.
@@ -441,6 +509,9 @@ struct Surface {
     /// The last color state we tried to stage and the driver rejected. Tracked so a rejected
     /// state isn't re-tested every frame (each test is an atomic TEST_ONLY commit).
     failed_color_state: Option<ConnectorColorState>,
+    /// Whether the user was already warned that `hdr` is configured but this output scans out
+    /// 8-bit, so HDR stays off until the compositor is recreated.
+    hdr_8bit_warned: bool,
     /// The blend space of the last rendered frame: `Some(reference luminance)` = HDR, `None`
     /// = SDR. Blend changes alter shader output without damaging anything, so a change forces
     /// a full redraw.
@@ -820,19 +891,21 @@ impl Tty {
                         surface.failed_color_state = None;
 
                         if let Some(gamma_props) = &mut surface.gamma_props {
-                            if let Some(ramp) = surface.pending_gamma_change.take() {
-                                if let Err(err) = gamma_props.set_gamma(&device.drm, ramp) {
-                                    warn!("error applying pending gamma change: {err:?}");
-                                }
-                            } else if surface.gamma_suppressed {
-                                // HDR keeps the hardware LUT bypassed after resume.
+                            if surface.gamma_suppressed {
+                                // HDR keeps the hardware LUT bypassed after resume; a deferred
+                                // ramp is applied once HDR exits.
                                 if let Err(err) = gamma_props.bypass(&device.drm) {
                                     warn!("error bypassing gamma after resume: {err:?}");
                                 }
-                            } else if let Err(err) = gamma_props.restore_gamma(&device.drm) {
-                                warn!("error restoring gamma: {err:?}");
+                            } else if surface.pending_gamma_change.is_none() {
+                                if let Err(err) = gamma_props.restore_gamma(&device.drm) {
+                                    warn!("error restoring gamma: {err:?}");
+                                }
                             }
                         }
+                        // A ramp deferred while inactive (or across leaving HDR) is programmed
+                        // only once the restored connector state is SDR again.
+                        apply_pending_gamma(surface, &device.drm);
                     }
                 }
 
@@ -1154,6 +1227,14 @@ impl Tty {
                     // Re-probe HDR caps: the EDID/modes may have changed (e.g. a TV finishing
                     // its HDR handshake flips edid_pq false->true). Update the output's caps
                     // so output_blend_description() reports PQ/BT.2020 instead of SDR.
+                    //
+                    // The scanout format stays part of the gate: the compositor keeps the
+                    // swapchain format it was created with, so a connector-only re-probe must
+                    // not advertise HDR on an output that is scanning out 8-bit.
+                    let scanout_hdr_capable = device
+                        .surfaces
+                        .get(&crtc)
+                        .is_some_and(|surface| surface.hdr_scanout_capable);
                     if let Some((mode, _fallback)) = pick_mode(&connector, None) {
                         if let Ok(surface) =
                             device.drm.create_surface(crtc, mode, &[connector.handle()])
@@ -1176,7 +1257,10 @@ impl Tty {
                                 .map(|info| EdidHdrInfo::from_edid(&info))
                                 .unwrap_or_default();
                             let caps = OutputHdrCaps {
-                                supported: supports_bt2020 && supports_hdr_metadata && edid_hdr.pq,
+                                supported: supports_bt2020
+                                    && supports_hdr_metadata
+                                    && edid_hdr.pq
+                                    && scanout_hdr_capable,
                                 max_luminance: edid_hdr.max_luminance,
                                 min_luminance: edid_hdr.min_luminance,
                                 max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
@@ -1527,7 +1611,7 @@ impl Tty {
         let edid_hdr = get_edid_info(&device.drm, connector.handle())
             .map(|info| EdidHdrInfo::from_edid(&info))
             .unwrap_or_default();
-        let hdr_supported = supports_bt2020 && supports_hdr_metadata && edid_hdr.pq;
+        let hdr_connector_supported = supports_bt2020 && supports_hdr_metadata && edid_hdr.pq;
         debug!(
             supports_bt2020,
             supports_hdr_metadata,
@@ -1536,7 +1620,7 @@ impl Tty {
             ?max_bpc_range,
             "connector color capabilities"
         );
-        if config.hdr.is_some() && !hdr_supported {
+        if config.hdr.is_some() && !hdr_connector_supported {
             warn!(
                 "output {connector_name}: hdr is enabled in the config, but the driver or \
                  display does not support it (Colorspace BT2020_RGB: {supports_bt2020}, \
@@ -1596,14 +1680,9 @@ impl Tty {
             .user_data()
             .insert_if_missing(|| TtyOutputState { node, crtc });
         output.user_data().insert_if_missing(|| output_name.clone());
-        output.user_data().insert_if_missing(|| {
-            Mutex::new(OutputHdrCaps {
-                supported: hdr_supported,
-                max_luminance: edid_hdr.max_luminance,
-                min_luminance: edid_hdr.min_luminance,
-                max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
-            })
-        });
+        // The HDR caps are published after the compositor is created, once the scanout format
+        // is known: advertising HDR to clients while scanning out an 8-bit framebuffer would
+        // make them send PQ content that niri then has to crush (see hdr_supported_on_scanout()).
         if let Some(x) = orientation {
             output.user_data().insert_if_missing(|| PanelOrientation(x));
         }
@@ -1651,27 +1730,40 @@ impl Tty {
             })
             .collect::<FormatSet>();
 
-        // Only offer 10-bit scanout formats on outputs that opted into HDR (and can do it).
-        // Requesting a 10-bit framebuffer unconditionally hangs the initial modeset on some
-        // drivers (notably nvidia), so SDR outputs stay 8-bit exactly as upstream.
+        // 10-bit scanout is negotiated per output: either HDR opted in (probe every HDR
+        // format) or the user explicitly asked for 10-bit SDR with `max-bpc 10`. Without
+        // either, the upstream default list is used unchanged; drivers that don't advertise
+        // its 10-bit entry resolve it to 8-bit inside Smithay. Requesting a 10-bit framebuffer
+        // unconditionally hangs the initial modeset on some drivers (notably nvidia), hence
+        // the opt-in.
         //
-        // Diagnostic escape hatch: NIRI_HDR_FORCE_8BIT keeps an 8-bit framebuffer even on HDR
-        // outputs, while still emitting the HDR colorspace/metadata signalling. This isolates a
-        // driver that hangs on 10-bit scanout (set the var -> boots fine) from one that hangs on the
-        // HDR infoframe commit itself (still hangs). Remove once HDR on nvidia is understood.
+        // Diagnostic escape hatch: NIRI_HDR_FORCE_8BIT forces the 8-bit format list, so the
+        // framebuffer stays 8-bit while HDR colorspace/metadata signalling is still emitted
+        // (see hdr_supported_on_scanout()). This isolates a driver that hangs on 10-bit scanout
+        // (set the var -> boots fine) from one that hangs on the HDR infoframe commit itself
+        // (still hangs). Remove once HDR on nvidia is understood.
         let force_8bit = std::env::var_os("NIRI_HDR_FORCE_8BIT").is_some();
-        // Opt-in 10-bit SDR: `max-bpc 10` without an `hdr` node. This never
-        // enables HDR signalling; with an `hdr` node the HDR path below is
-        // unchanged (including when the connector does not support HDR).
-        let hdr_formats = config.hdr.is_some() && hdr_supported;
-        let ten_bit_sdr = config.hdr.is_none() && sdr_10bit_requested(config.max_bpc);
-        let mut using_10bit_formats = (hdr_formats || ten_bit_sdr) && !force_8bit;
+        let disable_10bit = self.config.borrow().debug.disable_10bit_output;
+        let ten_bit = ten_bit_mode(
+            config.hdr.is_some(),
+            hdr_connector_supported,
+            sdr_10bit_requested(config.max_bpc),
+            force_8bit,
+        );
+        let hdr_formats = ten_bit == TenBitMode::Hdr;
+        let mut using_10bit_formats = ten_bit != TenBitMode::Off && !disable_10bit;
         let mut hdr_color_formats = Vec::new();
 
-        let mut color_formats: &[Fourcc] = if self.config.borrow().debug.disable_10bit_output {
+        let mut color_formats: &[Fourcc] = if disable_10bit || force_8bit {
+            // `disable-10bit-output` and the NIRI_HDR_FORCE_8BIT diagnostic both ask for a
+            // genuinely 8-bit framebuffer. Don't fall through to the upstream list here: its
+            // first entry is 10-bit and a driver that advertises it would silently stay 10-bit,
+            // defeating the diagnostic.
             &SUPPORTED_COLOR_FORMATS[..]
+        } else if ten_bit == TenBitMode::Off {
+            &SUPPORTED_COLOR_FORMATS_10BIT[..]
         } else {
-            if using_10bit_formats {
+            {
                 // HDR probes every HDR format separately; the SDR opt-in only
                 // probes its single plane-supported 10-bit format.
                 let probe_formats: Vec<Fourcc> = if hdr_formats {
@@ -1783,7 +1875,9 @@ impl Tty {
                     if hdr_formats {
                         warn!(
                             connector = connector_name,
-                            "GPU can scan out but not render into any HDR format; using an 8-bit HDR framebuffer"
+                            "GPU can scan out but not render into any HDR format; \
+                             falling back to an 8-bit framebuffer (HDR stays off unless \
+                             NIRI_HDR_FORCE_8BIT is set)"
                         );
                     } else {
                         warn!(
@@ -1800,7 +1894,7 @@ impl Tty {
             if using_10bit_formats {
                 &hdr_color_formats
             } else {
-                &SUPPORTED_COLOR_FORMATS_10BIT[..]
+                &SUPPORTED_COLOR_FORMATS[..]
             }
         };
         // Create the compositor.
@@ -1825,7 +1919,8 @@ impl Tty {
         );
 
         // If 10-bit formats didn't work out, fall back to plain 8-bit before trying anything
-        // else. HDR signalling still works on an 8-bit framebuffer, just with banding.
+        // else. HDR is gated on the actual scanout format below, so this fallback means the
+        // output stays SDR (unless NIRI_HDR_FORCE_8BIT asked for 8-bit HDR signalling).
         if res.is_err() && using_10bit_formats {
             let err = res.as_ref().err().unwrap();
             warn!("error creating DRM compositor with 10-bit formats, retrying 8-bit: {err:?}");
@@ -1880,6 +1975,34 @@ impl Tty {
             }
         };
         debug!("DRM compositor created");
+
+        // HDR/PQ signalling is only honest when the framebuffer can hold it: a PQ signal in an
+        // 8-bit framebuffer collapses its dark half into a few codes and bands visibly. The
+        // swapchain format is fixed for the compositor's lifetime, so an output created before
+        // `hdr`/`max-bpc 10` was configured keeps scanning out 8-bit until it is recreated;
+        // gate HDR (and the caps advertised to clients) on the format we actually scan out
+        // instead of only on the connector properties.
+        let scanout_format = compositor.format();
+        let hdr_scanout_capable = force_8bit || format_carries_hdr(scanout_format);
+        let hdr_supported =
+            hdr_supported_on_scanout(hdr_connector_supported, scanout_format, force_8bit);
+        if config.hdr.is_some() && hdr_connector_supported && !hdr_scanout_capable {
+            warn!(
+                connector = connector_name,
+                ?scanout_format,
+                "hdr is enabled in the config, but niri is scanning out an 8-bit framebuffer; \
+                 staying SDR so PQ is not crushed into 8 bits. Set `max-bpc 10` on this output \
+                 (or enable `hdr` before niri starts) to negotiate a 10-bit scanout format."
+            );
+        }
+        output.user_data().insert_if_missing(|| {
+            Mutex::new(OutputHdrCaps {
+                supported: hdr_supported,
+                max_luminance: edid_hdr.max_luminance,
+                min_luminance: edid_hdr.min_luminance,
+                max_frame_avg_luminance: edid_hdr.max_frame_avg_luminance,
+            })
+        });
 
         // Stage the initial connector color state (SDR, with the configured max bpc) so it
         // rides the initial modeset as part of the same atomic commit.
@@ -1942,9 +2065,12 @@ impl Tty {
             name: output_name,
             connector: connector.handle(),
             hdr_supported,
+            hdr_scanout_capable,
+            hdr_connector_supported,
             edid_hdr,
             max_bpc_range,
             failed_color_state: None,
+            hdr_8bit_warned: false,
             last_blend: None,
             compositor,
             dmabuf_feedback,
@@ -2058,6 +2184,10 @@ impl Tty {
 
         // Finish the Tracy frame, if any.
         drop(surface.vblank_frame.take());
+
+        // The frame that left HDR is the current atomic state now, so a gamma ramp deferred
+        // across that transition can finally be programmed (see GammaLutTransition::Restore).
+        apply_pending_gamma(surface, &device.drm);
 
         let name = &surface.name.connector;
         trace!("vblank on {name} {meta:?}");
@@ -2301,6 +2431,24 @@ impl Tty {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
             let hdr_config = output_config.and_then(|o| o.hdr.clone());
+            // HDR is gated on the scanout format and not just on the connector: an 8-bit
+            // framebuffer cannot hold PQ without banding, and the compositor's format is fixed
+            // for its lifetime, so enabling `hdr` at runtime does not renegotiate it.
+            if hdr_config.is_none() || surface.hdr_supported {
+                surface.hdr_8bit_warned = false;
+            } else if !surface.hdr_scanout_capable
+                && surface.hdr_connector_supported
+                && !surface.hdr_8bit_warned
+            {
+                surface.hdr_8bit_warned = true;
+                warn!(
+                    connector = surface.name.connector,
+                    format = ?surface.compositor.format(),
+                    "hdr is enabled in the config, but this output was created with an 8-bit \
+                     scanout format; staying SDR. Add `max-bpc 10` to the output and restart \
+                     niri (or enable `hdr` before niri starts) to negotiate a 10-bit format."
+                );
+            }
             let hdr_allowed = hdr_config.is_some() && surface.hdr_supported;
             let max_bpc = output_config
                 .map(|o| effective_max_bpc(o, &surface.max_bpc_range))
@@ -2316,9 +2464,9 @@ impl Tty {
             let hdr_desc = hdr_allowed
                 .then(|| niri.output_hdr_image_description(output))
                 .flatten();
-            let blend_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
+            let want_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
 
-            let desired = if blend_hdr {
+            let desired = if want_hdr {
                 // Without fullscreen HDR content, the metadata comes from the sink's EDID.
                 let desc = hdr_desc.unwrap_or(ImageDescription {
                     transfer: CmTransferFunction::St2084Pq,
@@ -2347,9 +2495,29 @@ impl Tty {
                 }
             };
 
-            if surface.compositor.pending_color_state() != desired
-                && surface.failed_color_state != Some(desired)
-            {
+            let was_hdr = matches!(surface.last_blend, Some(Some(_)));
+            let staging = surface.compositor.pending_color_state() != desired
+                && surface.failed_color_state != Some(desired);
+
+            // Entering HDR: clear the SDR GAMMA_LUT *before* staging the color state.
+            // `use_color_state` validates with a TEST_ONLY commit built from the current CRTC
+            // state, and the DPU's atomic_check rejects a non-identity LUT while BT.2020/PQ is
+            // signalled, so staging first would make every HDR entry with a client ramp (night
+            // light, ICC VCGT) fail. The ramp is applied by the blend shader while HDR is live.
+            let mut lut_cleared = false;
+            if want_hdr && !was_hdr && staging {
+                surface.gamma_suppressed = true;
+                if self.session.is_active() {
+                    if let Some(gamma_props) = surface.gamma_props.as_mut() {
+                        match gamma_props.bypass(&device.drm) {
+                            Ok(()) => lut_cleared = true,
+                            Err(err) => warn!("error bypassing gamma LUT for HDR: {err:?}"),
+                        }
+                    }
+                }
+            }
+
+            if staging {
                 match surface.compositor.use_color_state(desired) {
                     Ok(()) => {
                         surface.failed_color_state = None;
@@ -2369,29 +2537,22 @@ impl Tty {
                 }
             }
 
-            (blend_hdr, hdr_desc.is_some(), reference_luminance)
-        };
+            // The frame's blend space must follow the connector state this commit will
+            // actually apply. If the driver rejected the HDR state, the connector stays SDR
+            // and a PQ blend would wash the whole output out until the next modeset.
+            let signalling_hdr = surface
+                .compositor
+                .pending_color_state()
+                .hdr_metadata
+                .is_some();
+            let blend_hdr = hdr_allowed && signalling_hdr;
 
-        // A blend-space change alters what every shader outputs without any element damage;
-        // force a full redraw.
-        let blend = blend_hdr.then_some(reference_luminance);
-        if surface.last_blend != Some(blend) {
-            let was_hdr = matches!(surface.last_blend, Some(Some(_)));
-            let now_hdr = blend.is_some();
-            surface.last_blend = Some(blend);
-            surface.compositor.reset_buffers();
-
-            match gamma_lut_transition(was_hdr, now_hdr) {
+            match gamma_lut_transition(was_hdr, blend_hdr) {
                 GammaLutTransition::Bypass => {
                     surface.backlight.enter_hdr();
-
-                    // The SDR GAMMA_LUT distorts BT.2020/PQ signalling on some hardware and
-                    // makes atomic commits fail on others; keep the LUT bypassed and apply
-                    // the client ramp in the blend shader instead.
                     surface.gamma_suppressed = true;
-                    if let Some(gamma_props) = surface.gamma_props.as_mut() {
-                        // While inactive, `gamma_suppressed` makes the resume path bypass.
-                        if self.session.is_active() {
+                    if !lut_cleared && self.session.is_active() {
+                        if let Some(gamma_props) = surface.gamma_props.as_mut() {
                             if let Err(err) = gamma_props.bypass(&device.drm) {
                                 warn!("error bypassing gamma LUT for HDR: {err:?}");
                             }
@@ -2403,26 +2564,33 @@ impl Tty {
 
                     // Restore the ramp the client had before HDR engaged, or the LUT that
                     // existed before gamma control if no client ramp is active.
+                    //
+                    // The connector is still HDR in the kernel's current atomic state, and a
+                    // standalone property write commits against that state: programming a
+                    // non-identity GAMMA_LUT now would be rejected. The frame being prepared
+                    // here leaves HDR, so defer the write to its VBlank, when SDR is live.
                     surface.gamma_suppressed = false;
-                    let ramp = surface.client_gamma.clone();
-                    if let Some(gamma_props) = surface.gamma_props.as_mut() {
-                        if self.session.is_active() {
-                            let res = match &ramp {
-                                Some(ramp) => {
-                                    gamma_props.set_gamma(&device.drm, Some(ramp.clone()))
-                                }
-                                None => gamma_props.restore_gamma(&device.drm),
-                            };
-                            if let Err(err) = res {
-                                warn!("error restoring gamma LUT after HDR: {err:?}");
-                            }
-                        } else if ramp.is_some() {
-                            surface.pending_gamma_change = Some(ramp);
-                        }
+                    surface.pending_gamma_change = Some(surface.client_gamma.clone());
+                }
+                GammaLutTransition::None => {
+                    // An HDR entry that the driver rejected after the LUT was cleared has no
+                    // blend change to hang the restore on; put the SDR ramp back here.
+                    if !blend_hdr && surface.gamma_suppressed {
+                        surface.gamma_suppressed = false;
+                        surface.pending_gamma_change = Some(surface.client_gamma.clone());
                     }
                 }
-                GammaLutTransition::None => {}
             }
+
+            (blend_hdr, hdr_desc.is_some(), reference_luminance)
+        };
+
+        // A blend-space change alters what every shader outputs without any element damage,
+        // force a full redraw.
+        let blend = blend_hdr.then_some(reference_luminance);
+        if surface.last_blend != Some(blend) {
+            surface.last_blend = Some(blend);
+            surface.compositor.reset_buffers();
         }
 
         let mut renderer = match self.gpu_manager.renderer(
@@ -3532,6 +3700,42 @@ impl GammaProps {
     }
 }
 
+/// Applies a gamma ramp that was deferred while the connector still signalled HDR.
+///
+/// The DPU's `atomic_check` rejects a non-identity `GAMMA_LUT` (and any CTM/degamma LUT) while
+/// the connector is in BT.2020/PQ mode. A standalone property write is committed against the
+/// *current* atomic state, so a ramp restored while leaving HDR can only be programmed once the
+/// frame that leaves HDR has flipped, i.e. after its VBlank.
+fn apply_pending_gamma(surface: &mut Surface, device: &DrmDevice) {
+    if surface.pending_gamma_change.is_none() {
+        return;
+    }
+    if surface
+        .compositor
+        .current_color_state()
+        .hdr_metadata
+        .is_some()
+    {
+        // Still HDR: the LUT must stay bypassed. Keep the ramp pending; the shader already
+        // applies `client_gamma` while HDR is active.
+        return;
+    }
+
+    let Some(pending) = surface.pending_gamma_change.take() else {
+        return;
+    };
+    let Some(gamma_props) = surface.gamma_props.as_mut() else {
+        return;
+    };
+    let res = match pending {
+        Some(ramp) => gamma_props.set_gamma(device, Some(ramp)),
+        None => gamma_props.restore_gamma(device),
+    };
+    if let Err(err) = res {
+        warn!("error applying deferred gamma ramp: {err:?}");
+    }
+}
+
 fn primary_node_from_render_node(path: &Path) -> Option<(DrmNode, DrmNode)> {
     match DrmNode::from_path(path) {
         Ok(node) => {
@@ -4242,8 +4446,9 @@ mod tests {
 
     use crate::backend::tty::{
         build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,
-        gamma_lut_transition, sdr_10bit_requested, EdidHdrInfo, GammaLutTransition,
-        SDR_10BIT_COLOR_FORMAT, SDR_COLOR_FORMATS,
+        format_carries_hdr, gamma_lut_transition, hdr_supported_on_scanout, sdr_10bit_requested,
+        ten_bit_mode, EdidHdrInfo, GammaLutTransition, TenBitMode, SDR_10BIT_COLOR_FORMAT,
+        SDR_COLOR_FORMATS,
     };
 
     #[test]
@@ -4538,6 +4743,115 @@ mod tests {
         assert_ne!(SDR_10BIT_COLOR_FORMAT, Fourcc::Xrgb2101010);
         assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Argb8888));
         assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Xrgb8888));
+    }
+
+    #[test]
+    fn hdr_scanout_needs_at_least_ten_bits() {
+        for format in [
+            Fourcc::Argb2101010,
+            Fourcc::Abgr2101010,
+            Fourcc::Xrgb2101010,
+            Fourcc::Xbgr2101010,
+            Fourcc::Argb16161616f,
+            Fourcc::Abgr16161616f,
+        ] {
+            assert!(format_carries_hdr(format), "{format:?} can hold PQ");
+        }
+        for format in [
+            Fourcc::Argb8888,
+            Fourcc::Abgr8888,
+            Fourcc::Xrgb8888,
+            Fourcc::Xbgr8888,
+        ] {
+            assert!(
+                !format_carries_hdr(format),
+                "{format:?} must not carry a PQ signal"
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_requires_both_connector_and_scanout_support() {
+        // Connector says yes, but the compositor was created with an 8-bit format (e.g. `hdr`
+        // was enabled at runtime after an 8-bit seed): HDR stays off instead of emitting PQ
+        // into 8 bits.
+        assert!(!hdr_supported_on_scanout(true, Fourcc::Argb8888, false));
+        assert!(hdr_supported_on_scanout(true, Fourcc::Argb2101010, false));
+        // Connector says no: the scanout format cannot rescue it.
+        assert!(!hdr_supported_on_scanout(false, Fourcc::Argb2101010, false));
+        // NIRI_HDR_FORCE_8BIT deliberately signals HDR on an 8-bit framebuffer for diagnosis.
+        assert!(hdr_supported_on_scanout(true, Fourcc::Argb8888, true));
+    }
+
+    #[test]
+    fn ten_bit_negotiation_follows_hdr_then_max_bpc() {
+        // HDR configured and supported: probe the HDR formats.
+        assert_eq!(ten_bit_mode(true, true, false, false), TenBitMode::Hdr);
+        assert_eq!(ten_bit_mode(true, true, true, false), TenBitMode::Hdr);
+        // `max-bpc 10` is the 10-bit SDR opt-in, with or without an `hdr` node.
+        assert_eq!(ten_bit_mode(false, true, true, false), TenBitMode::Sdr);
+        assert_eq!(ten_bit_mode(true, false, true, false), TenBitMode::Sdr);
+        // Neither: keep the upstream default list untouched.
+        assert_eq!(ten_bit_mode(false, true, false, false), TenBitMode::Off);
+        assert_eq!(ten_bit_mode(true, true, false, true), TenBitMode::Off);
+    }
+
+    /// The Y900 internal panel has no EDID, so the kernel patch attaches a synthesized one
+    /// (`hdr-mojito/mojito-rgb.bin`: base checksum 0xd8, CTA checksum 0xc7, RGB 4:4:4 only, no
+    /// YCC colorimetry). This is the blob niri reads from the connector's `EDID` property; it
+    /// must decode through the same libdisplay-info niri uses to PQ + BT.2020 RGB with the real
+    /// panel luminances, or `hdr_supported` stays false and DSI-1 can never signal HDR.
+    #[test]
+    fn y900_mojito_rgb_edid_carries_pq_bt2020_rgb_and_panel_luminances() {
+        const EDID: [u8; 256] = [
+            0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x30, 0xae, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x24, 0x01, 0x04, 0xb0, 0x1c, 0x12, 0x78, 0x06, 0xee, 0x91, 0xa3,
+            0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x20, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x18, 0x8c,
+            0x00, 0x54, 0xf1, 0x00, 0x2c, 0xa1, 0xa0, 0x34, 0xa2, 0x04, 0x13, 0xb7, 0x10, 0x00,
+            0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x59, 0x39, 0x30, 0x30, 0x20, 0x31, 0x33,
+            0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0xd8, 0x02, 0x03, 0x12, 0x80, 0xe2, 0x00, 0x4a, 0xe3, 0x05, 0x80, 0x00, 0xe6,
+            0x06, 0x05, 0x01, 0x93, 0x73, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xc7,
+        ];
+
+        // Both blocks must be checksum-valid (0xd8 / 0xc7): earlier candidate data changed the
+        // CTA bytes without recomputing its checksum, which fails EDID conformance even though
+        // libdisplay-info still yields the HDR block.
+        let base_sum: u8 = EDID[..128].iter().fold(0, |sum, b| sum.wrapping_add(*b));
+        let cta_sum: u8 = EDID[128..].iter().fold(0, |sum, b| sum.wrapping_add(*b));
+        assert_eq!((base_sum, cta_sum), (0, 0), "EDID checksums must be valid");
+        assert_eq!(EDID[127], 0xd8);
+        assert_eq!(EDID[255], 0xc7);
+
+        let info = libdisplay_info::info::Info::parse_edid(&EDID).expect("EDID must parse");
+        let hdr = EdidHdrInfo::from_edid(&info);
+        assert!(hdr.pq, "ST2084 PQ must be advertised");
+        assert!(hdr.bt2020_rgb, "BT.2020 RGB colorimetry must be advertised");
+        // RGB-only panel: advertising YCC colorimetry would let the connector be driven in a
+        // YUV mode the DPU colour path is not set up for.
+        let colorimetry = info.supported_signal_colorimetry();
+        assert!(!colorimetry.bt2020_ycc, "must not advertise BT.2020 YCC");
+        assert!(!colorimetry.bt2020_cycc, "must not advertise BT.2020 cYCC");
+        assert_eq!(hdr.max_luminance, 1207);
+        assert_eq!(hdr.max_frame_avg_luminance, 604);
+        // 0.09 cd/m² in the infoframe's 0.0001 cd/m² units; libdisplay-info's float conversion
+        // lands on 899..900 depending on the exact code, so don't pin a single LSB.
+        assert!(
+            (895..=905).contains(&hdr.min_luminance),
+            "min luminance {}",
+            hdr.min_luminance
+        );
     }
 
     #[test]

@@ -324,9 +324,8 @@ output "HDMI-A-1" {
 <sup>Since: next release</sup>
 
 > [!CAUTION]
-> HDR support is experimental and currently limited to a **single fullscreen application**.
-> There is no color-managed compositing yet, so HDR will only look correct when one HDR
-> application is fullscreen and alone on the output.
+> HDR support is experimental. In `auto` mode, use one fullscreen HDR application.
+> For mixed SDR and HDR windows, see `mode="on"` below.
 
 Opts this output into HDR. When present, niri:
 
@@ -338,8 +337,11 @@ Opts this output into HDR. When present, niri:
   to SDR when it stops.
 
 With no `hdr` node on any output, color management is not advertised at all and behavior is unchanged.
-HDR signalling only works on the TTY backend, and requires a GPU/display that exposes the HDR
-connector properties (amdgpu, recent Intel, and nvidia do).
+HDR signalling only works on the TTY backend. In normal operation niri requires PQ in the
+display metadata, the BT.2020 RGB and HDR connector properties, and a renderable scanout
+format with at least 10 bits per channel. If only an 8-bit buffer is available the desktop
+stays SDR. Reloading the config does not change an existing buffer format: request
+`max-bpc 10` at output creation if you intend to enable HDR later.
 
 The optional `mode` property controls when the output is in HDR:
 
