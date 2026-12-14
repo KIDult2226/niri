@@ -1334,6 +1334,23 @@ mod tests {
     }
 
     #[test]
+    fn layout_touch_resize_handles() {
+        // Off by default, so existing configs keep their behavior.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.layout.touch_resize_handles);
+
+        // The bare flag turns it on.
+        let parsed = do_parse(
+            r#"
+            layout {
+                touch-resize-handles
+            }
+            "#,
+        );
+        assert!(parsed.layout.touch_resize_handles);
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -2282,6 +2299,7 @@ mod tests {
                 always_center_single_column: false,
                 empty_workspace_above_first: false,
                 default_column_display: Tabbed,
+                touch_resize_handles: false,
                 gaps: 8.0,
                 struts: Struts {
                     left: FloatOrInt(

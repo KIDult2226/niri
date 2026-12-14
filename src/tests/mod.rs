@@ -22,6 +22,7 @@ mod remove_output;
 mod screen_rotation;
 mod text_input_activation;
 mod text_input_retap;
+mod touch_resize_handles;
 mod touch_takeover;
 mod transactions;
 mod virtual_pointer;

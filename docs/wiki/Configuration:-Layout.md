@@ -10,6 +10,7 @@ layout {
     center-focused-column "never"
     always-center-single-column
     empty-workspace-above-first
+    touch-resize-handles
     default-column-display "tabbed"
     background-color "#003300"
     fullscreen-backdrop-color "#000000ff"
@@ -140,6 +141,26 @@ If set, niri will always center a single column on a workspace, regardless of th
 ```kdl
 layout {
     always-center-single-column
+}
+```
+
+### `touch-resize-handles`
+
+Draws four small rounded grips at the corners of every window. Dragging a left grip
+sideways resizes the window from its left edge, dragging a right grip from its right
+edge; only the width follows the finger, and the height never changes. This works for
+tiled and floating windows, focused or not, with or without client-side decorations.
+
+The grips do not steal taps or vertical scrolling: a touch on a corner stays a normal
+click (the client's close/back buttons and text fields keep working) or a scroll, and
+only a deliberate horizontal drag past a small threshold turns it into a resize.
+The grips are not drawn in the overview, on the lock screen, for fullscreen/maximized
+windows, or in screenshots and screencasts. They are touch-only; the mouse and stylus
+behave as before.
+
+```kdl
+layout {
+    touch-resize-handles
 }
 ```
 

@@ -1987,6 +1987,51 @@ impl<W: LayoutElement> Workspace<W> {
             })
     }
 
+    /// The touch corner grip under `pos`, if the topmost tile there has one.
+    ///
+    /// Unlike [`Self::resize_edges_under`], this never falls through to a lower tile: the
+    /// first tile that contains the point owns it, so a window that is covered by another
+    /// (even where the covering one has no grip) never shows or accepts grips.
+    pub fn resize_handle_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(&W, super::resize_handle::ResizeHandle)> {
+        fn check<'a, W: LayoutElement>(
+            tile: &'a Tile<W>,
+            tile_pos: Point<f64, Logical>,
+            pos: Point<f64, Logical>,
+        ) -> Option<Option<(&'a W, super::resize_handle::ResizeHandle)>> {
+            let size = tile.tile_size().to_f64();
+            let pos_within_tile = pos - tile_pos;
+            if pos_within_tile.x < 0.
+                || pos_within_tile.y < 0.
+                || pos_within_tile.x >= size.w
+                || pos_within_tile.y >= size.h
+            {
+                return None;
+            }
+            Some(tile.resize_handle_hit(pos_within_tile).map(|h| (tile.window(), h)))
+        }
+
+        // Same order as window_under(): floating on top, then the scrolling columns.
+        if self.is_floating_visible() {
+            for (tile, tile_pos) in self.floating.tiles_with_render_positions() {
+                if let Some(hit) = check(tile, tile_pos, pos) {
+                    return hit;
+                }
+            }
+        }
+        for (tile, tile_pos, visible) in self.scrolling.tiles_with_render_positions() {
+            if !visible {
+                continue;
+            }
+            if let Some(hit) = check(tile, tile_pos, pos) {
+                return hit;
+            }
+        }
+        None
+    }
+
     pub fn descendants_added(&mut self, id: &W::Id) -> bool {
         self.floating.descendants_added(id)
     }

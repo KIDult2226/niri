@@ -25,6 +25,8 @@ pub struct Layout {
     pub always_center_single_column: bool,
     pub empty_workspace_above_first: bool,
     pub default_column_display: ColumnDisplay,
+    /// Draw touch corner grips on windows and let them resize the window width.
+    pub touch_resize_handles: bool,
     pub gaps: f64,
     pub struts: Struts,
     pub background_color: Color,
@@ -50,6 +52,7 @@ impl Default for Layout {
             always_center_single_column: false,
             empty_workspace_above_first: false,
             default_column_display: ColumnDisplay::Normal,
+            touch_resize_handles: false,
             gaps: 16.,
             struts: Struts::default(),
             preset_window_heights: vec![
@@ -75,6 +78,7 @@ impl MergeWith<LayoutPart> for Layout {
             insert_hint,
             always_center_single_column,
             empty_workspace_above_first,
+            touch_resize_handles,
             gaps,
         );
 
@@ -129,6 +133,8 @@ pub struct LayoutPart {
     pub always_center_single_column: Option<Flag>,
     #[knuffel(child)]
     pub empty_workspace_above_first: Option<Flag>,
+    #[knuffel(child)]
+    pub touch_resize_handles: Option<Flag>,
     #[knuffel(child, unwrap(argument, str))]
     pub default_column_display: Option<ColumnDisplay>,
     #[knuffel(child, unwrap(argument))]

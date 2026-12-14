@@ -110,6 +110,7 @@ mod minimized;
 pub mod monitor;
 pub mod open_morph;
 pub mod opening_window;
+pub mod resize_handle;
 pub mod scrolling;
 pub mod shadow;
 pub mod ssd_titlebar;
@@ -1587,6 +1588,22 @@ impl<W: LayoutElement> Layout<W> {
         false
     }
 
+    /// Highlights one corner grip of `window`, or clears it. Returns whether a tile changed.
+    pub fn set_resize_handle_press(
+        &mut self,
+        window: &W::Id,
+        pressed: Option<resize_handle::ResizeHandle>,
+    ) -> bool {
+        for ws in self.workspaces_mut() {
+            for tile in ws.tiles_mut() {
+                if tile.window().id() == window {
+                    return tile.set_resize_handle_press(pressed);
+                }
+            }
+        }
+        false
+    }
+
     /// The tile rectangle of the window with this surface, in output-local coordinates.
     pub fn ssd_bar_rect_for(&self, wl_surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
         for (_, _, ws) in self.workspaces() {
@@ -2698,6 +2715,16 @@ impl<W: LayoutElement> Layout<W> {
         mon.resize_edges_under(pos_within_output)
     }
 
+    /// The touch corner grip under a point in output-local coordinates.
+    pub fn resize_handle_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, resize_handle::ResizeHandle)> {
+        let mon = self.monitor_for_output(output)?;
+        mon.resize_handle_under(pos_within_output)
+    }
+
     pub fn workspace_under(
         &self,
         extended_bounds: bool,
@@ -3126,10 +3153,23 @@ impl<W: LayoutElement> Layout<W> {
         false
     }
 
-    pub fn update_render_elements(&mut self, output: Option<&Output>) {
+    pub fn update_render_elements(
+        &mut self,
+        output: Option<&Output>,
+        show_resize_handles: bool,
+    ) {
         let _span = tracy_client::span!("Layout::update_render_elements");
 
         self.update_render_elements_time = self.clock.now();
+
+        // Touch corner grips are on-screen chrome: never draw them in the overview, where
+        // the windows below are scaled and moved.
+        let show_resize_handles = show_resize_handles && self.overview_progress.is_none();
+        for ws in self.workspaces_mut() {
+            for tile in ws.tiles_mut() {
+                tile.set_resize_handles_visible(show_resize_handles);
+            }
+        }
 
         let zoom = self.overview_zoom();
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {

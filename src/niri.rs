@@ -555,6 +555,12 @@ pub struct Niri {
     /// Published as a one-shot [`niri_ipc::Event::TextInputRetapped`] on a real short tap/click.
     pub text_input_retap: TextInputRetap,
 
+    /// Corner-grip candidates for touch window resizing (see `input::touch_resize`).
+    pub touch_resize: crate::input::touch_resize::TouchResizeHandles,
+    /// The window and grip currently drawn highlighted.
+    pub touch_resize_press:
+        Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)>,
+
     pub satellite: Option<Satellite>,
 
     #[cfg(feature = "xdp-gnome-screencast")]
@@ -3907,6 +3913,8 @@ impl Niri {
             ipc_server,
             text_input_active: false,
             text_input_retap: TextInputRetap::default(),
+            touch_resize: Default::default(),
+            touch_resize_press: None,
             ipc_outputs_changed: false,
 
             satellite: None,
@@ -5579,7 +5587,13 @@ impl Niri {
 
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
         self.update_xray_render_elements(output);
-        self.layout.update_render_elements(output);
+        let show_resize_handles = self.config.borrow().layout.touch_resize_handles
+            && !self.is_locked()
+            && !self.screenshot_ui.is_open()
+            && self.window_mru_ui.output().is_none()
+            && !self.exit_confirm_dialog.is_open();
+        self.layout
+            .update_render_elements(output, show_resize_handles);
 
         for (out, state) in self.output_state.iter_mut() {
             if output.is_none_or(|output| out == output) {
@@ -8290,6 +8304,30 @@ impl Niri {
             .text_input()
             .with_active_text_input(|_, surface| focused = Some(surface.clone()));
         focused.map(|surface| self.find_root_shell_surface(&surface))
+    }
+
+    /// Highlights a touch resize grip on its window, or clears the highlight.
+    ///
+    /// Any previously highlighted grip is cleared first, and a redraw is queued only when
+    /// the highlight actually moves.
+    pub fn set_touch_resize_handle_press(
+        &mut self,
+        press: Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)>,
+    ) {
+        if self.touch_resize_press == press {
+            return;
+        }
+
+        if let Some((window, _)) = self.touch_resize_press.take() {
+            self.layout.set_resize_handle_press(&window, None);
+        }
+        if let Some((window, handle)) = &press {
+            self.layout
+                .set_resize_handle_press(window, Some(*handle));
+        }
+
+        self.touch_resize_press = press;
+        self.queue_redraw_all();
     }
 
     /// The given surface's root, but only if it currently holds text-input edit focus.

@@ -41,7 +41,7 @@ use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
@@ -84,6 +84,7 @@ pub mod swipe_tracker;
 pub mod text_input_retap;
 pub mod touch_edge_swipe;
 pub mod touch_overview_grab;
+pub mod touch_resize;
 pub mod touch_swipe_grab;
 pub mod touch_swipe_tracker;
 
@@ -363,6 +364,8 @@ impl State {
                 }
             }
             self.niri.touch_swipe_tracker.reset();
+            self.niri.touch_resize.reset();
+            self.niri.set_touch_resize_handle_press(None);
             if self.niri.touch_edge_swipe_tracker.reset() {
                 self.end_touch_edge_overview();
             }
@@ -5244,6 +5247,100 @@ impl State {
         handle.cancel(self);
     }
 
+    /// The corner grip under a touch down, if grips are enabled and the topmost content
+    /// there is a resizable window.
+    ///
+    /// Layer surfaces (bar, dock, keyboard), the lock screen, modals and the overview own
+    /// the point instead, and the grip's window must be the same window the touch would
+    /// otherwise reach, so covered windows never accept grips.
+    fn touch_resize_grip_under(
+        &self,
+        pos: Point<f64, Logical>,
+        under: &crate::niri::PointContents,
+    ) -> Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)> {
+        if !self.niri.config.borrow().layout.touch_resize_handles {
+            return None;
+        }
+        if under.layer.is_some() || under.overview {
+            return None;
+        }
+        if self.niri.screenshot_ui.is_open()
+            || self.niri.window_mru_ui.is_open()
+            || self.niri.exit_confirm_dialog.is_open()
+        {
+            return None;
+        }
+
+        let (under_window, _) = under.window.as_ref()?;
+        let (output, pos_within_output) = self.niri.output_under(pos)?;
+        let (mapped, handle) = self
+            .niri
+            .layout
+            .resize_handle_under(output, pos_within_output)?;
+        if &mapped.window != under_window {
+            return None;
+        }
+        Some((mapped.window.clone(), handle))
+    }
+
+    /// Drops a pending grip press, e.g. when a gesture takes the touch stream over.
+    fn cancel_touch_resize_press(&mut self) {
+        self.niri.touch_resize.cancel();
+        self.niri.set_touch_resize_handle_press(None);
+    }
+
+    /// Turns a grip drag into an interactive width resize of its window.
+    ///
+    /// The client's touch is cancelled first: it must not keep a drag that the compositor
+    /// now uses for the resize. The grab starts at the current finger position, so the edge
+    /// does not jump by the drag threshold.
+    fn start_touch_resize(
+        &mut self,
+        handle: &TouchHandle<State>,
+        start: crate::input::touch_resize::ResizeStart,
+        location: Point<f64, Logical>,
+        time: InputTime,
+    ) -> bool {
+        if !start.window.alive() {
+            return false;
+        }
+        if !self
+            .niri
+            .layout
+            .interactive_resize_begin(start.window.clone(), start.handle.edge())
+        {
+            return false;
+        }
+
+        // Cancel, never lift: a lift would be a click at the corner, where a CSD app may
+        // have its close or back button.
+        self.cancel_client_touch_sequence(handle, time);
+        self.niri.text_input_retap.cancel_touch();
+
+        let start_data = TouchGrabStartData {
+            focus: None,
+            slot: start.slot,
+            location,
+        };
+        let grab = ResizeGrab::new(AnyStartData::Touch(start_data), start.window.clone());
+        let serial = SERIAL_COUNTER.next_serial();
+        handle.unset_grab(self);
+        handle.set_grab(self, grab, serial);
+        handle.motion(
+            self,
+            None,
+            &TouchMotionEvent {
+                slot: start.slot,
+                location,
+                time,
+            },
+        );
+
+        self.niri.pointer_visibility = PointerVisibility::Disabled;
+        self.niri.queue_redraw_all();
+        true
+    }
+
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -5348,6 +5445,22 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
 
         let under = self.niri.contents_under(pos);
+
+        // Corner grips: arm a candidate but still deliver the touch to the surface, so a
+        // tap on the corner (where client close/back buttons live) and a vertical scroll
+        // keep working. Only a horizontal drag takes the stream over; see on_touch_motion.
+        let resize_grip = if !handle.is_grabbed()
+            || handle
+                .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
+                .unwrap_or(false)
+        {
+            self.touch_resize_grip_under(pos, &under)
+        } else {
+            None
+        };
+        let resize_grip_hit = resize_grip.is_some();
+        let press = self.niri.touch_resize.touch_down(slot, resize_grip, pos);
+        self.niri.set_touch_resize_handle_press(press);
 
         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
         let mods = self.niri.seat.get_keyboard().unwrap().modifier_state();
@@ -5454,14 +5567,17 @@ impl State {
                             SsdHit::Title => {
                                 // A single finger on the title drags the window; MoveGrab's
                                 // recognizing state means a tap still just activates it.
-                                if let Some(grab) = MoveGrab::new(
-                                    self,
-                                    AnyStartData::Touch(start_data),
-                                    window.clone(),
-                                    false,
-                                    None,
-                                ) {
-                                    handle.set_grab(self, grab, serial);
+                                // A corner-grip press keeps this drag for a possible resize.
+                                if !resize_grip_hit {
+                                    if let Some(grab) = MoveGrab::new(
+                                        self,
+                                        AnyStartData::Touch(start_data),
+                                        window.clone(),
+                                        false,
+                                        None,
+                                    ) {
+                                        handle.set_grab(self, grab, serial);
+                                    }
                                 }
                             }
                         }
@@ -5604,6 +5720,11 @@ impl State {
 
         self.sync_touch_debug_log();
 
+        // A corner-grip press that never became a drag ends with this finger; keep the
+        // highlight only while its own finger is still down.
+        let press = self.niri.touch_resize.touch_up(slot);
+        self.niri.set_touch_resize_handle_press(press);
+
         // Touch point visualization: the dot remembers its position, so the
         // (positionless) up event just starts its fade-out.
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
@@ -5710,6 +5831,15 @@ impl State {
         // Track movement so a swipe or drag is not mistaken for a retap.
         self.niri.text_input_retap.touch_motion(slot, pos);
 
+        // A corner-grip press becomes a width resize only once the finger clearly drags
+        // sideways. Until then the touch belongs to the surface (tap or scroll).
+        if let Some(start) = self.niri.touch_resize.touch_motion(slot, pos) {
+            self.niri.set_touch_resize_handle_press(None);
+            if self.start_touch_resize(&handle, start, pos, evt.time()) {
+                return;
+            }
+        }
+
         // Touch point visualization (pure observer; never consumes events).
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
             && !self.niri.touch_points.is_empty()
@@ -5747,6 +5877,7 @@ impl State {
                     if no_real_grab {
                         debug!("touch: gesture recognised, taking the touch stream");
                         self.niri.text_input_retap.cancel_touch();
+                        self.cancel_touch_resize_press();
                         // Cancel, never lift: a lift would be a tap at the
                         // spot the client last saw the finger.
                         self.cancel_client_touch_sequence(&handle, evt.time());
@@ -5981,6 +6112,7 @@ impl State {
                     // swallows the rest: a synthetic lift here is a tap at the
                     // icon, so dragging up to cancel a Dock launch would start
                     // the app instead. The finger now owns the Overview.
+                    self.cancel_touch_resize_press();
                     self.cancel_client_touch_sequence(&handle, evt.time());
 
                     let start_data = TouchGrabStartData {
@@ -6038,6 +6170,7 @@ impl State {
                         // Cancel the touch the client already saw before
                         // do_action() drops the grab: a synthetic lift would be
                         // a zero-distance tap on the surface under the finger.
+                        self.cancel_touch_resize_press();
                         self.cancel_client_touch_sequence(&handle, evt.time());
 
                         // do_action() cancels active touches itself, but the
@@ -6141,6 +6274,8 @@ impl State {
 
         // Reset the pre-grab tracker so stale state doesn't carry over.
         self.niri.touch_swipe_tracker.reset();
+        self.niri.touch_resize.reset();
+        self.niri.set_touch_resize_handle_press(None);
         self.niri.touch_input_suspended = false;
         self.niri.text_input_retap.cancel_touch();
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off

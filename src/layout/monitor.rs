@@ -1643,6 +1643,22 @@ impl<W: LayoutElement> Monitor<W> {
         ws.resize_edges_under(pos_within_output - geo.loc)
     }
 
+    /// The touch corner grip under an output-local point, if any.
+    ///
+    /// Grips do not exist in the overview, and a monitor without a workspace under the point
+    /// has none either.
+    pub fn resize_handle_under(
+        &self,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, super::resize_handle::ResizeHandle)> {
+        if self.overview_progress.is_some() {
+            return None;
+        }
+
+        let (ws, geo) = self.workspace_under(pos_within_output)?;
+        ws.resize_handle_under(pos_within_output - geo.loc)
+    }
+
     pub(super) fn insert_position(
         &self,
         pos_within_output: Point<f64, Logical>,

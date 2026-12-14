@@ -19,6 +19,7 @@ use super::{
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
+use crate::layout::resize_handle::{ResizeHandle, GRIP_RADIUS};
 use crate::layout::SizingMode;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
@@ -128,6 +129,13 @@ pub struct Tile<W: LayoutElement> {
 
     /// Compositor-drawn titlebar, when the window rule opts in.
     ssd: Option<SsdTitlebarState>,
+
+    /// Corner grip under a finger, drawn highlighted. Owned by the input layer so the tile
+    /// can render through `&self`.
+    resize_handle_press: Cell<Option<super::resize_handle::ResizeHandle>>,
+
+    /// Whether corner grips should be drawn this frame (set by `Layout::update_render_elements`).
+    resize_handles_visible: Cell<bool>,
 
     /// The view size for the tile's workspace.
     ///
@@ -261,6 +269,8 @@ impl<W: LayoutElement> Tile<W> {
             placeholder_hidden_until: Cell::new(None),
             rounded_corner_damage: Default::default(),
             ssd,
+            resize_handle_press: Cell::new(None),
+            resize_handles_visible: Cell::new(false),
             view_size,
             scale,
             clock,
@@ -1001,6 +1011,38 @@ impl<W: LayoutElement> Tile<W> {
         ssd_titlebar::hit(bar.size, ssd.style(), point - bar.loc)
     }
 
+    /// Distance from the tile's top edge to the window content: the border plus any
+    /// compositor-drawn titlebar. Top corner grips start below it.
+    fn resize_handle_top_inset(&self) -> f64 {
+        self.effective_border_width().unwrap_or(0.) + self.ssd_bar_height()
+    }
+
+    /// The touch corner grip under a tile-local point, if this tile can be resized.
+    pub fn resize_handle_hit(&self, point: Point<f64, Logical>) -> Option<ResizeHandle> {
+        if !self.sizing_mode.is_normal() {
+            return None;
+        }
+        ResizeHandle::hit(
+            self.tile_size().to_f64(),
+            self.resize_handle_top_inset(),
+            point,
+        )
+    }
+
+    /// Highlights or clears one corner grip. Returns whether the render state changed.
+    pub fn set_resize_handle_press(&self, pressed: Option<ResizeHandle>) -> bool {
+        if self.resize_handle_press.get() == pressed {
+            return false;
+        }
+        self.resize_handle_press.set(pressed);
+        true
+    }
+
+    /// Whether to draw the corner grips this frame.
+    pub fn set_resize_handles_visible(&self, visible: bool) {
+        self.resize_handles_visible.set(visible);
+    }
+
     /// Returns the location of the window's visual geometry within this Tile.
     pub fn window_loc(&self) -> Point<f64, Logical> {
         let mut loc = Point::from((0., 0.));
@@ -1340,6 +1382,71 @@ impl<W: LayoutElement> Tile<W> {
         ssd.render(renderer.as_gles_renderer(), location, bar, radius, scale.x)
     }
 
+    /// Draws the four touch corner grips for this window.
+    ///
+    /// The grips are two nested filled rounded rects: a dark rim under a light fill, which
+    /// stays visible on light and dark window content. Pressing one tints the fill with the
+    /// accent color. They only exist in the on-screen render (`ctx.show_resize_handles`),
+    /// so screenshots, screencasts and the overview never show them.
+    fn render_resize_handles<R: NiriRenderer>(
+        &self,
+        ctx: &mut RenderCtx<R>,
+        location: Point<f64, Logical>,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        if ctx.target != RenderTarget::Output {
+            // Screenshots and screencasts never include compositor touch chrome.
+            return;
+        }
+        if !self.resize_handles_visible.get() || !self.options.layout.touch_resize_handles {
+            return;
+        }
+        if !self.sizing_mode.is_normal() {
+            return;
+        }
+        // The grips are rounded; without the border shader there is nothing crisp to draw
+        // them with, so skip them (same fallback as rounded blocked-out windows).
+        if !BorderRenderElement::has_shader(ctx.renderer) {
+            return;
+        }
+
+        let scale = Scale::from(self.scale).x as f32;
+        let size = self.tile_size().to_f64();
+        let top_inset = self.resize_handle_top_inset();
+        let pressed = self.resize_handle_press.get();
+
+        for (handle, rect) in ResizeHandle::grip_rects(size, top_inset) {
+            let active = pressed == Some(handle);
+            let rim = if active {
+                Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x6e)
+            } else {
+                Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x46)
+            };
+            let fill = if active {
+                Color::from_rgba8_unpremul(0xd0, 0xbc, 0xff, 0xe6)
+            } else {
+                Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0x8c)
+            };
+
+            push(filled_rounded_rect(
+                location + rect.loc,
+                rect.size,
+                GRIP_RADIUS + 0.75,
+                rim,
+                scale,
+            ));
+
+            let inset = Point::from((1., 1.));
+            push(filled_rounded_rect(
+                location + rect.loc + inset,
+                Size::from(((rect.size.w - 2.).max(0.), (rect.size.h - 2.).max(0.))),
+                GRIP_RADIUS,
+                fill,
+                scale,
+            ));
+        }
+    }
+
     fn render_inner<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
@@ -1597,6 +1704,8 @@ impl<W: LayoutElement> Tile<W> {
         if let Some(elem) = self.render_ssd(ctx.renderer, location, scale) {
             push(elem.into());
         }
+
+        self.render_resize_handles(&mut ctx, location, push);
 
         if fullscreen_progress > 0. {
             let alpha = fullscreen_progress as f32;
@@ -1946,4 +2055,32 @@ impl<W: LayoutElement> Tile<W> {
         assert_abs_diff_eq!(size.w, rounded.w, epsilon = 1e-5);
         assert_abs_diff_eq!(size.h, rounded.h, epsilon = 1e-5);
     }
+}
+
+/// A filled rounded rectangle for compositor chrome, drawn with the border shader.
+///
+/// A zero border width fills the whole rounded area (same call shape as the blocked-out
+/// window path above).
+fn filled_rounded_rect<R: NiriRenderer>(
+    location: Point<f64, Logical>,
+    size: Size<f64, Logical>,
+    radius: f32,
+    color: Color,
+    scale: f32,
+) -> TileRenderElement<R> {
+    BorderRenderElement::new(
+        size,
+        Rectangle::from_size(size),
+        GradientInterpolation::default(),
+        color,
+        color,
+        0.,
+        Rectangle::from_size(size),
+        0.,
+        CornerRadius::from(radius),
+        scale,
+        1.,
+    )
+    .with_location(location)
+    .into()
 }
