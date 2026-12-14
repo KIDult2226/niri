@@ -306,6 +306,64 @@ fn late_app_id_claims_only_its_own_origin_only_hint() {
 }
 
 #[test]
+fn app_id_arriving_after_the_first_frame_neither_retargets_nor_spends_the_hint() {
+    let mut f = setup();
+    let dir = hint_dir("post-map-app-id");
+    let hint = write_hint(&dir, "launch", APP_ID, ORIGIN, now_ms(), false);
+    f.niri().launch_hint_dir = Some(dir.clone());
+
+    // The window maps before it has any app_id, so nothing may claim the hint:
+    // an unidentified toplevel is indistinguishable from any other window that
+    // opens while the hint is fresh.
+    let (client, surface) = create_configured_window(&mut f, None);
+    let id = map_window(&mut f, client, &surface);
+    assert_eq!(tile_open_origin(&mut f, id), None);
+    assert!(
+        hint.exists(),
+        "an unidentified window must not spend the hint"
+    );
+
+    // The app_id arrives only after the window is already up, i.e. after its
+    // open animation started without an origin. That animation cannot be
+    // replayed from a later event, and the hint must not be spent here either:
+    // a hint is spent when it animates a window's first frame, not when an
+    // app_id shows up afterwards.
+    let w = f.client(client).window(&surface);
+    w.xdg_toplevel.set_app_id(APP_ID.into());
+    w.commit();
+    f.double_roundtrip(client);
+
+    let app_id = f
+        .niri()
+        .layout
+        .active_workspace()
+        .unwrap()
+        .tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().id() == id)
+        .map(|(tile, _, _)| {
+            let toplevel = tile.window().toplevel();
+            crate::utils::with_toplevel_role(toplevel, |role| role.app_id.clone())
+        })
+        .expect("window stays mapped");
+    assert_eq!(
+        app_id.as_deref(),
+        Some(APP_ID),
+        "the late app_id actually reached the compositor"
+    );
+    assert_eq!(
+        tile_open_origin(&mut f, id),
+        None,
+        "a mapped window must not be retargeted by a later app_id"
+    );
+    assert!(
+        hint.exists(),
+        "a late app_id must not spend the hint of its own launch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn parallel_windows_take_one_hint_each() {
     let mut f = setup();
     let dir = hint_dir("parallel");
