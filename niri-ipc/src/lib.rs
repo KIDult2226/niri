@@ -2301,6 +2301,15 @@ pub enum Event {
         /// Whether a text-input client currently holds edit focus.
         active: bool,
     },
+    /// The user tapped the focused text-input editor again.
+    ///
+    /// One-shot event: it is not part of the replicated event-stream state, it is only sent for
+    /// a real short tap or left click on the surface tree that currently holds edit focus, and it
+    /// carries no text, application, window, or coordinate information. Unlike
+    /// [`Event::TextInputActiveChanged`], it is not deduplicated: a shell may hide its on-screen
+    /// keyboard without the client re-requesting text input, so every fresh tap must be
+    /// observable.
+    TextInputRetapped {},
 }
 
 impl From<Duration> for Timestamp {
@@ -2708,6 +2717,20 @@ mod tests {
                 Event::TextInputActiveChanged { active: decoded } if decoded == active
             ));
         }
+    }
+
+    #[test]
+    fn text_input_retapped_has_exact_json() {
+        let event = Event::TextInputRetapped {};
+        let wire = r#"{"TextInputRetapped":{}}"#;
+        assert_eq!(serde_json::to_string(&event).unwrap(), wire);
+        let back: Event = serde_json::from_str(wire).unwrap();
+        assert!(matches!(back, Event::TextInputRetapped {}));
+
+        // The event must be a struct variant with an object payload, not a unit variant string.
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json["TextInputRetapped"].is_object());
+        assert!(serde_json::from_str::<Event>(r#""TextInputRetapped""#).is_err());
     }
 
     #[test]

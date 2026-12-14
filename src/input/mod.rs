@@ -83,6 +83,7 @@ pub mod scroll_swipe_gesture;
 pub mod scroll_tracker;
 pub mod spatial_movement_grab;
 pub mod swipe_tracker;
+pub mod text_input_retap;
 pub mod touch_edge_swipe;
 pub mod touch_overview_grab;
 pub mod touch_swipe_grab;
@@ -3182,6 +3183,9 @@ impl State {
         // We have an output, so we can compute the new location and focus.
         let mut new_pos = pos + event.delta();
 
+        // Track movement so a pointer drag is not mistaken for a click.
+        self.niri.text_input_retap.pointer_motion(new_pos);
+
         // We received an event for the regular pointer, so show it now.
         self.niri.pointer_visibility = PointerVisibility::Visible;
         self.niri.tablet_cursor_location = None;
@@ -3455,6 +3459,9 @@ impl State {
             return;
         };
 
+        // Track movement so a pointer drag is not mistaken for a click.
+        self.niri.text_input_retap.pointer_motion(pos);
+
         let serial = SERIAL_COUNTER.next_serial();
 
         let pointer = self.niri.seat.get_pointer().unwrap();
@@ -3571,6 +3578,11 @@ impl State {
 
         let button_state = event.state();
 
+        // A new press starts a fresh retap candidate; releases validate it at the end.
+        if ButtonState::Pressed == button_state {
+            self.niri.text_input_retap.cancel();
+        }
+
         if ButtonState::Pressed == button_state {
             self.niri.finish_rotation_at(pointer.current_location());
             self.niri
@@ -3587,12 +3599,14 @@ impl State {
         if ButtonState::Released == button_state {
             if let Some(bind) = self.niri.pending_mouse_release_binds.remove(&button_code) {
                 self.niri.suppressed_buttons.remove(&button_code);
+                self.niri.text_input_retap.cancel();
                 self.handle_bind(bind, false, event.time());
                 return;
             }
         }
 
         if self.niri.suppressed_buttons.remove(&button_code) {
+            self.niri.text_input_retap.cancel();
             return;
         }
 
@@ -3976,6 +3990,13 @@ impl State {
             }
         }
 
+        // A retap candidate only starts for a plain primary press (no compositor grab). Check
+        // before pointer.button(), which installs Smithay's click grab.
+        let retap_press = ButtonState::Pressed == button_state
+            && button == Some(MouseButton::Left)
+            && !pointer.is_grabbed()
+            && !self.niri.screenshot_ui.is_open();
+
         pointer.button(
             self,
             &ButtonEvent {
@@ -3986,6 +4007,26 @@ impl State {
             },
         );
         pointer.frame(self);
+
+        // A complete primary click on the focused editor asks the shell to re-show the keyboard.
+        if retap_press {
+            let location = pointer.current_location();
+            let under = self.niri.contents_under(location);
+            self.niri.text_input_retap_pointer_down(
+                under.surface.as_ref().map(|(surface, _)| surface),
+                location,
+                Duration::from_micros(event.time().micros()),
+            );
+        } else if ButtonState::Released == button_state && button == Some(MouseButton::Left) {
+            if let Some(mut tap) = self
+                .niri
+                .text_input_retap
+                .pointer_up(Duration::from_micros(event.time().micros()))
+            {
+                tap.position = pointer.current_location();
+                self.niri.finish_text_input_retap(tap);
+            }
+        }
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
@@ -5426,6 +5467,20 @@ impl State {
             self.niri.focus_layer_surface_if_on_demand(under.layer);
         };
 
+        // Record a possible text-input retap. Compositor grabs started above (overview,
+        // titlebar, move) and any non-first finger never qualify.
+        let retap_surface = if handle.is_grabbed() {
+            None
+        } else {
+            under.surface.as_ref().map(|(surface, _)| surface.clone())
+        };
+        self.niri.text_input_retap_touch_down(
+            slot,
+            retap_surface.as_ref(),
+            pos,
+            Duration::from_micros(evt.time().micros()),
+        );
+
         handle.down(
             self,
             under.surface,
@@ -5596,6 +5651,11 @@ impl State {
             );
         }
 
+        // A short, still release on the focused editor asks the shell to re-show the keyboard.
+        if let Some(tap) = self.niri.text_input_retap.touch_up(slot, timestamp) {
+            self.niri.finish_text_input_retap(tap);
+        }
+
         // Run a deferred discrete-gesture action now that all grab callbacks
         // (and the seat's touch lock) have returned.
         if let Some(action) = self.niri.pending_touch_action.take() {
@@ -5618,6 +5678,9 @@ impl State {
         let slot = evt.slot();
 
         self.sync_touch_debug_log();
+
+        // Track movement so a swipe or drag is not mistaken for a retap.
+        self.niri.text_input_retap.touch_motion(slot, pos);
 
         // Touch point visualization (pure observer; never consumes events).
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
@@ -5655,6 +5718,7 @@ impl State {
                             .unwrap_or(false);
                     if no_real_grab {
                         debug!("touch: gesture recognised, taking the touch stream");
+                        self.niri.text_input_retap.cancel_touch();
                         handle.unset_grab(self);
                         for tracked_slot in
                             self.niri.touch_swipe_tracker.slots().collect::<Vec<_>>()
@@ -6088,6 +6152,7 @@ impl State {
         // Reset the pre-grab tracker so stale state doesn't carry over.
         self.niri.touch_swipe_tracker.reset();
         self.niri.touch_input_suspended = false;
+        self.niri.text_input_retap.cancel_touch();
         if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
             && !self.niri.touch_points.is_empty()
         {

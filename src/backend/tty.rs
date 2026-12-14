@@ -89,6 +89,24 @@ use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOri
 const SUPPORTED_COLOR_FORMATS_10BIT: [Fourcc; 3] =
     [Fourcc::Abgr2101010, Fourcc::Argb8888, Fourcc::Abgr8888];
 
+/// Opt-in SDR 10-bit scanout format (`max-bpc 10` with no `hdr` node).
+///
+/// ARGB2101010 is the only 10-bit fourcc that both the Y900 msm/DPU primary
+/// plane advertises and Mesa can actually allocate, import and render into
+/// (QCOM_COMPRESSED and LINEAR). XRGB2101010 is advertised by the plane but is
+/// not framebuffer-complete in Mesa on this stack, and ABGR2101010 is absent
+/// from the plane list. 8-bit fallbacks are appended from SDR_COLOR_FORMATS.
+const SDR_10BIT_COLOR_FORMAT: Fourcc = Fourcc::Argb2101010;
+
+/// Whether the output explicitly asks for 10-bit SDR scanout.
+///
+/// Only the exact `max-bpc 10` opts in. Every other value (including 12/16)
+/// keeps the pre-existing format selection, so default and existing configs
+/// behave exactly as before this opt-in existed.
+fn sdr_10bit_requested(max_bpc: Option<niri_config::output::MaxBpc>) -> bool {
+    max_bpc.is_some_and(|bpc| bpc.0 == niri_ipc::MaxBpc::_10)
+}
+
 // Smithay should fall back to Xrgb/Xbgr automatically if needed.
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
 
@@ -1642,24 +1660,50 @@ impl Tty {
         // driver that hangs on 10-bit scanout (set the var -> boots fine) from one that hangs on the
         // HDR infoframe commit itself (still hangs). Remove once HDR on nvidia is understood.
         let force_8bit = std::env::var_os("NIRI_HDR_FORCE_8BIT").is_some();
-        let mut using_10bit_formats = config.hdr.is_some() && hdr_supported && !force_8bit;
+        // Opt-in 10-bit SDR: `max-bpc 10` without an `hdr` node. This never
+        // enables HDR signalling; with an `hdr` node the HDR path below is
+        // unchanged (including when the connector does not support HDR).
+        let hdr_formats = config.hdr.is_some() && hdr_supported;
+        let ten_bit_sdr = config.hdr.is_none() && sdr_10bit_requested(config.max_bpc);
+        let mut using_10bit_formats = (hdr_formats || ten_bit_sdr) && !force_8bit;
         let mut hdr_color_formats = Vec::new();
 
         let mut color_formats: &[Fourcc] = if self.config.borrow().debug.disable_10bit_output {
             &SUPPORTED_COLOR_FORMATS[..]
         } else {
             if using_10bit_formats {
+                // HDR probes every HDR format separately; the SDR opt-in only
+                // probes its single plane-supported 10-bit format.
+                let probe_formats: Vec<Fourcc> = if hdr_formats {
+                    HDR_FP16_COLOR_FORMATS
+                        .iter()
+                        .chain(HDR_TEN_BIT_COLOR_FORMATS.iter())
+                        .copied()
+                        .collect()
+                } else {
+                    vec![SDR_10BIT_COLOR_FORMAT]
+                };
+
                 // Do a throwaway compositor + render_frame probe for each HDR format separately.
                 // Some drivers can render into AR30/AB30 but not XR30/XB30; treating 10-bit as a
                 // boolean capability would either pick a broken format or fall back too far to 8-bit.
                 // FP16 is probed first: when it works it has 16-bit precision instead of 10.
-                for format in HDR_FP16_COLOR_FORMATS
-                    .iter()
-                    .chain(HDR_TEN_BIT_COLOR_FORMATS.iter())
-                {
-                    let surface = device
-                        .drm
-                        .create_surface(crtc, mode, &[connector.handle()])?;
+                for format in probe_formats {
+                    let surface = match device.drm.create_surface(crtc, mode, &[connector.handle()])
+                    {
+                        Ok(surface) => surface,
+                        // Preserve the HDR path's abort-on-failure behavior.
+                        Err(err) if hdr_formats => return Err(err.into()),
+                        // The SDR opt-in must fall back to 8-bit instead.
+                        Err(err) => {
+                            warn!(
+                                connector = connector_name,
+                                ?format,
+                                "could not create a DRM surface to probe 10-bit format: {err:?}"
+                            );
+                            continue;
+                        }
+                    };
 
                     let mut compositor: GbmDrmCompositor = match DrmCompositor::new(
                         OutputModeSource::Auto(output.downgrade()),
@@ -1667,7 +1711,7 @@ impl Tty {
                         None,
                         device.allocator.clone(),
                         GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
-                        std::iter::once(*format),
+                        std::iter::once(format),
                         render_formats.clone(),
                         device.drm.cursor_size(),
                         Some(device.gbm.clone()),
@@ -1717,7 +1761,9 @@ impl Tty {
                                 ?format,
                                 "could not probe HDR format renderability: {err:?}"
                             );
-                            *format != Fourcc::Abgr16161616f
+                            // In HDR mode keep non-FP16 formats for the real
+                            // render path; the SDR opt-in must fall back.
+                            hdr_formats && format != Fourcc::Abgr16161616f
                         }
                     };
 
@@ -1729,15 +1775,22 @@ impl Tty {
                             ?format,
                             "keeping renderable HDR format"
                         );
-                        hdr_color_formats.push(*format);
+                        hdr_color_formats.push(format);
                     }
                 }
 
                 if hdr_color_formats.is_empty() {
-                    warn!(
-                        connector = connector_name,
-                        "GPU can scan out but not render into any HDR format; using an 8-bit HDR framebuffer"
-                    );
+                    if hdr_formats {
+                        warn!(
+                            connector = connector_name,
+                            "GPU can scan out but not render into any HDR format; using an 8-bit HDR framebuffer"
+                        );
+                    } else {
+                        warn!(
+                            connector = connector_name,
+                            "10-bit SDR scanout is not usable; using an 8-bit framebuffer"
+                        );
+                    }
                     using_10bit_formats = false;
                 } else {
                     hdr_color_formats.extend(SDR_COLOR_FORMATS);
@@ -4185,9 +4238,12 @@ mod tests {
 
     use smithay::wayland::color::management::ImageDescription;
 
+    use smithay::backend::allocator::Fourcc;
+
     use crate::backend::tty::{
         build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,
-        gamma_lut_transition, EdidHdrInfo, GammaLutTransition,
+        gamma_lut_transition, sdr_10bit_requested, EdidHdrInfo, GammaLutTransition,
+        SDR_10BIT_COLOR_FORMAT, SDR_COLOR_FORMATS,
     };
 
     #[test]
@@ -4450,6 +4506,38 @@ mod tests {
             gamma_lut_transition(true, false),
             GammaLutTransition::Restore
         );
+    }
+
+    #[test]
+    fn sdr_10bit_opt_in_is_explicit_max_bpc_10() {
+        use niri_config::output::MaxBpc as ConfigMaxBpc;
+        use niri_ipc::MaxBpc as IpcMaxBpc;
+
+        assert!(!sdr_10bit_requested(None));
+        for bpc in [
+            IpcMaxBpc::_6,
+            IpcMaxBpc::_8,
+            IpcMaxBpc::_12,
+            IpcMaxBpc::_14,
+            IpcMaxBpc::_16,
+        ] {
+            assert!(
+                !sdr_10bit_requested(Some(ConfigMaxBpc(bpc))),
+                "{bpc:?} must not opt in"
+            );
+        }
+        assert!(sdr_10bit_requested(Some(ConfigMaxBpc(IpcMaxBpc::_10))));
+    }
+
+    #[test]
+    fn sdr_10bit_uses_ar30_and_keeps_8bit_fallbacks() {
+        // ARGB2101010 is the only 10-bit fourcc accepted by both the Y900 DPU
+        // plane and Mesa; XRGB2101010 is not framebuffer-complete there and
+        // ABGR2101010 is not in the plane list.
+        assert_eq!(SDR_10BIT_COLOR_FORMAT, Fourcc::Argb2101010);
+        assert_ne!(SDR_10BIT_COLOR_FORMAT, Fourcc::Xrgb2101010);
+        assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Argb8888));
+        assert!(SDR_COLOR_FORMATS.contains(&Fourcc::Xrgb8888));
     }
 
     #[test]

@@ -603,6 +603,9 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::TextInputActiveChanged { active } => {
                         println!("Text input active: {active}");
                     }
+                    Event::TextInputRetapped {} => {
+                        println!("Text input retapped");
+                    }
                 }
             }
         }

@@ -20,6 +20,8 @@ mod pointer_warping;
 mod remove_output;
 mod screen_rotation;
 mod text_input_activation;
+mod text_input_retap;
 mod transactions;
 mod virtual_pointer;
+mod window_open_animation;
 mod window_opening;

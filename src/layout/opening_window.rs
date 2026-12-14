@@ -101,8 +101,13 @@ impl OpenAnimation {
             let area_size = Vec2::new(area.size.w as f32, area.size.h as f32);
 
             let geo_loc = Vec2::new(location.x as f32, location.y as f32);
+            // The shader anchors inside `coords_geo`, and launch origins are
+            // recorded in output coordinates, so put the origin in the window's
+            // own space before normalizing by the geometry size.
+            let window_rect = Rectangle::new(location, geo_size);
             let origin = self
                 .origin
+                .map(|origin| super::open_morph::window_relative_origin(origin, window_rect))
                 .unwrap_or_else(|| geo_size.to_point().downscale(2.));
             let geo_size = Vec2::new(geo_size.w as f32, geo_size.h as f32);
             let origin_normalized =
@@ -144,12 +149,32 @@ impl OpenAnimation {
             return Ok((elem.into(), data));
         }
 
+        let (morph_t, bounce_scale) = self.anim.morph_progress();
+        let window_rect = Rectangle::new(location, geo_size);
+        let genie_available = Shaders::get(renderer)
+            .program(ProgramType::Genie)
+            .is_some();
+
+        // Outside origins (Dock icons, bar buttons) fold through the genie
+        // funnel. It keeps the sheet narrow where it crosses the Dock, while the
+        // container transform has already covered most of the window height a
+        // couple of frames into a 150 ms transition and spills over the Dock.
+        if let super::open_morph::LaunchStyle::Genie(face) =
+            super::open_morph::launch_style(window_rect, self.origin, genie_available)
+        {
+            if let Some(elem) =
+                self.render_genie(&elem, location, geo_size, scale, alpha, morph_t, face)
+            {
+                data.id = elem.id().clone();
+                return Ok((elem.into(), data));
+            }
+        }
+
         if self.origin.is_some()
             && Shaders::get(renderer)
                 .program(ProgramType::OpenMorph)
                 .is_some()
         {
-            let (morph_t, bounce_scale) = self.anim.morph_progress();
             if let Some(elem) = self.render_morph(
                 &elem,
                 location,
@@ -164,23 +189,6 @@ impl OpenAnimation {
             }
         }
 
-        // Kept only as a fallback for renderers without the OpenMorph shader.
-        // Genie must never be the default launch animation.
-        if self.origin.is_some()
-            && Shaders::get(renderer)
-                .program(ProgramType::Genie)
-                .is_some()
-        {
-            let (morph_t, _) = self.anim.morph_progress();
-            if let Some(elem) =
-                self.render_genie(&elem, location, geo_size, scale, alpha, morph_t)
-            {
-                data.id = elem.id().clone();
-                return Ok((elem.into(), data));
-            }
-        }
-
-        let (morph_t, bounce_scale) = self.anim.morph_progress();
         let e = super::open_morph::emphasized(morph_t);
         let elem = elem.with_alpha(morph_t as f32 * alpha);
 
@@ -203,9 +211,10 @@ impl OpenAnimation {
         Ok((elem.into(), data))
     }
 
-    /// MacOS-style genie: fold the window out of an icon-sized rect at the
-    /// launch origin, when the origin is outside the window on one side (dock,
-    /// desktop edge). Interior origins use the container transform instead.
+    /// MacOS-style genie: fold the window out of the icon-sized rect at the
+    /// launch origin, through the face the origin is displaced along (dock,
+    /// desktop edge, bar button). Interior origins use the container transform
+    /// instead; see [`super::open_morph::launch_style`].
     fn render_genie(
         &self,
         elem: &OffscreenRenderElement,
@@ -214,6 +223,7 @@ impl OpenAnimation {
         scale: Scale<f64>,
         alpha: f32,
         progress: f64,
+        face: super::open_morph::LaunchFace,
     ) -> Option<ShaderRenderElement> {
         let origin = self.origin?;
         let texture = elem.texture();
@@ -227,12 +237,6 @@ impl OpenAnimation {
             Point::from((center.x - icon_size / 2., center.y - icon_size / 2.)),
             Size::from((icon_size, icon_size)),
         );
-
-        // Genie only makes sense when the launch point is outside the window;
-        // interior points (app-drawer tiles, list rows) use the container
-        // transform instead.
-        let point = center;
-        let (edge, _delta) = super::nearest_outer_edge(window, point)?;
 
         let texture_rect = [
             (offset.x / geo_size.w) as f32,
@@ -257,7 +261,10 @@ impl OpenAnimation {
             .to_f64()
             .to_logical(scale.x);
 
-        let fade = (progress / 0.04).clamp(0., 1.) as f32;
+        // Opening runs the funnel in reverse: morph 1 is the icon end, where the
+        // mouth swallows the snapshot, and 0 is the settled window.
+        let morph = 1. - progress.clamp(0., 1.);
+        let fade = super::open_morph::genie_alpha(morph);
         let uniform_rect = |r: Rectangle<f64, Logical>| {
             [
                 r.loc.x as f32,
@@ -279,8 +286,8 @@ impl OpenAnimation {
                     Uniform::new("target_rect", uniform_rect(target)),
                     Uniform::new("texture_rect", texture_rect),
                     Uniform::new("area_origin", [area.loc.x as f32, area.loc.y as f32]),
-                    Uniform::new("edge", edge),
-                    Uniform::new("morph", 1. - progress as f32),
+                    Uniform::new("edge", face.shader_index()),
+                    Uniform::new("morph", morph as f32),
                 ]),
                 HashMap::from([(String::from("niri_tex"), texture.clone())]),
                 Kind::Unspecified,

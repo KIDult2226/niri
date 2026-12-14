@@ -14,6 +14,10 @@
 
 The [desktop fork](https://github.com/KIDult2226/desktop-env-forks) pairs touch gestures, rotation and launch animations with Dux Shell. A moving finger keeps the surface chosen at touch-down; drag-and-drop still tracks the target under the finger. Mouse and keyboard remain available alongside touch.
 
+With the paired Dux Shell, a launch from the Dock opens the window from the icon and closes it back along the same path. Launches inside the window bounds keep the expanding rectangle. A short tap or primary click in an active text-input surface can request the on-screen keyboard again after dismissal; dragging and multi-touch do not request it.
+
+For SDR displays, `max-bpc 10` without `hdr` requests a 10-bit ARGB buffer when the output is created. This does not enable HDR. Unsupported formats fall back to 8-bit. Reloading a configuration alone does not recreate a running output.
+
 ## About
 
 Windows are arranged in columns on an infinite strip going to the right.

@@ -22,7 +22,7 @@ use niri_config::{
     WarpMouseToFocusMode, WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::input::{InputTime, Keycode};
+use smithay::backend::input::{InputTime, Keycode, TouchSlot};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::utils::{
@@ -147,6 +147,7 @@ use crate::handlers::{configure_lock_surface, XDG_ACTIVATION_TOKEN_TIMEOUT};
 use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::scroll_swipe_gesture::ScrollSwipeGesture;
 use crate::input::scroll_tracker::ScrollTracker;
+use crate::input::text_input_retap::{RetapTap, TextInputRetap};
 use crate::input::{
     apply_libinput_settings, mods_with_finger_scroll_binds, mods_with_horizontal_wheel_binds,
     mods_with_mouse_binds, mods_with_tablet_stylus_binds, mods_with_vertical_wheel_binds,
@@ -538,6 +539,11 @@ pub struct Niri {
     ///
     /// Published as a one-shot [`niri_ipc::Event::TextInputActiveChanged`] on transitions.
     pub text_input_active: bool,
+
+    /// Retap tracking for the focused text-input editor.
+    ///
+    /// Published as a one-shot [`niri_ipc::Event::TextInputRetapped`] on a real short tap/click.
+    pub text_input_retap: TextInputRetap,
 
     pub satellite: Option<Satellite>,
 
@@ -3876,6 +3882,7 @@ impl Niri {
 
             ipc_server,
             text_input_active: false,
+            text_input_retap: TextInputRetap::default(),
             ipc_outputs_changed: false,
 
             satellite: None,
@@ -8155,6 +8162,7 @@ impl Niri {
         self.pending_release_binds.clear();
         self.pending_mouse_release_binds.clear();
         self.pending_tablet_release_binds.clear();
+        self.text_input_retap.cancel_touch();
 
         // Stop ongoing key repeat if any.
         if let Some(token) = self.bind_repeat_timer.take() {
@@ -8197,6 +8205,81 @@ impl Niri {
         server.send_event(niri_ipc::Event::TextInputActiveChanged { active });
     }
 
+    /// Root surface currently holding text-input-v3 edit focus.
+    fn text_input_editor_root(&self) -> Option<WlSurface> {
+        let mut focused = None;
+        self.seat
+            .text_input()
+            .with_active_text_input(|_, surface| focused = Some(surface.clone()));
+        focused.map(|surface| self.find_root_shell_surface(&surface))
+    }
+
+    /// The given surface's root, but only if it currently holds text-input edit focus.
+    fn text_input_retap_root(&self, surface: &WlSurface) -> Option<WlSurface> {
+        let root = self.find_root_shell_surface(surface);
+        (self.text_input_editor_root().as_ref() == Some(&root)).then_some(root)
+    }
+
+    /// Records an eligible touch contact for retap detection.
+    ///
+    /// `surface` is `None` when the compositor took the touch stream, when this is not the first
+    /// finger, or when the contact does not target the focused editor.
+    pub fn text_input_retap_touch_down(
+        &mut self,
+        slot: TouchSlot,
+        surface: Option<&WlSurface>,
+        position: Point<f64, Logical>,
+        time: Duration,
+    ) {
+        let root = surface.and_then(|surface| self.text_input_retap_root(surface));
+        self.text_input_retap.touch_down(slot, root, position, time);
+    }
+
+    /// Records an eligible primary-button press for retap detection.
+    pub fn text_input_retap_pointer_down(
+        &mut self,
+        surface: Option<&WlSurface>,
+        position: Point<f64, Logical>,
+        time: Duration,
+    ) {
+        let root = surface.and_then(|surface| self.text_input_retap_root(surface));
+        self.text_input_retap.pointer_down(root, position, time);
+    }
+
+    /// Validates a completed tap/click and publishes [`niri_ipc::Event::TextInputRetapped`].
+    pub fn finish_text_input_retap(&mut self, tap: RetapTap) {
+        // Never report a retap while locked or while a shell modal owns the input.
+        if self.is_locking_or_locked()
+            || self.exit_confirm_dialog.is_open()
+            || self.screenshot_ui.is_open()
+            || self.window_mru_ui.is_open()
+        {
+            return;
+        }
+
+        // The editor must still be the active text-input target: the same surface tree, the same
+        // keyboard focus, and a live text-input-v3 instance for that focus.
+        let Some(root) = self.text_input_editor_root() else {
+            return;
+        };
+        if tap.root != root {
+            return;
+        }
+
+        // And the gesture must have finished on that same surface tree.
+        let Some((surface, _)) = self.contents_under(tap.position).surface else {
+            return;
+        };
+        if self.find_root_shell_surface(&surface) != root {
+            return;
+        }
+
+        let Some(server) = &self.ipc_server else {
+            return;
+        };
+        server.send_event(niri_ipc::Event::TextInputRetapped {});
+    }
+
     pub fn lock(&mut self, confirmation: SessionLocker) {
         for state in self.output_state.values_mut() {
             state.screen_rotation = None;
@@ -8204,6 +8287,7 @@ impl Niri {
         }
         // Locking must retract any reported edit focus before lock surfaces appear.
         self.set_text_input_active(false);
+        self.text_input_retap.cancel_touch();
 
         // Check if another client is in the process of locking.
         if matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {

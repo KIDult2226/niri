@@ -128,6 +128,129 @@ pub(crate) fn closing_corner_radius(progress: f64) -> f32 {
     (14. * emphasized(progress)) as f32
 }
 
+/// Window face a launch origin folds through.
+///
+/// The indices match `genie.frag`'s `to_axis()`: 0 bottom, 1 left, 2 right, 3 top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchFace {
+    Bottom,
+    Left,
+    Right,
+    Top,
+}
+
+impl LaunchFace {
+    pub(crate) fn shader_index(self) -> f32 {
+        match self {
+            Self::Bottom => 0.,
+            Self::Left => 1.,
+            Self::Right => 2.,
+            Self::Top => 3.,
+        }
+    }
+}
+
+/// Launch animation to use for a window opening at `origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchStyle {
+    /// Fold the window out of (or back into) `LaunchFace` through the genie funnel.
+    Genie(LaunchFace),
+    /// Stretch an icon-sized rect at the origin into the window.
+    Morph,
+}
+
+/// Pick the face a launch origin folds through, when it lies outside `window`.
+///
+/// The face is the axis the origin is displaced along the most, so a Dock icon
+/// below the window that only just clears one side still folds down instead of
+/// sliding out of the nearer side face, and a bar button well to the left of a
+/// short window still folds sideways. Use the perpendicular *displacement*,
+/// not the nearest edge: at a corner both faces are the same distance from the
+/// origin, and for the Dock the vertical one is the one that reads right.
+///
+/// `nearest_outer_edge` stays the authority on whether the origin is outside at
+/// all, so interior origins (app-drawer tiles, link clicks) get no face here.
+pub(crate) fn launch_face(
+    window: Rectangle<f64, Logical>,
+    origin: Point<f64, Logical>,
+) -> Option<(LaunchFace, f64)> {
+    super::nearest_outer_edge(window, origin)?;
+
+    let bottom = origin.y - (window.loc.y + window.size.h);
+    let top = window.loc.y - origin.y;
+    let left = window.loc.x - origin.x;
+    let right = origin.x - (window.loc.x + window.size.w);
+
+    let vertical = bottom.max(top);
+    let horizontal = left.max(right);
+
+    // Ties go to the vertical face: a dock lives on a horizontal screen edge,
+    // and both overhangs are then the same tiny amount.
+    let (face, gap) = if vertical >= horizontal {
+        let face = if bottom >= top {
+            LaunchFace::Bottom
+        } else {
+            LaunchFace::Top
+        };
+        (face, vertical)
+    } else {
+        let face = if left >= right {
+            LaunchFace::Left
+        } else {
+            LaunchFace::Right
+        };
+        (face, horizontal)
+    };
+
+    (gap > 0.).then_some((face, gap))
+}
+
+/// Choose the launch animation for `origin` on `window`.
+///
+/// Outside origins get the genie funnel even though the container transform is
+/// also available: at 150 ms the container transform covers most of the window
+/// within two frames and its rect reaches past the window's own edge, so it
+/// paints over a Dock the window does not actually cover. The funnel keeps the
+/// snapshot narrow where it crosses the Dock and still starts at the clicked
+/// icon. Interior origins keep the container transform, and without the Genie
+/// shader everything falls back to it.
+pub(crate) fn launch_style(
+    window: Rectangle<f64, Logical>,
+    origin: Option<Point<f64, Logical>>,
+    genie_available: bool,
+) -> LaunchStyle {
+    if genie_available {
+        if let Some((face, _gap)) = origin.and_then(|origin| launch_face(window, origin)) {
+            return LaunchStyle::Genie(face);
+        }
+    }
+
+    LaunchStyle::Morph
+}
+
+/// Opacity ramp shared by the opening and closing genie.
+///
+/// `morph` is the shader's own progress: 1 is the icon end, where the mouth has
+/// swallowed the whole snapshot, and 0 is the settled window. Only the first 4%
+/// fades, so the first frames of a 150 ms transition show the funnel forming
+/// instead of popping into view.
+pub(crate) fn genie_alpha(morph: f64) -> f32 {
+    ((1. - morph.clamp(0., 1.)) / 0.04).clamp(0., 1.) as f32
+}
+
+/// Launch origin relative to `window`, i.e. the coordinate space of
+/// `niri_open_origin`, which the custom open shader normalizes by the window
+/// geometry and uses as an anchor inside `coords_geo`.
+///
+/// Origins arrive in output coordinates while the shader anchors inside the
+/// window, so the two differ by the window's own location.
+pub(crate) fn window_relative_origin(
+    origin: Point<f64, Logical>,
+    window: Rectangle<f64, Logical>,
+) -> Point<f64, Logical> {
+    origin - window.loc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +346,111 @@ mod tests {
         assert_eq!(corner_radius(1.), 0.);
         assert_eq!(closing_corner_radius(0.), 0.);
         assert_eq!(closing_corner_radius(1.), 14.);
+    }
+
+    #[test]
+    fn launch_face_folds_out_of_the_face_the_origin_is_displaced_along() {
+        // The dock window from the 1536x1024@2.5 real-EGL probe.
+        let window = rect(38.4, 30.72, 614.4, 358.4);
+
+        let (face, gap) = launch_face(window, Point::from((345.6, 470.))).unwrap();
+        assert_eq!(face, LaunchFace::Bottom);
+        assert!((gap - (470. - (30.72 + 358.4))).abs() < 1e-9);
+
+        assert_eq!(
+            launch_face(window, Point::from((10., 200.))).unwrap().0,
+            LaunchFace::Left
+        );
+        assert_eq!(
+            launch_face(window, Point::from((700., 200.))).unwrap().0,
+            LaunchFace::Right
+        );
+        assert_eq!(
+            launch_face(window, Point::from((345.6, 10.))).unwrap().0,
+            LaunchFace::Top
+        );
+    }
+
+    #[test]
+    fn launch_face_at_a_corner_follows_the_larger_displacement() {
+        let window = rect(38.4, 30.72, 614.4, 358.4);
+
+        // 20 px past the right edge, 40 px below the bottom edge: both faces are
+        // the same distance from the origin, and the Dock reads as the bottom.
+        let origin = Point::from((38.4 + 614.4 + 20., 30.72 + 358.4 + 40.));
+        assert_eq!(launch_face(window, origin).unwrap().0, LaunchFace::Bottom);
+
+        // Mirror: further out sideways than down, so a bar button folds sideways.
+        let origin = Point::from((38.4 - 80., 30.72 + 358.4 + 20.));
+        assert_eq!(launch_face(window, origin).unwrap().0, LaunchFace::Left);
+    }
+
+    #[test]
+    fn launch_face_ties_go_to_the_vertical_face() {
+        let window = rect(0., 0., 800., 600.);
+        // 20 px past the bottom and 20 px past the left edge.
+        assert_eq!(
+            launch_face(window, Point::from((-20., 620.))).unwrap().0,
+            LaunchFace::Bottom
+        );
+    }
+
+    #[test]
+    fn launch_face_ignores_origins_inside_the_window() {
+        let window = rect(0., 0., 800., 600.);
+        assert_eq!(launch_face(window, Point::from((400., 300.))), None);
+        // Just inside every edge is still interior: no funnel.
+        assert_eq!(launch_face(window, Point::from((1., 1.))), None);
+    }
+
+    #[test]
+    fn launch_style_keeps_the_funnel_for_exterior_origins() {
+        let window = rect(38.4, 30.72, 614.4, 358.4);
+        let dock = Point::from((345.6, 470.));
+
+        // A dock icon must not be downgraded to the container transform.
+        assert_eq!(
+            launch_style(window, Some(dock), true),
+            LaunchStyle::Genie(LaunchFace::Bottom)
+        );
+        // Without the Genie shader the window still animates.
+        assert_eq!(launch_style(window, Some(dock), false), LaunchStyle::Morph);
+        // Interior launches keep the AOSP container transform.
+        assert_eq!(
+            launch_style(window, Some(Point::from((400., 200.))), true),
+            LaunchStyle::Morph
+        );
+        assert_eq!(launch_style(window, None, true), LaunchStyle::Morph);
+    }
+
+    #[test]
+    fn genie_alpha_fades_only_the_icon_end() {
+        // morph 0 is the settled window, 1 is the swallowed snapshot; the ramp
+        // depends on morph alone, so opening (morph = 1 - t) and closing
+        // (morph = p) reach the same opacity at the same shape.
+        assert_eq!(genie_alpha(0.), 1.);
+        assert_eq!(genie_alpha(0.5), 1.);
+        assert_eq!(genie_alpha(0.96), 1.);
+        assert!((genie_alpha(0.98) - 0.5).abs() < 1e-6);
+        assert_eq!(genie_alpha(1.), 0.);
+        assert!(genie_alpha(0.99) < genie_alpha(0.97));
+    }
+
+    #[test]
+    fn window_relative_origin_matches_the_open_shader_anchor() {
+        let window = rect(100., 50., 800., 600.);
+
+        // A dock icon below the window lands below the window's own bottom edge,
+        // i.e. outside the normalized 0..1 geometry the shader works in.
+        let rel = window_relative_origin(Point::from((500., 700.)), window);
+        assert_eq!(rel, Point::from((400., 650.)));
+        assert!(rel.y > window.size.h);
+
+        // The fallback anchor is the window centre.
+        let centre = window.loc + window.size.to_point().downscale(2.);
+        assert_eq!(
+            window_relative_origin(centre, window),
+            window.size.to_point().downscale(2.)
+        );
     }
 }
