@@ -165,12 +165,12 @@ impl TouchSwipeGestureTracker {
         self.phase == Phase::Idle
     }
 
-    /// The currently tracked touch slots.
+    /// The currently tracked touch slots and their latest positions.
     ///
-    /// Used to end client-visible touches with synthetic lift events when the
-    /// compositor takes ownership of the sequence.
-    pub fn slots(&self) -> impl Iterator<Item = TouchSlot> + '_ {
-        self.slots.keys().copied()
+    /// Used to cancel the client-visible touches when the compositor takes
+    /// ownership of the sequence.
+    pub fn slots(&self) -> impl Iterator<Item = (TouchSlot, Point<f64, Logical>)> + '_ {
+        self.slots.iter().map(|(slot, pos)| (*slot, *pos))
     }
 
     /// Returns the locked direction of the current gesture.
@@ -519,6 +519,26 @@ mod tests {
 
     fn ts(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn slots_expose_latest_positions() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(200.0, 300.0), ts(0));
+        tracker.touch_motion(slot(0), pt(110.0, 120.0), ts(10));
+
+        // Cancelling the client-visible touches needs the real last positions
+        // of every tracked slot, not just the slot that happened to move.
+        let slots: std::collections::HashMap<_, _> = tracker.slots().collect();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.get(&slot(0)), Some(&pt(110.0, 120.0)));
+        assert_eq!(slots.get(&slot(1)), Some(&pt(200.0, 300.0)));
+
+        tracker.touch_up(slot(1), ts(20));
+        let slots: std::collections::HashMap<_, _> = tracker.slots().collect();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.get(&slot(0)), Some(&pt(110.0, 120.0)));
     }
 
     #[test]
