@@ -5648,7 +5648,7 @@ impl State {
                     );
                 }
                 if let Some(action) = action {
-                    self.do_action(action, false);
+                    self.do_action(action, false, evt.time());
                 }
             }
         }
@@ -5699,7 +5699,7 @@ impl State {
                     action
                 );
             }
-            self.do_action(action, false);
+            self.do_action(action, false, evt.time());
         }
     }
     fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
