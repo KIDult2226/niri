@@ -511,6 +511,8 @@ struct Surface {
     /// The last color state we tried to stage and the driver rejected. Tracked so a rejected
     /// state isn't re-tested every frame (each test is an atomic TEST_ONLY commit).
     failed_color_state: Option<ConnectorColorState>,
+    /// Refresh the cached IPC color fields on the first presented frame after staging.
+    ipc_color_pending: bool,
     /// Whether the user was already warned that `hdr` is configured but this output scans out
     /// 8-bit, so HDR stays off until the compositor is recreated.
     hdr_8bit_warned: bool,
@@ -921,6 +923,7 @@ impl Tty {
                         // via the compositor's pending state on the next commit; give a rejected
                         // state another chance after resume.
                         surface.failed_color_state = None;
+                        surface.ipc_color_pending = true;
 
                         if let Some(gamma_props) = &mut surface.gamma_props {
                             if surface.gamma_suppressed {
@@ -1906,6 +1909,7 @@ impl Tty {
             edid_hdr,
             max_bpc_range,
             failed_color_state: None,
+            ipc_color_pending: true,
             hdr_8bit_warned: false,
             last_blend: None,
             compositor,
@@ -2137,6 +2141,18 @@ impl Tty {
         // Mark the last frame as submitted.
         match surface.compositor.frame_submitted() {
             Ok(Some((mut feedback, target_presentation_time))) => {
+                // TEST_ONLY is not a transition. Publish what actually reached scanout,
+                // without polling DRM or locking the IPC map on ordinary frames.
+                if mem::take(&mut surface.ipc_color_pending) {
+                    if let Some(info) = device.known_crtcs.get(&crtc) {
+                        let mut outputs = self.ipc_outputs.lock().unwrap();
+                        if let Some(ipc) = outputs.get_mut(&info.id) {
+                            let color = surface.compositor.current_color_state();
+                            niri.ipc_outputs_changed |= update_ipc_color(ipc, color);
+                        }
+                    }
+                }
+
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -2357,9 +2373,7 @@ impl Tty {
                 match surface.compositor.use_color_state(desired) {
                     Ok(()) => {
                         surface.failed_color_state = None;
-                        // The IPC output list reports hdr_active; refresh it so clients
-                        // (Dux Shell) see the change without polling.
-                        niri.ipc_outputs_changed = true;
+                        surface.ipc_color_pending = true;
                         info!(
                             connector = surface.name.connector,
                             hdr = desired.hdr_metadata.is_some(),
@@ -4135,6 +4149,16 @@ fn effective_max_bpc(
     Some(requested.clamp(*range.start(), *range.end()))
 }
 
+fn update_ipc_color(ipc: &mut niri_ipc::Output, color: ConnectorColorState) -> bool {
+    let hdr = Some(color.hdr_metadata.is_some());
+    // None leaves the connector property untouched, including its last known value.
+    let bpc = color.max_bpc.map(|v| v as u8).or(ipc.max_bpc);
+    let changed = (ipc.hdr_active, ipc.max_bpc) != (hdr, bpc);
+    ipc.hdr_active = hdr;
+    ipc.max_bpc = bpc;
+    changed
+}
+
 /// What to do with the CRTC gamma LUT when the output's blend space changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GammaLutTransition {
@@ -4530,6 +4554,30 @@ mod tests {
             ),
         }
         "#);
+    }
+
+    #[test]
+    fn ipc_tracks_hdr_entry_metadata_changes_and_exit() {
+        use super::{update_ipc_color, Colorspace, ConnectorColorState, HdrOutputMetadata};
+
+        let mut output = serde_json::from_value(serde_json::json!({
+            "name": "DSI-1", "make": "Lenovo", "model": "Y900", "modes": [],
+            "is_custom_mode": false, "vrr_supported": false, "vrr_enabled": false,
+            "hdr_active": false, "max_bpc": 8
+        }))
+        .unwrap();
+        let mut color = ConnectorColorState {
+            colorspace: Colorspace::Bt2020Rgb,
+            hdr_metadata: Some(HdrOutputMetadata::pq_bt2020(1000, 1, 1000, 400)),
+            max_bpc: Some(10),
+        };
+        assert!(update_ipc_color(&mut output, color));
+        assert_eq!((output.hdr_active, output.max_bpc), (Some(true), Some(10)));
+        color.hdr_metadata = Some(HdrOutputMetadata::pq_bt2020(1200, 1, 1200, 600));
+        assert!(!update_ipc_color(&mut output, color));
+        assert!(update_ipc_color(&mut output, ConnectorColorState::default()));
+        assert_eq!((output.hdr_active, output.max_bpc), (Some(false), Some(10)));
+        assert!(!update_ipc_color(&mut output, ConnectorColorState::default()));
     }
 
     #[test]
