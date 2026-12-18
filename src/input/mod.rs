@@ -3,8 +3,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
-use crate::layout::HitType;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::RegistrationToken;
 use input::event::gesture::GestureEventCoordinates as _;
@@ -13,14 +11,13 @@ use niri_config::{
     MruScope, ShowTouchPoints, SwitchBinds, Trigger, WorkspaceReference,
 };
 use niri_ipc::{EdgeGesturePhase, LayoutSwitchTarget};
-use smithay::backend::input::TouchSlot;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
     GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _,
     InputEvent, InputTime, KeyState, KeyboardKeyEvent, Keycode, MouseButton, PointerAxisEvent,
     PointerButtonEvent, PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent,
     TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
-    TabletToolTipState, TouchEvent,
+    TabletToolTipState, TouchEvent, TouchSlot,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::desktop::layer_map_for_output;
@@ -65,7 +62,8 @@ use crate::dbus::freedesktop_a11y::KbMonBlock;
 use crate::dbus::gnome_shell::GlobalShortcutsPortalBinds;
 use crate::input::click_grab::ClickGrab;
 use crate::layout::scrolling::ScrollDirection;
-use crate::layout::{ActivateWindow, LayoutElement as _};
+use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
+use crate::layout::{ActivateWindow, HitType, LayoutElement as _};
 use crate::niri::{CastTarget, Niri, PointerVisibility, State};
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
@@ -5275,9 +5273,11 @@ impl State {
         }
         // Always feed touchscreen swipe gesture tracker — we need to track all
         // fingers even when smithay has an implicit touch grab on the surface.
-        self.niri
-            .touch_swipe_tracker
-            .touch_down(slot, pos, Duration::from_micros(evt.time()));
+        self.niri.touch_swipe_tracker.touch_down(
+            slot,
+            pos,
+            Duration::from_micros(evt.time().micros()),
+        );
 
         if self.niri.touch_input_suspended {
             // The gesture owns this sequence: swallow delivery to surfaces.
@@ -5615,17 +5615,11 @@ impl State {
 
         // Always feed touchscreen swipe gesture tracker; run the tap action on a
         // quick multi-finger tap.
-        let timestamp = Duration::from_micros(evt.time());
+        let timestamp = Duration::from_micros(evt.time().micros());
         if let Some(GestureEvent::Tap { fingers, .. }) =
             self.niri.touch_swipe_tracker.touch_up(slot, timestamp)
         {
-            let touchscreen_swipe = self
-                .niri
-                .config
-                .borrow()
-                .gestures
-                .touchscreen_swipe
-                .clone();
+            let touchscreen_swipe = self.niri.config.borrow().gestures.touchscreen_swipe.clone();
             let dominated = self.niri.screenshot_ui.is_open()
                 || self.niri.window_mru_ui.is_open()
                 || self.niri.layout.is_overview_open();
@@ -5733,7 +5727,7 @@ impl State {
         // implicit surface touch grab, we need all finger positions to detect
         // 3-finger swipe gestures.
         {
-            let timestamp = Duration::from_micros(evt.time());
+            let timestamp = Duration::from_micros(evt.time().micros());
             if let Some(gesture_ev) = self
                 .niri
                 .touch_swipe_tracker
@@ -5742,7 +5736,10 @@ impl State {
                 // Only a recognised gesture (not merely 3+ resting fingers)
                 // takes the stream away from clients. Cancel the touches the
                 // clients already saw so they do not stay grabbed.
-                if matches!(gesture_ev, GestureEvent::Begin { .. } | GestureEvent::HoldSwipe { .. }) {
+                if matches!(
+                    gesture_ev,
+                    GestureEvent::Begin { .. } | GestureEvent::HoldSwipe { .. }
+                ) {
                     let no_real_grab = !handle.is_grabbed()
                         || handle
                             .with_grab(|_, grab| grab.as_any().is::<TouchDownGrab<State>>())
@@ -5786,13 +5783,8 @@ impl State {
                         if !dominated {
                             if let Some((output, _)) = self.niri.output_under(pos) {
                                 let output = output.clone();
-                                let touchscreen_swipe = self
-                                    .niri
-                                    .config
-                                    .borrow()
-                                    .gestures
-                                    .touchscreen_swipe
-                                    .clone();
+                                let touchscreen_swipe =
+                                    self.niri.config.borrow().gestures.touchscreen_swipe.clone();
 
                                 let fingers_cfg = usize::from(touchscreen_swipe.fingers);
 
@@ -5846,8 +5838,7 @@ impl State {
                                     );
                                 }
 
-                                let debug_log_cfg =
-                                    self.niri.config.borrow().gestures.debug_log;
+                                let debug_log_cfg = self.niri.config.borrow().gestures.debug_log;
                                 let tracker = std::mem::replace(
                                     &mut self.niri.touch_swipe_tracker,
                                     crate::input::touch_swipe_tracker::TouchSwipeGestureTracker::new(
@@ -5893,8 +5884,7 @@ impl State {
                                         || fingers > fingers_cfg);
 
                                 if resize_mode {
-                                    let window =
-                                        self.niri.layout.focus().map(|m| m.window.clone());
+                                    let window = self.niri.layout.focus().map(|m| m.window.clone());
                                     if let Some(window) = window {
                                         if self.niri.layout.interactive_resize_begin(
                                             window.clone(),

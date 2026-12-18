@@ -821,7 +821,6 @@ impl ColorManagementHandler for State {
     }
 }
 
-
 struct UrgentOnlyMarker;
 
 impl XdgActivationHandler for State {

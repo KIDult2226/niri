@@ -18,7 +18,7 @@ use smithay::input::touch::{
     TouchGrab, TouchInnerHandle, UpEvent,
 };
 use smithay::input::SeatHandler;
-use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle};
 
 use crate::niri::State;
 
@@ -176,9 +176,7 @@ impl EdgeSwipeTracker {
         ) {
             let x = pos.x - output_geom.loc.x;
             if bottom_zones.iter().any(|zone| zone.contains(x)) {
-                debug!(
-                    "touch_edge_swipe: ignoring bottom swipe at x={x:.0} (shell hot zone)"
-                );
+                debug!("touch_edge_swipe: ignoring bottom swipe at x={x:.0} (shell hot zone)");
                 return None;
             }
         }
@@ -297,18 +295,11 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         _handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         _event: &DownEvent,
-        _seq: Serial,
     ) {
         // Swallowed.
     }
 
-    fn up(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-        event: &UpEvent,
-        _seq: Serial,
-    ) {
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         // Swallowed; release the grab when the initiating finger lifts.
         if event.slot == self.slot {
             handle.unset_grab(self, data);
@@ -321,26 +312,15 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         _handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         _event: &MotionEvent,
-        _seq: Serial,
     ) {
         // Swallowed.
     }
 
-    fn frame(
-        &mut self,
-        _data: &mut State,
-        _handle: &mut TouchInnerHandle<'_, State>,
-        _seq: Serial,
-    ) {
+    fn frame(&mut self, _data: &mut State, _handle: &mut TouchInnerHandle<'_, State>) {
         // Swallowed.
     }
 
-    fn cancel(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-        _seq: Serial,
-    ) {
+    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
         handle.unset_grab(self, data);
     }
 
@@ -349,7 +329,6 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         _data: &mut State,
         _handle: &mut TouchInnerHandle<'_, State>,
         _event: &ShapeEvent,
-        _seq: Serial,
     ) {
         // Swallowed.
     }
@@ -359,7 +338,6 @@ impl TouchGrab<State> for EdgeSwipeGrab {
         _data: &mut State,
         _handle: &mut TouchInnerHandle<'_, State>,
         _event: &OrientationEvent,
-        _seq: Serial,
     ) {
         // Swallowed.
     }
@@ -373,8 +351,9 @@ impl TouchGrab<State> for EdgeSwipeGrab {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use smithay::utils::Size;
+
+    use super::*;
 
     fn slot(id: u32) -> TouchSlot {
         TouchSlot::from(Some(id))
@@ -392,7 +371,13 @@ mod tests {
     fn swipe_up_from_bottom_edge_triggers() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(500.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(500.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Bottom)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 1240.0)), None);
@@ -408,7 +393,13 @@ mod tests {
     fn swipe_down_from_top_edge_triggers() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(500.0, 10.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(500.0, 10.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Top)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 30.0)), None);
@@ -422,7 +413,13 @@ mod tests {
     fn swipe_right_from_left_edge_triggers() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(10.0, 640.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(10.0, 640.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Left)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(30.0, 640.0)), None);
@@ -436,7 +433,13 @@ mod tests {
     fn swipe_left_from_right_edge_triggers() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(990.0, 640.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(990.0, 640.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Right)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(955.0, 640.0)), None);
@@ -449,14 +452,26 @@ mod tests {
     #[test]
     fn wrong_direction_does_not_trigger() {
         let mut tracker = EdgeSwipeTracker::default();
-        tracker.touch_down(slot(0), pt(500.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false);
+        tracker.touch_down(
+            slot(0),
+            pt(500.0, 1270.0),
+            geom(0., 0., 1000., 1280.),
+            &[],
+            false,
+        );
         // Downward motion from the bottom edge.
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 1300.0)), None);
         // Mostly-horizontal movement past the threshold.
         assert_eq!(tracker.touch_motion(slot(0), pt(700.0, 1240.0)), None);
 
         let mut tracker = EdgeSwipeTracker::default();
-        tracker.touch_down(slot(0), pt(10.0, 640.0), geom(0., 0., 1000., 1280.), &[], false);
+        tracker.touch_down(
+            slot(0),
+            pt(10.0, 640.0),
+            geom(0., 0., 1000., 1280.),
+            &[],
+            false,
+        );
         // Leftward motion from the left edge.
         assert_eq!(tracker.touch_motion(slot(0), pt(-30.0, 640.0)), None);
     }
@@ -511,7 +526,13 @@ mod tests {
     fn mostly_straight_swipe_near_corner_does_not_trigger() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(10.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(10.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::BottomLeft)
         );
         // Mostly-horizontal: dy too small for the corner, dominance fails the bottom edge.
@@ -522,7 +543,13 @@ mod tests {
         // Mostly-vertical mirror.
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(10.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(10.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::BottomLeft)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(25.0, 1000.0)), None);
@@ -544,19 +571,37 @@ mod tests {
     fn touch_outside_edge_zone_ignored() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(500.0, 1000.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(500.0, 1000.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             None
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 900.0)), None);
 
         // Zone boundary: exactly 48px from the bottom edge arms, 49px does not.
         assert_eq!(
-            tracker.touch_down(slot(1), pt(500.0, 1232.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(1),
+                pt(500.0, 1232.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Bottom)
         );
         tracker.touch_up(slot(1));
         assert_eq!(
-            tracker.touch_down(slot(1), pt(500.0, 1231.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(1),
+                pt(500.0, 1231.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             None
         );
     }
@@ -565,11 +610,23 @@ mod tests {
     fn second_finger_aborts() {
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(500.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(500.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Bottom)
         );
         assert_eq!(
-            tracker.touch_down(slot(1), pt(600.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(1),
+                pt(600.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             None
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 1200.0)), None);
@@ -578,14 +635,26 @@ mod tests {
     #[test]
     fn rearms_after_finger_lifts() {
         let mut tracker = EdgeSwipeTracker::default();
-        tracker.touch_down(slot(0), pt(500.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false);
+        tracker.touch_down(
+            slot(0),
+            pt(500.0, 1270.0),
+            geom(0., 0., 1000., 1280.),
+            &[],
+            false,
+        );
         assert_eq!(
             tracker.touch_motion(slot(0), pt(500.0, 1220.0)),
             Some(EdgeSwipeEvent::Trigger(SwipeZone::Bottom))
         );
         tracker.touch_up(slot(0));
         assert_eq!(
-            tracker.touch_down(slot(0), pt(500.0, 1270.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(500.0, 1270.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Bottom)
         );
         assert_eq!(
@@ -616,7 +685,13 @@ mod tests {
         // End-to-end against the second output's geometry.
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(1930.0, 700.0), geom(1920., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(1930.0, 700.0),
+                geom(1920., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Left)
         );
         assert_eq!(

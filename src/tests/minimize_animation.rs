@@ -1306,8 +1306,14 @@ fn egl_export_open_origin_sequence() {
     // The first visible frame is still at the dock/desktop icon, not already
     // halfway to the window's center.
     let (x0, y0, x1, y1) = start.expect("no blue pixels at 50 ms");
-    assert!(((x0 + x1) as f64 / 2. - 100.).abs() < 30., "start x {x0}..{x1}");
-    assert!(((y0 + y1) as f64 / 2. - 500.).abs() < 30., "start y {y0}..{y1}");
+    assert!(
+        ((x0 + x1) as f64 / 2. - 100.).abs() < 30.,
+        "start x {x0}..{x1}"
+    );
+    assert!(
+        ((y0 + y1) as f64 / 2. - 500.).abs() < 30.,
+        "start y {y0}..{y1}"
+    );
     assert!(x1 - x0 < 100, "start already too wide: {x0}..{x1}");
 
     // The last frame is the real window rect.
@@ -1337,10 +1343,19 @@ fn egl_export_open_origin_sequence() {
 
     let (x0, y0, x1, y1) = close_start.expect("no blue pixels at close start");
     assert!(x0 <= 2 && y0 <= 2, "close start origin {x0},{y0}");
-    assert!(x1 >= 237 && y1 >= 177, "close start size {x0},{y0}..{x1},{y1}");
+    assert!(
+        x1 >= 237 && y1 >= 177,
+        "close start size {x0},{y0}..{x1},{y1}"
+    );
 
     let (x0, y0, x1, y1) = close_end.expect("no blue pixels at close end");
-    assert!(((x0 + x1) as f64 / 2. - 100.).abs() < 30., "close end x {x0}..{x1}");
-    assert!(((y0 + y1) as f64 / 2. - 500.).abs() < 30., "close end y {y0}..{y1}");
+    assert!(
+        ((x0 + x1) as f64 / 2. - 100.).abs() < 30.,
+        "close end x {x0}..{x1}"
+    );
+    assert!(
+        ((y0 + y1) as f64 / 2. - 500.).abs() < 30.,
+        "close end y {y0}..{y1}"
+    );
     assert!(x1 - x0 < 100, "close end too wide: {x0}..{x1}");
 }

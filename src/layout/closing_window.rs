@@ -286,14 +286,9 @@ impl ClosingWindow {
         }
 
         let (morph_t, _) = anim.morph_progress();
-        if let Some(elem) = self.render_origin(
-            ctx.renderer,
-            view_rect,
-            scale,
-            buffer,
-            offset,
-            morph_t,
-        ) {
+        if let Some(elem) =
+            self.render_origin(ctx.renderer, view_rect, scale, buffer, offset, morph_t)
+        {
             return Some(elem.into());
         }
 
@@ -340,9 +335,7 @@ impl ClosingWindow {
         progress: f64,
     ) -> Option<ShaderRenderElement> {
         let window = Rectangle::new(self.pos - view_rect.loc, self.geo_size);
-        let genie = Shaders::get(renderer)
-            .program(ProgramType::Genie)
-            .is_some();
+        let genie = Shaders::get(renderer).program(ProgramType::Genie).is_some();
 
         if let super::open_morph::LaunchStyle::Genie(face) =
             super::open_morph::launch_style(window, self.open_origin, genie)

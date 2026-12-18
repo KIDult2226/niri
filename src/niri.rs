@@ -76,6 +76,11 @@ use smithay::utils::{
     Rectangle, Scale, Size, Transform, SERIAL_COUNTER,
 };
 use smithay::wayland::background_effect::BackgroundEffectState;
+use smithay::wayland::color::management::{
+    ColorManagementState, ColorManagementSurfaceCachedState, Feature, ImageDescription,
+    Primaries as CmPrimaries, PrimariesOption as CmPrimariesOption, RenderIntent,
+    TransferFunction as CmTransferFunction,
+};
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
     CompositorState, HookId, SurfaceData, TraversalAction,
@@ -165,11 +170,6 @@ use crate::layout::{
 use crate::niri_render_elements;
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
-use smithay::wayland::color::management::{
-    ColorManagementState, ColorManagementSurfaceCachedState, Feature, ImageDescription,
-    Primaries as CmPrimaries, PrimariesOption as CmPrimariesOption, RenderIntent,
-    TransferFunction as CmTransferFunction,
-};
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
@@ -2602,7 +2602,8 @@ impl State {
             let rotation = if output.current_transform() != transform && self.backend.is_active() {
                 self.backend
                     .with_primary_renderer(|renderer| {
-                        self.niri.prepare_screen_rotation(renderer, &output, transform)
+                        self.niri
+                            .prepare_screen_rotation(renderer, &output, transform)
                     })
                     .flatten()
             } else {
@@ -3139,12 +3140,9 @@ fn default_launch_hint_dir() -> Option<std::path::PathBuf> {
 
 impl Niri {
     /// Replace `owner`'s dock edge hot zones. Zones live as long as the IPC connection.
-    pub fn set_dock_edge_zones(
-        &mut self,
-        owner: &Rc<()>,
-        zones: Vec<niri_ipc::DockEdgeZone>,
-    ) {
-        self.dock_edge_zones.retain(|e| !Rc::ptr_eq(&e.owner, owner));
+    pub fn set_dock_edge_zones(&mut self, owner: &Rc<()>, zones: Vec<niri_ipc::DockEdgeZone>) {
+        self.dock_edge_zones
+            .retain(|e| !Rc::ptr_eq(&e.owner, owner));
         if !zones.is_empty() {
             self.dock_edge_zones.push(DockEdgeZoneEntry {
                 owner: owner.clone(),
@@ -3155,12 +3153,16 @@ impl Niri {
 
     /// Forget `owner`'s dock edge hot zones, e.g. when its IPC connection closed.
     pub fn clear_dock_edge_zones(&mut self, owner: &Rc<()>) {
-        self.dock_edge_zones.retain(|e| !Rc::ptr_eq(&e.owner, owner));
+        self.dock_edge_zones
+            .retain(|e| !Rc::ptr_eq(&e.owner, owner));
     }
 
     /// Bottom-edge hot zones for `output`, converted from the shell's surface coordinates
     /// (after the output transform) into output-local logical ranges along the bottom edge.
-    pub fn bottom_hot_zones(&self, output: &Output) -> Vec<crate::input::touch_edge_swipe::BottomHotZone> {
+    pub fn bottom_hot_zones(
+        &self,
+        output: &Output,
+    ) -> Vec<crate::input::touch_edge_swipe::BottomHotZone> {
         let mut zones = Vec::new();
         if self.dock_edge_zones.is_empty() {
             return zones;
@@ -3181,14 +3183,10 @@ impl Niri {
                 }
                 // Shell coordinates are in the transformed surface space; classification uses
                 // layout-space coordinates, so map both ends through the compositor's transform.
-                let a = transform.transform_point_in(
-                    Point::from((zone.start, surface_size.h)),
-                    &surface_size,
-                );
-                let b = transform.transform_point_in(
-                    Point::from((zone.end, surface_size.h)),
-                    &surface_size,
-                );
+                let a = transform
+                    .transform_point_in(Point::from((zone.start, surface_size.h)), &surface_size);
+                let b = transform
+                    .transform_point_in(Point::from((zone.end, surface_size.h)), &surface_size);
                 let (start, end) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
                 zones.push(crate::input::touch_edge_swipe::BottomHotZone { start, end });
             }
@@ -3218,7 +3216,11 @@ impl Niri {
         &self,
         output: &Output,
     ) -> Option<(niri_config::output::Hdr, OutputHdrCaps)> {
-        let caps = *output.user_data().get::<Mutex<OutputHdrCaps>>()?.lock().unwrap();
+        let caps = *output
+            .user_data()
+            .get::<Mutex<OutputHdrCaps>>()?
+            .lock()
+            .unwrap();
         if !caps.supported {
             return None;
         }
@@ -3524,11 +3526,12 @@ impl Niri {
             GammaControlManagerState::new::<State, _>(&display_handle, move |client| {
                 is_tty && !client.get_data::<ClientState>().unwrap().restricted
             });
-        // Advertise color management only when at least one output opts into HDR in the config. This
-        // keeps HDR fully opt-in and off by default — with no `hdr` config, niri behaves exactly as
-        // before. Actual HDR signalling is additionally restricted to the TTY backend (it lives in
-        // `Tty::render`), so advertising on winit/headless is harmless. (Snapshot taken at startup;
-        // toggling `hdr` in the config needs a restart to (un)advertise the global.)
+        // Advertise color management only when at least one output opts into HDR in the config.
+        // This keeps HDR fully opt-in and off by default — with no `hdr` config, niri behaves
+        // exactly as before. Actual HDR signalling is additionally restricted to the TTY backend
+        // (it lives in `Tty::render`), so advertising on winit/headless is harmless. (Snapshot
+        // taken at startup; toggling `hdr` in the config needs a restart to (un)advertise the
+        // global.)
         let advertise_color_management = config.borrow().outputs.0.iter().any(|o| o.hdr.is_some());
         let color_management_state = ColorManagementState::new::<State, _>(
             &display_handle,
@@ -4360,7 +4363,11 @@ impl Niri {
     }
 
     pub(crate) fn finish_rotation_at(&mut self, pos: Point<f64, Logical>) {
-        if !self.output_state.values().any(|s| s.screen_rotation.is_some()) {
+        if !self
+            .output_state
+            .values()
+            .any(|s| s.screen_rotation.is_some())
+        {
             return;
         }
         let Some(output) = self.global_space.output_under(pos).next().cloned() else {

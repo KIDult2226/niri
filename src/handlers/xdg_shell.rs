@@ -2,6 +2,7 @@ use std::cell::Cell;
 
 use calloop::Interest;
 use niri_config::PresetSize;
+use niri_ipc::Event;
 use serde::Deserialize;
 use smithay::backend::input::InputTime;
 use smithay::desktop::{
@@ -49,7 +50,6 @@ use crate::utils::{
 };
 use crate::window::unmapped::PlaceholderLaunch;
 use crate::window::{InitialConfigureState, ResolvedWindowRules, Unmapped, WindowRef};
-use niri_ipc::Event;
 
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {

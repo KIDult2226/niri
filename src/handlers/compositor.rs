@@ -18,11 +18,11 @@ use smithay::wayland::shell::xdg::ToplevelCachedState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
 use super::xdg_shell::add_mapped_toplevel_pre_commit_hook;
+use crate::handlers::xdg_shell::normalize_launch_app_id;
 use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::handlers::xdg_shell::normalize_launch_app_id;
 use crate::utils::{is_mapped, send_scale_transform, with_toplevel_role};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
@@ -279,10 +279,7 @@ impl CompositorHandler for State {
                         let placeholder_origin = placeholder_launch
                             .and_then(|placeholder| placeholder.origin)
                             .and_then(|global| {
-                                let out_geo = self
-                                    .niri
-                                    .global_space
-                                    .output_geometry(&output)?;
+                                let out_geo = self.niri.global_space.output_geometry(&output)?;
                                 let pos = global - out_geo.loc.to_f64();
                                 let margin = 64.;
                                 (pos.x >= -margin
@@ -300,7 +297,8 @@ impl CompositorHandler for State {
                                 .set_open_icon_size_for_window(&window, icon_size);
                         }
 
-                        if placeholder_launch.is_some_and(|placeholder| placeholder.shell_placeholder)
+                        if placeholder_launch
+                            .is_some_and(|placeholder| placeholder.shell_placeholder)
                         {
                             self.niri
                                 .layout

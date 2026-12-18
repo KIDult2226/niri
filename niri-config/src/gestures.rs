@@ -1,7 +1,8 @@
+use knuffel::errors::DecodeError;
+
 use crate::binds::Action;
 use crate::utils::{expect_only_children, MergeWith};
 use crate::FloatOrInt;
-use knuffel::errors::DecodeError;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Gestures {

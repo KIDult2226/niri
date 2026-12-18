@@ -56,6 +56,10 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Transform};
+use smithay::wayland::color::management::{
+    Chromaticities, ImageDescription, Primaries as CmPrimaries,
+    PrimariesOption as CmPrimariesOption, TransferFunction as CmTransferFunction,
+};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -69,16 +73,10 @@ use super::backlight::BacklightController;
 use super::{IpcOutputMap, OutputHdrCaps, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use smithay::wayland::color::management::{
-    Chromaticities, ImageDescription, Primaries as CmPrimaries,
-    PrimariesOption as CmPrimariesOption, TransferFunction as CmTransferFunction,
-};
-
+use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::blend::{
     self, resample_gamma_ramp, set_frame_blend, DEFAULT_REFERENCE_LUMINANCE,
 };
-
-use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
@@ -1778,8 +1776,8 @@ impl Tty {
 
                 // Do a throwaway compositor + render_frame probe for each HDR format separately.
                 // Some drivers can render into AR30/AB30 but not XR30/XB30; treating 10-bit as a
-                // boolean capability would either pick a broken format or fall back too far to 8-bit.
-                // FP16 is probed first: when it works it has 16-bit precision instead of 10.
+                // boolean capability would either pick a broken format or fall back too far to
+                // 8-bit. FP16 is probed first: when it works it has 16-bit precision instead of 10.
                 for format in probe_formats {
                     let surface = match device.drm.create_surface(crtc, mode, &[connector.handle()])
                     {
@@ -4439,10 +4437,8 @@ mod tests {
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
-
-    use smithay::wayland::color::management::ImageDescription;
-
     use smithay::backend::allocator::Fourcc;
+    use smithay::wayland::color::management::ImageDescription;
 
     use crate::backend::tty::{
         build_hdr_metadata, calculate_drm_mode_from_modeline, calculate_mode_cvt,

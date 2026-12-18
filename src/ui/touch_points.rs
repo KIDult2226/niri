@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use niri_config::ShowTouchPoints;
 use ordered_float::NotNan;
 use pangocairo::cairo::{self, ImageSurface};
 use smithay::backend::input::TouchSlot;
@@ -23,7 +24,6 @@ use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::utils::to_physical_precise_round;
-use niri_config::ShowTouchPoints;
 
 /// Logical diameter of a touch point dot.
 const DOT_DIAMETER: f64 = 28.0;

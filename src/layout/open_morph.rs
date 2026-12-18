@@ -99,7 +99,10 @@ pub(crate) fn morph_rect(
     let cy = from_cy + (to_cy - from_cy) * ty;
     let w = from.size.w + (to.size.w - from.size.w) * ty;
     let h = from.size.h + (to.size.h - from.size.h) * ty;
-    Rectangle::new(Point::from((cx - w * 0.5, cy - h * 0.5)), Size::from((w, h)))
+    Rectangle::new(
+        Point::from((cx - w * 0.5, cy - h * 0.5)),
+        Size::from((w, h)),
+    )
 }
 
 pub(crate) fn morph_rect_with_bounce(
@@ -315,10 +318,12 @@ mod tests {
         // as open covered from icon->window.
         let o_mid = open(0.5);
         let c_mid = close(0.5);
-        assert!(((o_mid.size.w - icon.size.w) / (window.size.w - icon.size.w)
-            - (window.size.w - c_mid.size.w) / (window.size.w - icon.size.w))
-            .abs()
-            < 1e-9);
+        assert!(
+            ((o_mid.size.w - icon.size.w) / (window.size.w - icon.size.w)
+                - (window.size.w - c_mid.size.w) / (window.size.w - icon.size.w))
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]

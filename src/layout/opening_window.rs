@@ -151,9 +151,7 @@ impl OpenAnimation {
 
         let (morph_t, bounce_scale) = self.anim.morph_progress();
         let window_rect = Rectangle::new(location, geo_size);
-        let genie_available = Shaders::get(renderer)
-            .program(ProgramType::Genie)
-            .is_some();
+        let genie_available = Shaders::get(renderer).program(ProgramType::Genie).is_some();
 
         // Outside origins (Dock icons, bar buttons) fold through the genie
         // funnel. It keeps the sheet narrow where it crosses the Dock, while the
@@ -247,9 +245,17 @@ impl OpenAnimation {
 
         let mut area = window.merge(target);
         let pad = Point::from((
-            offset.x.abs().max((offset.x + texture_size.w - geo_size.w).abs()) / geo_size.w
+            offset
+                .x
+                .abs()
+                .max((offset.x + texture_size.w - geo_size.w).abs())
+                / geo_size.w
                 * area.size.w,
-            offset.y.abs().max((offset.y + texture_size.h - geo_size.h).abs()) / geo_size.h
+            offset
+                .y
+                .abs()
+                .max((offset.y + texture_size.h - geo_size.h).abs())
+                / geo_size.h
                 * area.size.h,
         ));
         area.loc -= pad;

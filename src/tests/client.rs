@@ -197,17 +197,9 @@ pub struct Touch {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TouchEvent {
-    Down {
-        id: i32,
-        position: (f64, f64),
-    },
-    Motion {
-        id: i32,
-        position: (f64, f64),
-    },
-    Up {
-        id: i32,
-    },
+    Down { id: i32, position: (f64, f64) },
+    Motion { id: i32, position: (f64, f64) },
+    Up { id: i32 },
     Cancel,
     Frame,
 }
@@ -439,8 +431,8 @@ impl Client {
         self.state.window(surface)
     }
 
-    /// Drives the color-management requests `wayland-info` sends: bind an output's image description
-    /// and query its information.
+    /// Drives the color-management requests `wayland-info` sends: bind an output's image
+    /// description and query its information.
     pub fn probe_output_color_management(&mut self) {
         let manager = self.state.color_manager.clone().expect("manager not bound");
         let output = self.state.outputs.keys().next().expect("no output").clone();
@@ -1165,11 +1157,7 @@ impl Dispatch<WlTouch, WlSeat> for State {
 
         match event {
             wl_touch::Event::Down {
-                surface,
-                id,
-                x,
-                y,
-                ..
+                surface, id, x, y, ..
             } => {
                 touch.surface = Some(surface.clone());
                 let event = TouchEvent::Down {

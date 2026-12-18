@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use niri_config::Action;
 use smithay::desktop::Window;
 use smithay::input::touch::{
     DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, OrientationEvent, ShapeEvent,
@@ -7,12 +8,11 @@ use smithay::input::touch::{
 };
 use smithay::input::SeatHandler;
 use smithay::output::Output;
-use smithay::utils::{IsAlive, Logical, Point, Serial};
+use smithay::utils::{IsAlive, Logical, Point};
 
 use crate::input::touch_swipe_tracker::{GestureEvent, SwipeDirection, TouchSwipeGestureTracker};
 use crate::niri::State;
 use crate::utils::ResizeEdge;
-use niri_config::Action;
 
 /// Gesture state for a 3-finger touchscreen swipe outside the overview.
 ///
@@ -190,16 +190,14 @@ impl TouchSwipeGrab {
                         .workspace_switch_gesture_update(-delta_y, timestamp, false)
                         .is_some(),
                     GestureState::ColumnResize => {
-                        let Some(window) = self.resize_window.as_ref().filter(|w| w.alive())
-                        else {
+                        let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) else {
                             // The window went away; stop the gesture.
                             return true;
                         };
                         self.resize_dx += delta_x;
-                        data.niri.layout.interactive_resize_update(
-                            window,
-                            Point::from((self.resize_dx, 0.)),
-                        )
+                        data.niri
+                            .layout
+                            .interactive_resize_update(window, Point::from((self.resize_dx, 0.)))
                     }
                 };
 
@@ -315,27 +313,22 @@ impl TouchGrab<State> for TouchSwipeGrab {
         handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &DownEvent,
-        _seq: Serial,
     ) {
         // Swallowed — passing a null focus through does NOT stop delivery:
         // smithay routes touch motion to the focus recorded at down time, so
         // the gesture would keep driving the surface under the fingers.
-        let timestamp = Duration::from_millis(u64::from(event.time));
-        let ev = self.tracker.touch_down(event.slot, event.location, timestamp);
+        let timestamp = Duration::from_micros(event.time.micros());
+        let ev = self
+            .tracker
+            .touch_down(event.slot, event.location, timestamp);
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
         }
     }
 
-    fn up(
-        &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
-        event: &UpEvent,
-        _seq: Serial,
-    ) {
+    fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         // Swallowed (see down).
-        let timestamp = Duration::from_millis(u64::from(event.time));
+        let timestamp = Duration::from_micros(event.time.micros());
         let ev = self.tracker.touch_up(event.slot, timestamp);
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
@@ -348,10 +341,9 @@ impl TouchGrab<State> for TouchSwipeGrab {
         handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
-        _seq: Serial,
     ) {
         // Swallowed (see down).
-        let timestamp = Duration::from_millis(u64::from(event.time));
+        let timestamp = Duration::from_micros(event.time.micros());
         let ev = self
             .tracker
             .touch_motion(event.slot, event.location, timestamp);
@@ -360,12 +352,12 @@ impl TouchGrab<State> for TouchSwipeGrab {
         }
     }
 
-    fn frame(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, seq: Serial) {
-        handle.frame(data, seq);
+    fn frame(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        handle.frame(data);
     }
 
-    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, seq: Serial) {
-        handle.cancel(data, seq);
+    fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        handle.cancel(data);
         handle.unset_grab(self, data);
     }
 
@@ -374,9 +366,8 @@ impl TouchGrab<State> for TouchSwipeGrab {
         data: &mut State,
         handle: &mut TouchInnerHandle<'_, State>,
         event: &ShapeEvent,
-        seq: Serial,
     ) {
-        handle.shape(data, event, seq);
+        handle.shape(data, event);
     }
 
     fn orientation(
@@ -384,9 +375,8 @@ impl TouchGrab<State> for TouchSwipeGrab {
         data: &mut State,
         handle: &mut TouchInnerHandle<'_, State>,
         event: &OrientationEvent,
-        seq: Serial,
     ) {
-        handle.orientation(data, event, seq);
+        handle.orientation(data, event);
     }
 
     fn start_data(&self) -> &TouchGrabStartData<State> {

@@ -180,7 +180,13 @@ fn rounded_bar_path(
     cr.new_sub_path();
     cr.arc(width - tr, tr, tr, -std::f64::consts::FRAC_PI_2, 0.);
     cr.arc(width - br, height - br, br, 0., std::f64::consts::FRAC_PI_2);
-    cr.arc(bl, height - bl, bl, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(
+        bl,
+        height - bl,
+        bl,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
     cr.arc(tl, tl, tl, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
     cr.close_path();
 }
@@ -476,11 +482,7 @@ fn rasterize(
     let h = f64::from(height);
 
     // Background: inactive -> active, then toward urgent.
-    let background = mix_color(
-        style.inactive_background,
-        style.active_background,
-        focus,
-    );
+    let background = mix_color(style.inactive_background, style.active_background, focus);
     let background = mix_color(background, style.urgent_background, urgent);
     rounded_bar_path(&cr, w, h, radius, scale);
     set_source(&cr, background, 1.);
@@ -509,7 +511,11 @@ fn rasterize(
     // Buttons.
     let logical_bar = Rectangle::new(Point::from((0., 0.)), size);
     let buttons = button_rects(logical_bar, style);
-    let glyph = if focus > 0.5 { style.active_icon } else { style.inactive_icon };
+    let glyph = if focus > 0.5 {
+        style.active_icon
+    } else {
+        style.inactive_icon
+    };
 
     for (button, rect) in &buttons {
         let x = rect.loc.x * scale;
@@ -532,10 +538,34 @@ fn rasterize(
         if highlight > 0.001 {
             let radius = (bw.min(bh) * 0.32) as f64;
             cr.new_sub_path();
-            cr.arc(x + bw - radius, y + radius, radius, -std::f64::consts::FRAC_PI_2, 0.);
-            cr.arc(x + bw - radius, y + bh - radius, radius, 0., std::f64::consts::FRAC_PI_2);
-            cr.arc(x + radius, y + bh - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-            cr.arc(x + radius, y + radius, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+            cr.arc(
+                x + bw - radius,
+                y + radius,
+                radius,
+                -std::f64::consts::FRAC_PI_2,
+                0.,
+            );
+            cr.arc(
+                x + bw - radius,
+                y + bh - radius,
+                radius,
+                0.,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                x + radius,
+                y + bh - radius,
+                radius,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            );
+            cr.arc(
+                x + radius,
+                y + radius,
+                radius,
+                std::f64::consts::PI,
+                1.5 * std::f64::consts::PI,
+            );
             cr.close_path();
             let tint = if *button == SsdButton::Close {
                 style.danger
@@ -711,7 +741,10 @@ mod tests {
             hit(size, &style, Point::from((280., 16.))),
             Some(SsdHit::Button(SsdButton::Close))
         );
-        assert_eq!(hit(size, &style, Point::from((10., 16.))), Some(SsdHit::Title));
+        assert_eq!(
+            hit(size, &style, Point::from((10., 16.))),
+            Some(SsdHit::Title)
+        );
         assert_eq!(hit(size, &style, Point::from((10., 40.))), None);
     }
 

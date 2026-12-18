@@ -498,14 +498,27 @@ impl CaptureBuffer {
     ) -> anyhow::Result<SyncPoint> {
         match self {
             CaptureBuffer::Dma(dmabuf) => {
-                let sync =
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states, DEFAULT_REFERENCE_LUMINANCE)
-                        .context("error rendering to screencopy dmabuf")?;
+                let sync = render_to_dmabuf(
+                    renderer,
+                    damage_tracker,
+                    dmabuf.clone(),
+                    elements,
+                    states,
+                    DEFAULT_REFERENCE_LUMINANCE,
+                )
+                .context("error rendering to screencopy dmabuf")?;
                 Ok(sync)
             }
             CaptureBuffer::Shm(wl_buffer) => {
-                render_to_shm(renderer, damage_tracker, wl_buffer, elements, states, DEFAULT_REFERENCE_LUMINANCE)
-                    .context("error rendering to screencopy shm buffer")?;
+                render_to_shm(
+                    renderer,
+                    damage_tracker,
+                    wl_buffer,
+                    elements,
+                    states,
+                    DEFAULT_REFERENCE_LUMINANCE,
+                )
+                .context("error rendering to screencopy shm buffer")?;
                 Ok(SyncPoint::signaled())
             }
         }

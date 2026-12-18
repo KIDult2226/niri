@@ -110,14 +110,14 @@ fn fixture_with_hdr_mode_on() -> Fixture {
     f.add_output(1, (1920, 1080));
 
     // The headless backend doesn't probe HDR capabilities; inject them like the TTY backend would.
-    f.niri_output(1)
-        .user_data()
-        .insert_if_missing(|| Mutex::new(OutputHdrCaps {
+    f.niri_output(1).user_data().insert_if_missing(|| {
+        Mutex::new(OutputHdrCaps {
             supported: true,
             max_luminance: 800,
             min_luminance: 100,
             max_frame_avg_luminance: 600,
-        }));
+        })
+    });
     f
 }
 

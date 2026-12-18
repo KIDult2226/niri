@@ -107,7 +107,7 @@ fn tiled_restore_uses_current_workspace_and_new_column() {
     layout.activate_window(&2);
     assert!(layout.minimize_window(&1));
     assert_eq!(layout.focus().map(|window| *window.id()), Some(2));
-    layout.switch_workspace_down();
+    layout.switch_workspace_down(true);
     let target = layout.active_workspace().unwrap().id();
     assert_ne!(target, original_workspace);
     assert_eq!(
@@ -190,7 +190,7 @@ fn multiwindow_and_tabbed_columns_do_not_keep_placeholders() {
 fn minimized_last_window_does_not_keep_an_old_workspace_alive() {
     let mut layout = check_ops([Op::AddOutput(1), add(1, false)]);
     let old = layout.active_workspace().unwrap().id();
-    layout.switch_workspace_down();
+    layout.switch_workspace_down(true);
     assert!(layout.minimize_window(&1));
     settle(&mut layout);
     assert!(layout.find_workspace_by_id(old).is_none());
@@ -257,7 +257,7 @@ fn floating_same_working_area_restores_size_and_position() {
     settle(&mut layout);
     let before = floating_geometry(&layout, 1);
     assert!(layout.minimize_window(&1));
-    layout.switch_workspace_down();
+    layout.switch_workspace_down(true);
     assert_eq!(
         layout.restore_window(None, None, ActivateWindow::Yes),
         Some(1)

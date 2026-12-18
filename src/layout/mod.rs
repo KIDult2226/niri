@@ -48,8 +48,6 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
-
-use crate::layout::ssd_titlebar::SsdButton;
 use tile::{Tile, TileRenderElement};
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
@@ -59,6 +57,7 @@ use self::workspace::{OutputId, Workspace};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::scrolling::ScrollDirection;
+use crate::layout::ssd_titlebar::SsdButton;
 
 /// Return the window edge nearest to `point`, plus that edge's signed
 /// distance. A positive distance means `point` lies outside the window.
@@ -5496,8 +5495,9 @@ fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f
 
 #[cfg(test)]
 mod nearest_outer_edge_tests {
-    use super::nearest_outer_edge;
     use smithay::utils::{Logical, Point, Rectangle, Size};
+
+    use super::nearest_outer_edge;
 
     fn window() -> Rectangle<f64, Logical> {
         Rectangle::new(Point::from((0., 0.)), Size::from((100., 100.)))

@@ -171,14 +171,15 @@ fn frame_at(f: &mut Fixture, output: &Output, ms: u64) -> Vec<u8> {
 /// top rows are the far end and the bottom rows the neck.
 fn assert_funnel_mouth_narrower(frame: &[u8], rect: &Rectangle<f64, Logical>, label: &str) {
     let rows = row_widths(&sheet(frame));
-    assert!(rows.len() > 40, "{label}: sheet too thin: {} rows", rows.len());
+    assert!(
+        rows.len() > 40,
+        "{label}: sheet too thin: {} rows",
+        rows.len()
+    );
     let quarter = rows.len() / 4;
     let far: usize = rows[..quarter].iter().map(|(_, w)| *w).sum();
     let near: usize = rows[rows.len() - quarter..].iter().map(|(_, w)| *w).sum();
-    assert!(
-        far > near * 2,
-        "{label}: no funnel, far={far} near={near}"
-    );
+    assert!(far > near * 2, "{label}: no funnel, far={far} near={near}");
 
     // Where the sheet crosses the window's bottom edge it must still be narrow,
     // or the animation paints a window-wide rect over the dock.
