@@ -37,6 +37,30 @@ struct ScratchTexture {
     size: Size<i32, Buffer>,
 }
 
+fn format_is_8bit(format: Fourcc) -> bool {
+    matches!(
+        format,
+        Fourcc::Argb8888 | Fourcc::Abgr8888 | Fourcc::Xrgb8888 | Fourcc::Xbgr8888
+    )
+}
+
+/// Picks a filterable, FBO-renderable scratch format preserving the scan-out channel
+/// precision. The surface format itself cannot be used blindly: e.g. msm's 10-bit SDR
+/// scan-out is AR30 (`Argb2101010`), which Smithay's GLES `create_buffer` does not map,
+/// while `Abgr2101010` is the equivalent GL `RGB10_A2` texture.
+fn scratch_format_candidates(surface_format: Fourcc) -> &'static [Fourcc] {
+    match surface_format {
+        Fourcc::Argb2101010 | Fourcc::Abgr2101010 | Fourcc::Xrgb2101010 | Fourcc::Xbgr2101010 => {
+            &[Fourcc::Abgr2101010, Fourcc::Abgr16161616f, Fourcc::Abgr8888]
+        }
+        Fourcc::Argb16161616f
+        | Fourcc::Abgr16161616f
+        | Fourcc::Xrgb16161616f
+        | Fourcc::Xbgr16161616f => &[Fourcc::Abgr16161616f, Fourcc::Abgr2101010, Fourcc::Abgr8888],
+        _ => &[Fourcc::Abgr8888],
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ColorLutScratch {
     inner: Option<ScratchTexture>,
@@ -271,24 +295,40 @@ impl ColorLutElement {
                     || inner.size != fb_size_buf
             });
             if needs_new {
-                let texture = match <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
-                    renderer,
-                    self.format,
-                    fb_size_buf,
-                ) {
-                    Ok(texture) => texture,
-                    Err(err) => {
-                        warn!(
-                            "color LUT scratch format {:?} unavailable ({err:?}); using Abgr8888",
-                            self.format
-                        );
-                        <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
-                            renderer,
-                            Fourcc::Abgr8888,
-                            fb_size_buf,
-                        )?
+                let mut created = None;
+                let mut last_err = None;
+                for &candidate in scratch_format_candidates(self.format) {
+                    match <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
+                        renderer,
+                        candidate,
+                        fb_size_buf,
+                    ) {
+                        Ok(texture) => {
+                            created = Some((candidate, texture));
+                            break;
+                        }
+                        Err(err) => last_err = Some((candidate, err)),
+                    }
+                }
+                let (chosen_format, texture) = match created {
+                    Some(created) => created,
+                    None => {
+                        return Err(last_err
+                            .map(|(_, err)| err)
+                            .unwrap_or(GlesError::UnsupportedPixelFormat(self.format)));
                     }
                 };
+                if chosen_format == Fourcc::Abgr8888 && !format_is_8bit(self.format) {
+                    warn!(
+                        "color LUT scratch format {:?} unavailable ({:?}); falling back to 8-bit Abgr8888",
+                        self.format, last_err
+                    );
+                } else {
+                    debug!(
+                        "color LUT scratch texture created: surface={:?} scratch={:?} size={}x{}",
+                        self.format, chosen_format, fb_size_buf.w, fb_size_buf.h
+                    );
+                }
                 cache.inner = Some(ScratchTexture {
                     texture,
                     context_id,
@@ -699,6 +739,112 @@ mod tests {
                 );
             }
         });
+    }
+
+    fn decode_rgb10_a2_r(bytes: &[u8], pixel_index: usize) -> i32 {
+        let i = pixel_index * 4;
+        let word = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        (word & 0x3ff) as i32
+    }
+
+    fn render_rgb10_scene(
+        renderer: &mut GlesRenderer,
+        format: Fourcc,
+        element_format: Option<Fourcc>,
+        gpu: Option<&ColorLutGpu>,
+    ) -> Vec<u8> {
+        let size = Size::<i32, Physical>::from((32, 8));
+        let mut texture = <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
+            renderer,
+            format,
+            size.to_logical(1).to_buffer(1, Transform::Normal),
+        )
+        .unwrap();
+        let mut target = renderer.bind(&mut texture).unwrap();
+        let element = gpu.map(|gpu| {
+            let scratch = Rc::new(RefCell::new(ColorLutScratch::default()));
+            ColorLutElement::new(
+                Id::new(),
+                CommitCounter::from(1),
+                Rectangle::from_size(Size::<f64, Logical>::from((32.0, 8.0))),
+                element_format.unwrap(),
+                gpu,
+                scratch,
+            )
+        });
+        let mut frame = renderer
+            .render(&mut target, size, Transform::Normal)
+            .unwrap();
+        let full = Rectangle::from_size(size);
+        let left = Rectangle::new((0, 0).into(), Size::from((16, 8)));
+        let right = Rectangle::new((16, 0).into(), Size::from((16, 8)));
+        frame
+            .clear(
+                Color32F::new(512.0 / 1023.0, 512.0 / 1023.0, 512.0 / 1023.0, 1.0),
+                &[left],
+            )
+            .unwrap();
+        frame
+            .clear(
+                Color32F::new(515.0 / 1023.0, 515.0 / 1023.0, 515.0 / 1023.0, 1.0),
+                &[right],
+            )
+            .unwrap();
+        if let Some(element) = &element {
+            RenderElement::<GlesRenderer>::draw(
+                element,
+                &mut frame,
+                element.src(),
+                full,
+                &[full],
+                &[],
+                None,
+            )
+            .unwrap();
+        }
+        let _ = frame.finish().unwrap();
+        let map = copy_framebuffer(renderer, &target, format).unwrap();
+        renderer.map_texture(&map).unwrap().to_vec()
+    }
+
+    #[test]
+    fn color_lut_scratch_preserves_10bit_precision() {
+        let mut headless = Headless::new();
+        headless.add_renderer().unwrap();
+        headless.with_primary_renderer(|renderer| {
+      let format = Fourcc::Abgr2101010;
+      let identity = identity_lut(17);
+      let gpu = upload_color_lut(renderer, &identity).unwrap();
+      let raw = render_rgb10_scene(renderer, format, None, None);
+      let filtered = render_rgb10_scene(
+       renderer,
+       format,
+       Some(Fourcc::Argb2101010),
+       Some(&gpu),
+      );
+      let left_pixel = 4 * 32 + 8;
+      let right_pixel = 4 * 32 + 24;
+      let raw_left = decode_rgb10_a2_r(&raw, left_pixel);
+      let raw_right = decode_rgb10_a2_r(&raw, right_pixel);
+      let filtered_left = decode_rgb10_a2_r(&filtered, left_pixel);
+      let filtered_right = decode_rgb10_a2_r(&filtered, right_pixel);
+      assert!(
+       (raw_left - 512).abs() <= 1 && (raw_right - 515).abs() <= 1,
+       "fixture raw codes: left={raw_left} right={raw_right}"
+      );
+      assert!(
+       (filtered_left - raw_left).abs() <= 2,
+       "left code changed: raw={raw_left} filtered={filtered_left}"
+      );
+      assert!(
+       (filtered_right - raw_right).abs() <= 2,
+       "right code changed: raw={raw_right} filtered={filtered_right}"
+      );
+      assert!(
+       (filtered_right - filtered_left).abs() >= 2,
+       "10-bit codes collapsed (8-bit scratch?): raw={raw_left}/{raw_right} filtered={filtered_left}/{filtered_right}"
+      );
+     });
     }
 
     #[test]
