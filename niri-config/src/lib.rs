@@ -1995,6 +1995,7 @@ mod tests {
                                 ),
                             },
                         ),
+                        color_lut: None,
                         mode: Some(
                             Mode {
                                 custom: false,
@@ -2043,6 +2044,7 @@ mod tests {
                         position: None,
                         max_bpc: None,
                         hdr: None,
+                        color_lut: None,
                         mode: Some(
                             Mode {
                                 custom: true,
@@ -2072,6 +2074,7 @@ mod tests {
                         position: None,
                         max_bpc: None,
                         hdr: None,
+                        color_lut: None,
                         mode: None,
                         modeline: Some(
                             Modeline {

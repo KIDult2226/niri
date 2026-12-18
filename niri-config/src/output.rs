@@ -63,6 +63,11 @@ pub struct Output {
     pub max_bpc: Option<MaxBpc>,
     #[knuffel(child)]
     pub hdr: Option<Hdr>,
+    /// Optional SDR panel color calibration 3D LUT (.cube file).
+    ///
+    /// Applied to the final SDR composite when the output is not signalling HDR.
+    #[knuffel(child, unwrap(argument, str))]
+    pub color_lut: Option<String>,
     #[knuffel(child)]
     pub mode: Option<Mode>,
     #[knuffel(child)]
@@ -110,6 +115,7 @@ impl Default for Output {
             position: None,
             max_bpc: None,
             hdr: None,
+            color_lut: None,
             mode: None,
             modeline: None,
             variable_refresh_rate: None,

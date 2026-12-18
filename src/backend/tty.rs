@@ -34,9 +34,11 @@ use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+use smithay::backend::renderer::element::Id;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
+use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -56,7 +58,7 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::utils::{DeviceFd, Rectangle, Transform};
 use smithay::wayland::color::management::{
     Chromaticities, ImageDescription, Primaries as CmPrimaries,
     PrimariesOption as CmPrimariesOption, TransferFunction as CmTransferFunction,
@@ -78,10 +80,13 @@ use crate::niri::{FrameSlot, Niri, RedrawState, State};
 use crate::render_helpers::blend::{
     self, resample_gamma_ramp, set_frame_blend, DEFAULT_REFERENCE_LUMINANCE,
 };
+use crate::render_helpers::color_lut::{ColorLutCache, ColorLutElement, ColorLutScratch};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
-use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
+use crate::utils::{
+    get_monotonic_time, is_laptop_panel, logical_output, output_size, PanelOrientation,
+};
 
 // When copying from rendering Nvidia dGPU to target iGPU,
 // it only understands X/Abgr and not X/Argb.
@@ -580,6 +585,8 @@ struct Surface {
     /// = SDR. Blend changes alter shader output without damaging anything, so a change forces
     /// a full redraw.
     last_blend: Option<Option<f64>>,
+    /// SDR panel calibration LUT state for this output.
+    color_lut: SurfaceColorLut,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
@@ -600,6 +607,26 @@ struct Surface {
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
     sequence_delta_plot_name: tracy_client::PlotName,
+}
+
+struct SurfaceColorLut {
+    cache: ColorLutCache,
+    scratch: Rc<RefCell<ColorLutScratch>>,
+    id: Id,
+    commit: CommitCounter,
+    last_active_path: Option<String>,
+}
+
+impl SurfaceColorLut {
+    fn new() -> Self {
+        Self {
+            cache: ColorLutCache::default(),
+            scratch: Rc::new(RefCell::new(ColorLutScratch::default())),
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            last_active_path: None,
+        }
+    }
 }
 
 pub struct SurfaceDmabufFeedback {
@@ -1973,6 +2000,7 @@ impl Tty {
             render_ahead: std::env::var_os("NIRI_RENDER_AHEAD").is_some_and(|v| v == "1"),
             hdr_8bit_warned: false,
             last_blend: None,
+            color_lut: SurfaceColorLut::new(),
             compositor,
             dmabuf_feedback,
             gamma_props,
@@ -2567,9 +2595,33 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
+        // Synchronize the optional SDR panel calibration LUT. The LUT is applied after all
+        // elements are composited, so direct scan-out planes must be disabled while it is active.
+        let color_lut_path = self
+            .config
+            .borrow()
+            .outputs
+            .find(&surface.name)
+            .and_then(|o| o.color_lut.clone());
+        let lut_synced = surface
+            .color_lut
+            .cache
+            .sync(renderer.as_gles_renderer(), color_lut_path.as_deref());
+        let lut_active = !blend_hdr && surface.color_lut.cache.gpu().is_some();
+        let active_lut_path = if lut_active {
+            surface.color_lut.cache.active_path().map(str::to_owned)
+        } else {
+            None
+        };
+        if lut_synced || surface.color_lut.last_active_path != active_lut_path {
+            surface.color_lut.last_active_path = active_lut_path;
+            surface.color_lut.commit.increment();
+            surface.compositor.reset_buffers();
+        }
+
         // Overlay planes are disabled by default as they cause weird performance issues on my
         // system.
-        let flags = {
+        let mut flags = {
             let debug = &self.config.borrow().debug;
 
             let primary_scanout_flag = if debug.restrict_primary_scanout_to_matching_format {
@@ -2610,6 +2662,26 @@ impl Tty {
 
             flags
         };
+
+        if lut_active {
+            flags.remove(
+                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+                    | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+                    | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
+                    | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+            );
+
+            let gpu = surface.color_lut.cache.gpu().unwrap();
+            let element = ColorLutElement::new(
+                surface.color_lut.id.clone(),
+                surface.color_lut.commit,
+                Rectangle::from_size(output_size(output)),
+                surface.compositor.format(),
+                gpu,
+                surface.color_lut.scratch.clone(),
+            );
+            elements.insert(0, element.into());
+        }
 
         // Hand them over to the DRM.
         let gamma_lut = blend.and_then(|_| {

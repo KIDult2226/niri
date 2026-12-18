@@ -2964,6 +2964,7 @@ impl State {
     }
 
     pub fn apply_transient_output_config(&mut self, name: &str, action: niri_ipc::OutputAction) {
+        let color_lut_changed = matches!(action, niri_ipc::OutputAction::ColorLut { .. });
         self.modify_output_config(name, move |config| match action {
             niri_ipc::OutputAction::Off => config.off = true,
             niri_ipc::OutputAction::On => config.off = false,
@@ -3035,9 +3036,13 @@ impl State {
                 }
             }
             niri_ipc::OutputAction::MaxBpc { max_bpc } => config.max_bpc = Some(MaxBpc(max_bpc)),
+            niri_ipc::OutputAction::ColorLut { path } => config.color_lut = path,
         });
 
         self.reload_output_config();
+        if color_lut_changed {
+            self.niri.queue_redraw_all();
+        }
     }
 
     pub fn refresh_ipc_outputs(&mut self) {
@@ -10375,6 +10380,7 @@ niri_render_elements! {
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         Rotation = crate::render_helpers::framebuffer_effect::FramebufferEffectElement,
+        ColorLut = crate::render_helpers::color_lut::ColorLutElement,
         Minimize = crate::layout::minimize_animation::MinimizeAnimationRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,

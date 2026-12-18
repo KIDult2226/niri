@@ -244,6 +244,9 @@ pub struct Capabilities {
     /// [`Request::SubscribeTextInputGeometry`] and trusted caret geometry events are supported.
     #[serde(default)]
     pub text_input_geometry: bool,
+    /// Per-output `color-lut` config and [`OutputAction::ColorLut`] are supported.
+    #[serde(default)]
+    pub color_lut: bool,
 }
 
 /// Events on a trusted [`Request::SubscribeTextInputGeometry`] connection.
@@ -1571,6 +1574,12 @@ pub enum OutputAction {
         /// Maximum bits per channel to set.
         #[cfg_attr(feature = "clap", arg())]
         max_bpc: MaxBpc,
+    },
+    /// Set or clear the SDR panel color calibration 3D LUT.
+    ColorLut {
+        /// Path to a `.cube` 3D LUT file. Omit to clear the LUT.
+        #[cfg_attr(feature = "clap", arg())]
+        path: Option<String>,
     },
 }
 
@@ -2988,10 +2997,11 @@ mod tests {
             window_lift: false,
             trusted_input_layer: false,
             text_input_geometry: false,
+            color_lut: false,
         });
         assert_eq!(
             serde_json::to_value(response).unwrap(),
-            serde_json::json!({"Capabilities": {"window_minimization": true, "window_minimization_animation": true, "window_minimization_effects": ["scale", "genie"], "window_lift": false, "trusted_input_layer": false, "text_input_geometry": false}})
+            serde_json::json!({"Capabilities": {"window_minimization": true, "window_minimization_animation": true, "window_minimization_effects": ["scale", "genie"], "window_lift": false, "trusted_input_layer": false, "text_input_geometry": false, "color_lut": false}})
         );
     }
 

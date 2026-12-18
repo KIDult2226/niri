@@ -28,6 +28,13 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
             ensure_absolute_path(path).context("error making the path absolute")?;
         }
     }
+    if let Msg::Output {
+        action: niri_ipc::OutputAction::ColorLut { path: Some(path) },
+        ..
+    } = &mut msg
+    {
+        ensure_absolute_path(path).context("error making the path absolute")?;
+    }
 
     let request = match &msg {
         Msg::Version => Request::Version,

@@ -493,6 +493,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             window_lift: true,
             trusted_input_layer: true,
             text_input_geometry: true,
+            color_lut: true,
         }),
         Request::SetWindowLift { id, lift } => {
             let owner = ctx.animation_owner.clone();
@@ -789,6 +790,10 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         }
         Request::Output { output, action } => {
             action.validate()?;
+            if let niri_ipc::OutputAction::ColorLut { path: Some(path) } = &action {
+                crate::color_lut::ColorLut::load(std::path::Path::new(path))
+                    .map_err(|err| format!("{err:#}"))?;
+            }
 
             let ipc_outputs = ctx.ipc_outputs.lock().unwrap();
             let found = ipc_outputs
