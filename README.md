@@ -1,3 +1,19 @@
+> [!IMPORTANT]
+> **Y900 / 8E (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
+>
+> **通用 / Universal**
+> - Touch gesture suite (edge/corner/bottom gestures, finger-count discretes, hold-swipe resize, touch-stream cancellation/latch); touch + pen + mouse + keyboard parity.
+> - Genie/OpenMorph window open/close/minimize animations, launch placeholders and launch hints, whole-screen rotation, HDR state sync, text-input-v3 retap, half-resolution blur.
+> - Smithay nested-output touch coordinate integration; screenshot/recording isolation; native minimize.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Validated for Y900 3x HiDPI 3840x2560@120 dual-DSI panel; Dux launch-placeholder handoff and Y900 touch/pen gestures; panel HDR/SDR state handling.
+> - Y900 daily package name `niri-dux-touch`; gesture settings and rotation co-designed with Y900 Dux Shell.
+>
+> **Branch**: `integration/desktop` · **Release**: [`y900-20261218`](https://github.com/KIDult2226/niri/releases/tag/y900-20261218) · Current package is `niri-dux-touch-26.04.r3226.g7cc02b16-11-aarch64`.
+
+---
+
 <h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
 <p align="center">A scrollable-tiling Wayland compositor.</p>
 <p align="center">
