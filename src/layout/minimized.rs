@@ -8,6 +8,8 @@ pub(super) struct MinimizedWindow<W: LayoutElement> {
     floating_center: Option<Point<f64, SizeFrac>>,
     /// Maximization can remain set underneath fullscreen in the scrolling layout.
     maximized: bool,
+    /// A full-width tiled column maximized by a window maximize request.
+    column_maximized: bool,
 }
 
 impl<W: LayoutElement> MinimizedWindow<W> {
@@ -34,6 +36,7 @@ impl<W: LayoutElement> Layout<W> {
         };
         let floating_center = workspace.minimized_floating_center(id);
         let maximized = workspace.is_pending_maximized(id);
+        let column_maximized = workspace.is_column_maximized(id);
         let tile = workspace
             .tiles()
             .find(|tile| tile.window().id() == id)
@@ -60,6 +63,7 @@ impl<W: LayoutElement> Layout<W> {
             removed,
             floating_center,
             maximized,
+            column_maximized,
         });
         true
     }
@@ -125,6 +129,13 @@ impl<W: LayoutElement> Layout<W> {
                 .find(|ws| ws.has_window(&id))
                 .unwrap();
             workspace.set_maximized(&id, true);
+        } else if entry.column_maximized {
+            let workspace = monitor
+                .workspaces
+                .iter_mut()
+                .find(|ws| ws.has_window(&id))
+                .unwrap();
+            workspace.set_column_maximized_direct(&id, true);
         }
         if activate.map_smart(|| false) {
             *active_monitor_idx = monitor_idx;
@@ -214,10 +225,60 @@ impl<W: LayoutElement> Layout<W> {
             SizingMode::Fullscreen
         } else if entry.maximized {
             SizingMode::Maximized
+        } else if entry.column_maximized {
+            SizingMode::MaximizedColumn
         } else {
             SizingMode::Normal
         };
         Self::request_minimized_sizing_mode(entry, mode);
+        true
+    }
+
+    pub(super) fn set_minimized_column_maximized(
+        &mut self,
+        id: &W::Id,
+        maximize: bool,
+        from_toggle: bool,
+    ) -> bool {
+        let Some(entry) = self
+            .minimized_windows
+            .iter_mut()
+            .find(|entry| entry.id() == id)
+        else {
+            return false;
+        };
+        if maximize && entry.column_maximized {
+            if from_toggle {
+                entry.column_maximized = false;
+            } else {
+                return false;
+            }
+        } else if maximize {
+            entry.maximized = false;
+            entry.column_maximized = true;
+        } else if entry.column_maximized {
+            entry.column_maximized = false;
+        } else if entry.maximized {
+            entry.maximized = false;
+        } else {
+            return false;
+        }
+        if !entry
+            .removed
+            .tile
+            .window()
+            .pending_sizing_mode()
+            .is_fullscreen()
+        {
+            let mode = if entry.maximized {
+                SizingMode::Maximized
+            } else if entry.column_maximized {
+                SizingMode::MaximizedColumn
+            } else {
+                SizingMode::Normal
+            };
+            Self::request_minimized_sizing_mode(entry, mode);
+        }
         true
     }
 
@@ -230,6 +291,9 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         };
         entry.maximized = maximized;
+        if maximized {
+            entry.column_maximized = false;
+        }
         if !entry
             .removed
             .tile
@@ -239,6 +303,8 @@ impl<W: LayoutElement> Layout<W> {
         {
             let mode = if maximized {
                 SizingMode::Maximized
+            } else if entry.column_maximized {
+                SizingMode::MaximizedColumn
             } else {
                 SizingMode::Normal
             };

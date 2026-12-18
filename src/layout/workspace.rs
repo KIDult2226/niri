@@ -786,6 +786,13 @@ impl<W: LayoutElement> Workspace<W> {
             .is_some_and(|column| column.is_pending_maximized())
     }
 
+    pub(super) fn is_column_maximized(&self, id: &W::Id) -> bool {
+        self.scrolling
+            .columns()
+            .find(|column| column.contains(id))
+            .is_some_and(|column| column.is_column_maximized())
+    }
+
     pub(super) fn minimized_floating_center(&self, id: &W::Id) -> Option<Point<f64, SizeFrac>> {
         let tile = self.tiles().find(|tile| tile.window().id() == id)?;
         if !self.is_floating(id) && !tile.restore_to_floating {
@@ -984,7 +991,9 @@ impl<W: LayoutElement> Workspace<W> {
         height: Option<PresetSize>,
         is_floating: bool,
         rules: &ResolvedWindowRules,
+        maximize_as_column: bool,
     ) {
+        let is_floating = is_floating && !maximize_as_column;
         window.with_surfaces(|surface, data| {
             send_scale_transform(surface, data, self.scale, self.transform);
         });
@@ -1003,7 +1012,7 @@ impl<W: LayoutElement> Workspace<W> {
                 let size = rules.apply_max_size(size);
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
-            } else if state.states.contains(xdg_toplevel::State::Maximized) {
+            } else if state.states.contains(xdg_toplevel::State::Maximized) && !maximize_as_column {
                 let size = self.working_area.size.to_i32_round();
 
                 // We ignore the window's requested min/max here, but still apply our own.
@@ -1011,6 +1020,11 @@ impl<W: LayoutElement> Workspace<W> {
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
             } else {
+                let width = if maximize_as_column && !is_floating {
+                    Some(PresetSize::Proportion(1.))
+                } else {
+                    width
+                };
                 let size =
                     self.new_window_size(width, height, is_floating, rules, (min_size, max_size));
                 state.size = Some(size);
@@ -1527,6 +1541,88 @@ impl<W: LayoutElement> Workspace<W> {
         self.set_maximized(window, !current);
     }
 
+    /// Handle a titlebar/CSD maximize or unmaximize request for a window.
+    pub fn column_maximize_request(
+        &mut self,
+        window: &W::Id,
+        maximize: bool,
+        from_toggle: bool,
+    ) -> bool {
+        // Preserve the explicit maximize-window-to-edges behavior.
+        let to_edges_maximized = self
+            .scrolling
+            .columns()
+            .find(|col| col.contains(window))
+            .is_some_and(|col| col.is_pending_maximized() && !col.is_column_maximized());
+        if to_edges_maximized {
+            if !maximize || from_toggle {
+                self.set_maximized(window, false);
+                return true;
+            }
+            return false;
+        }
+
+        // Unmaximize from a column-maximized tile back to floating.
+        if !maximize {
+            let restore_to_floating = self
+                .scrolling
+                .tiles()
+                .find(|tile| tile.window().id() == window)
+                .is_some_and(|tile| tile.restore_to_floating);
+            let column_maximized = self
+                .scrolling
+                .columns()
+                .find(|col| col.contains(window))
+                .is_some_and(|col| col.is_column_maximized());
+            if restore_to_floating && column_maximized {
+                self.toggle_window_floating(Some(window));
+                return true;
+            }
+        }
+
+        let mut restore_to_floating = false;
+        if self.floating.has_window(window) {
+            if maximize {
+                restore_to_floating = true;
+                self.toggle_window_floating(Some(window));
+            } else {
+                // Floating windows are never maximized.
+                return false;
+            }
+        }
+
+        let was_normal = self
+            .scrolling
+            .tiles()
+            .find(|tile| tile.window().id() == window)
+            .is_some_and(|tile| tile.window().pending_sizing_mode().is_normal());
+        let force_maximize = restore_to_floating;
+        let changed =
+            self.scrolling
+                .column_maximize_request(window, maximize, from_toggle, force_maximize);
+
+        if changed && maximize {
+            if let Some(tile) = self
+                .scrolling
+                .tiles_mut()
+                .find(|tile| tile.window().id() == window)
+            {
+                if was_normal && tile.window().pending_sizing_mode().is_column_maximized() {
+                    tile.restore_to_floating = restore_to_floating;
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub fn set_column_maximized_direct(&mut self, window: &W::Id, maximize: bool) {
+        if self.floating.has_window(window) {
+            return;
+        }
+        self.scrolling.set_column_maximized_direct(window, maximize);
+    }
+
     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
         let active_id = self.active_window().map(|win| win.id().clone());
         let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
@@ -2010,7 +2106,10 @@ impl<W: LayoutElement> Workspace<W> {
             {
                 return None;
             }
-            Some(tile.resize_handle_hit(pos_within_tile).map(|h| (tile.window(), h)))
+            Some(
+                tile.resize_handle_hit(pos_within_tile)
+                    .map(|h| (tile.window(), h)),
+            )
         }
 
         // Same order as window_under(): floating on top, then the scrolling columns.

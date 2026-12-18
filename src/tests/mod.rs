@@ -1,6 +1,7 @@
 use fixture::Fixture;
 
 mod client;
+mod edge_zone_width;
 mod fixture;
 mod server;
 mod test_input_backend;
@@ -21,10 +22,13 @@ mod pointer_warping;
 mod remove_output;
 mod screen_rotation;
 mod text_input_activation;
+mod text_input_geometry;
 mod text_input_retap;
 mod touch_resize_handles;
 mod touch_takeover;
 mod transactions;
+mod trusted_input_layer;
 mod virtual_pointer;
+mod window_lift;
 mod window_open_animation;
 mod window_opening;

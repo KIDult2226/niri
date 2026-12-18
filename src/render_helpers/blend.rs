@@ -413,11 +413,7 @@ pub fn srgb_to_pq_with_gamma(
 /// A surface-tree render element that knows how its content relates to the output blend space
 /// (from its committed image description).
 ///
-/// For blend-space (PQ) content the frame-wide blend-space texture program is suspended around
-/// the draw, so the client's PQ values pass through numerically, and underlying storage is
-/// delegated so direct scanout keeps working. For scRGB content the frame program is swapped
-/// for one applying the absolute scRGB encode, and direct scanout is prevented (the raw linear
-/// buffer must not reach a PQ-signalled connector).
+/// A buffer may bypass GLES only if its encoding already matches this frame's blend space.
 #[derive(Debug)]
 pub struct BlendSurfaceRenderElement<R: Renderer> {
     inner: WaylandSurfaceRenderElement<R>,
@@ -439,6 +435,20 @@ impl<R: Renderer> BlendSurfaceRenderElement<R> {
 
     pub fn content(&self) -> ContentColor {
         self.content
+    }
+}
+
+impl<R: super::renderer::NiriRenderer> BlendSurfaceRenderElement<R> {
+    fn scanout_storage(&self, renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        // Consult the frame being submitted, not the last flip or focused window.
+        // A visible but unfocused PQ surface still needs tone mapping on SDR.
+        let hdr = FrameBlendState::get(renderer.as_gles_renderer())
+            .hdr_pq
+            .get();
+        if !self.content.blend_is_identity(hdr) {
+            return None;
+        }
+        self.inner.underlying_storage(renderer)
     }
 }
 
@@ -571,12 +581,7 @@ impl RenderElement<GlesRenderer> for BlendSurfaceRenderElement<GlesRenderer> {
     }
 
     fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
-        // Extended-linear buffers need the GL encode; their raw values must not be scanned
-        // out.
-        if matches!(self.content, ContentColor::Linear { .. }) {
-            return None;
-        }
-        self.inner.underlying_storage(renderer)
+        self.scanout_storage(renderer)
     }
 }
 
@@ -605,12 +610,7 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         &self,
         renderer: &mut TtyRenderer<'render>,
     ) -> Option<UnderlyingStorage<'_>> {
-        // Extended-linear buffers need the GL encode; their raw values must not be scanned
-        // out.
-        if matches!(self.content, ContentColor::Linear { .. }) {
-            return None;
-        }
-        self.inner.underlying_storage(renderer)
+        self.scanout_storage(renderer)
     }
 }
 

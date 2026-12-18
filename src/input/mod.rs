@@ -46,7 +46,9 @@ use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardDevice;
-use touch_edge_swipe::{EdgeSwipeEvent, EdgeSwipeGrab, SwipeZone};
+use touch_edge_swipe::{
+    classify_exclusive, EdgeSwipeEvent, EdgeSwipeGrab, EffectiveEdgeZones, SwipeZone,
+};
 use touch_overview_grab::TouchOverviewGrab;
 use touch_swipe_grab::TouchSwipeGrab;
 use touch_swipe_tracker::{GestureEvent, SwipeDirection};
@@ -194,6 +196,8 @@ impl State {
         // Make sure some logic like workspace clean-up has a chance to run before doing actions.
         self.niri.advance_animations();
 
+        let monitors_were_active = self.niri.monitors_active;
+
         if self.niri.monitors_active {
             // Notify the idle-notifier of activity.
             if should_notify_activity(&event) {
@@ -246,7 +250,7 @@ impl State {
             GesturePinchEnd { event } => self.on_gesture_pinch_end::<I>(event),
             GestureHoldBegin { event } => self.on_gesture_hold_begin::<I>(event),
             GestureHoldEnd { event } => self.on_gesture_hold_end::<I>(event),
-            TouchDown { event } => self.on_touch_down::<I>(event),
+            TouchDown { event } => self.on_touch_down::<I>(event, monitors_were_active),
             TouchMotion { event } => self.on_touch_motion::<I>(event),
             TouchUp { event } => self.on_touch_up::<I>(event),
             TouchCancel { event } => self.on_touch_cancel::<I>(event),
@@ -366,15 +370,23 @@ impl State {
             self.niri.touch_swipe_tracker.reset();
             self.niri.touch_resize.reset();
             self.niri.set_touch_resize_handle_press(None);
-            if self.niri.touch_edge_swipe_tracker.reset() {
+            if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+                let outcome = self.niri.touch_edge_swipe_tracker.exclusive_cancel();
+                if outcome.ended_overview {
+                    self.end_touch_edge_overview();
+                }
+            }
+            let edge_overview = self.niri.touch_edge_swipe_tracker.reset();
+            if edge_overview || self.niri.touch_edge_overview_output.is_some() {
                 self.end_touch_edge_overview();
             }
+            self.niri.touch_edge_zone_output = None;
             self.niri.touch_input_suspended = false;
-            if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
-                && !self.niri.touch_points.is_empty()
-            {
-                self.niri.touch_points.cancel();
-                self.niri.queue_redraw_all();
+            let show_touch_points = self.niri.config.borrow().gestures.show_touch_points;
+            if show_touch_points != ShowTouchPoints::Off && !self.niri.touch_points.is_empty() {
+                if self.niri.touch_points.cancel(show_touch_points) {
+                    self.niri.queue_redraw_all();
+                }
             }
 
             if self.niri.touch.is_empty() {
@@ -2176,7 +2188,32 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::MaximizeColumn => {
-                self.niri.layout.toggle_full_width();
+                let target = self.niri.layout.focus().and_then(|mapped| {
+                    if mapped.is_floating()
+                        || mapped.is_windowed_fullscreen()
+                        || mapped.is_pending_windowed_fullscreen()
+                        || mapped.sizing_mode().is_fullscreen()
+                        || mapped.pending_sizing_mode().is_fullscreen()
+                    {
+                        return None;
+                    }
+                    let id = mapped.window.clone();
+                    let pending_fullscreen = self
+                        .niri
+                        .layout
+                        .active_workspace()
+                        .and_then(|ws| ws.scrolling().columns().find(|col| col.contains(&id)))
+                        .is_some_and(|col| col.is_pending_fullscreen());
+                    (!pending_fullscreen).then_some(id)
+                });
+                if let Some(id) = target {
+                    self.niri
+                        .layout
+                        .set_column_maximized_request(&id, true, true);
+                    self.niri.queue_redraw_all();
+                } else {
+                    self.niri.layout.toggle_full_width();
+                }
             }
             Action::MaximizeWindowToEdges => {
                 let focus = self.niri.layout.focus().map(|m| m.window.clone());
@@ -3753,7 +3790,16 @@ impl State {
                 }
             }
 
-            if let Some(mapped) = self.niri.window_under_cursor() {
+            // A layer surface above the window (e.g. the on-screen keyboard or its
+            // clipboard panel) owns this press. Never activate, move or resize a
+            // layout window underneath it.
+            let under = self.niri.contents_under(pointer.current_location());
+            let window_under = if under.layer.is_none() {
+                self.niri.window_under_cursor()
+            } else {
+                None
+            };
+            if let Some(mapped) = window_under {
                 let window = mapped.window.clone();
 
                 // Check if we need to start an interactive move.
@@ -3865,22 +3911,24 @@ impl State {
 
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
-            } else if let Some((output, ws)) = is_overview_open
-                .then(|| self.niri.workspace_under_cursor(false))
-                .flatten()
-            {
-                let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
+            } else if under.layer.is_none() {
+                if let Some((output, ws)) = is_overview_open
+                    .then(|| self.niri.workspace_under_cursor(false))
+                    .flatten()
+                {
+                    let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
 
-                self.niri.layout.focus_output(&output);
-                self.niri.layout.toggle_overview_to_workspace(ws_idx);
+                    self.niri.layout.focus_output(&output);
+                    self.niri.layout.toggle_overview_to_workspace(ws_idx);
 
-                // FIXME: granular.
-                self.niri.queue_redraw_all();
-            } else if let Some(output) = self.niri.output_under_cursor() {
-                self.niri.layout.focus_output(&output);
+                    // FIXME: granular.
+                    self.niri.queue_redraw_all();
+                } else if let Some(output) = self.niri.output_under_cursor() {
+                    self.niri.layout.focus_output(&output);
 
-                // FIXME: granular.
-                self.niri.queue_redraw_all();
+                    // FIXME: granular.
+                    self.niri.queue_redraw_all();
+                }
             }
         };
 
@@ -3989,7 +4037,9 @@ impl State {
                             self.niri.ssd_last_title_click = Some((start, now));
                             if double {
                                 self.niri.ssd_last_title_click = None;
-                                self.niri.layout.toggle_maximized(&window);
+                                self.niri
+                                    .layout
+                                    .set_column_maximized_request(&window, true, true);
                             }
                         }
                         self.niri.queue_redraw_all();
@@ -5267,7 +5317,10 @@ impl State {
         &self,
         pos: Point<f64, Logical>,
         under: &crate::niri::PointContents,
-    ) -> Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)> {
+    ) -> Option<(
+        smithay::desktop::Window,
+        crate::layout::resize_handle::ResizeHandle,
+    )> {
         if !self.niri.config.borrow().layout.touch_resize_handles {
             return None;
         }
@@ -5351,7 +5404,11 @@ impl State {
         true
     }
 
-    fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
+    fn on_touch_down<I: InputBackend>(
+        &mut self,
+        evt: I::TouchDownEvent,
+        monitors_were_active: bool,
+    ) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
@@ -5361,6 +5418,97 @@ impl State {
         self.niri.finish_rotation_at(pos);
         let slot = evt.slot();
 
+        self.sync_touch_debug_log();
+
+        // Explicit-width exclusive edge-zone ownership swallows every subsequent contact
+        // until the final release/cancel, never dispatching to surfaces or other recognizers.
+        if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+            self.niri
+                .touch_edge_swipe_tracker
+                .exclusive_touch_down(slot);
+            self.niri.pointer_visibility = PointerVisibility::Disabled;
+            return;
+        }
+
+        // Layer-shell surfaces whose input region claims this point (for example
+        // the Dux bar or the transfer-shelf handle/card) are above compositor edge
+        // gestures. Otherwise an Overlay handle flush at the screen edge is
+        // swallowed before it can receive its touch.
+        let under = self.niri.contents_under(pos);
+        let layer_owns_edge_touch = under
+            .layer
+            .as_ref()
+            .is_some_and(|layer| matches!(layer.layer(), Layer::Top | Layer::Overlay));
+
+        let explicit_width = self
+            .niri
+            .config
+            .borrow()
+            .gestures
+            .touchscreen_edge_zone_width;
+
+        // An explicit non-zero width reserves the effective bound edges/corners exclusively
+        // from the first finger down. Locks, secure/modals, wake/sleep, and existing touch
+        // sequences are never overridden.
+        if let Some(width) = explicit_width {
+            if width.0 > 0
+                && monitors_were_active
+                && !self.niri.touch_input_suspended
+                && !handle.is_grabbed()
+                && self.niri.touch_swipe_tracker.slots().next().is_none()
+                && !self.niri.is_locking_or_locked()
+                && !self.niri.screenshot_ui.is_open()
+                && !self.niri.window_mru_ui.is_open()
+                && !self.niri.exit_confirm_dialog.is_open()
+                && !self.niri.touch_edge_swipe_tracker.has_legacy_tracked()
+            {
+                if let Some((output, _)) = self.niri.output_under(pos) {
+                    let output = output.clone();
+                    let geom = self
+                        .niri
+                        .global_space
+                        .output_geometry(&output)
+                        .unwrap()
+                        .to_f64();
+                    let hit = {
+                        let config = self.niri.config.borrow();
+                        let effective = EffectiveEdgeZones::from_gestures(&config.gestures);
+                        classify_exclusive(pos, geom, f64::from(width.0), effective).map(|hit| {
+                            let action = touchscreen_edge_swipe_action(&config, hit.zone);
+                            (hit, action)
+                        })
+                    };
+                    if let Some((hit, action)) = hit {
+                        let started = self.niri.touch_edge_swipe_tracker.start_exclusive(
+                            slot,
+                            pos,
+                            hit.zone,
+                            hit.continuous,
+                            action,
+                        );
+                        if started {
+                            self.niri.touch_edge_zone_output = Some(output);
+                            self.niri.pointer_visibility = PointerVisibility::Disabled;
+                            if self.niri.config.borrow().gestures.debug_log {
+                                info!(
+                                    "gesture-debug: edge-zone exclusive down slot={} pos=({:.0},{:.0}) zone={:?} continuous={} width={}",
+                                    i32::from(slot),
+                                    pos.x,
+                                    pos.y,
+                                    hit.zone,
+                                    hit.continuous,
+                                    width.0,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // From here on, the touch is a normal first touch (legacy width=None uses the old
+        // passive edge tracker; explicit width 0/non-zero never arms it outside the hot zone).
         self.niri
             .last_pointer_press
             .set(Some((pos, Instant::now())));
@@ -5369,13 +5517,23 @@ impl State {
 
         self.sync_touch_debug_log();
         // Touch point visualization (pure observer; never consumes events).
-        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off {
-            let min_fingers =
-                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
-            self.niri.touch_points.down(slot, pos, min_fingers);
-            if let Some((output, _)) = self.niri.output_under(pos) {
-                let output = output.clone();
-                self.niri.queue_redraw(&output);
+        let (show_touch_points, min_fingers) = {
+            let config = self.niri.config.borrow();
+            (
+                config.gestures.show_touch_points,
+                usize::from(config.gestures.touchscreen_swipe.fingers),
+            )
+        };
+        if show_touch_points != ShowTouchPoints::Off {
+            let changed = self
+                .niri
+                .touch_points
+                .down(slot, pos, min_fingers, show_touch_points);
+            if changed {
+                if let Some((output, _)) = self.niri.output_under(pos) {
+                    let output = output.clone();
+                    self.niri.queue_redraw(&output);
+                }
             }
         }
         // Always feed touchscreen swipe gesture tracker — we need to track all
@@ -5420,7 +5578,9 @@ impl State {
                 bottom_continuous,
             )
         };
-        if edge_swipe_bound
+        if explicit_width.is_none()
+            && !layer_owns_edge_touch
+            && edge_swipe_bound
             && !self.niri.screenshot_ui.is_open()
             && !self.niri.window_mru_ui.is_open()
         {
@@ -5453,8 +5613,6 @@ impl State {
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
-
-        let under = self.niri.contents_under(pos);
 
         // Corner grips: arm a candidate but still deliver the touch to the surface, so a
         // tap on the corner (where client close/back buttons live) and a vertical scroll
@@ -5670,7 +5828,9 @@ impl State {
                 self.minimize_window(Some(id));
             }
             SsdButton::Maximize => {
-                self.niri.layout.toggle_maximized(window);
+                self.niri
+                    .layout
+                    .set_column_maximized_request(window, true, true);
             }
             SsdButton::Close => {
                 toplevel.send_close();
@@ -5696,6 +5856,12 @@ impl State {
         let Some(output) = self.niri.touch_edge_overview_output.clone() else {
             return;
         };
+        self.emit_edge_gesture_progress_for(&output, phase);
+    }
+
+    /// Emit `Event::EdgeGestureProgress` for a specific output, including after the active
+    /// output snapshot has been taken while ending the gesture.
+    fn emit_edge_gesture_progress_for(&self, output: &Output, phase: EdgeGesturePhase) {
         let Some(server) = &self.niri.ipc_server else {
             return;
         };
@@ -5712,14 +5878,16 @@ impl State {
 
     /// End the continuous bottom-edge Overview gesture if one is active.
     fn end_touch_edge_overview(&mut self) {
-        if self.niri.touch_edge_overview_output.take().is_none() {
+        let Some(output) = self.niri.touch_edge_overview_output.take() else {
             return;
-        }
+        };
         let ended = self.niri.layout.overview_gesture_end();
         if ended {
             self.niri.queue_redraw_all();
         }
-        self.emit_edge_gesture_progress(EdgeGesturePhase::End);
+        // The active-output snapshot was just taken; emit End using the captured output so
+        // every Begin is paired with exactly one End.
+        self.emit_edge_gesture_progress_for(&output, EdgeGesturePhase::End);
     }
 
     fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
@@ -5730,6 +5898,17 @@ impl State {
 
         self.sync_touch_debug_log();
 
+        if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+            let outcome = self.niri.touch_edge_swipe_tracker.exclusive_touch_up(slot);
+            if outcome.ended_overview || self.niri.touch_edge_overview_output.is_some() {
+                self.end_touch_edge_overview();
+            }
+            if outcome.session_ended {
+                self.niri.touch_edge_zone_output = None;
+            }
+            return;
+        }
+
         // A corner-grip press that never became a drag ends with this finger; keep the
         // highlight only while its own finger is still down.
         let press = self.niri.touch_resize.touch_up(slot);
@@ -5737,11 +5916,11 @@ impl State {
 
         // Touch point visualization: the dot remembers its position, so the
         // (positionless) up event just starts its fade-out.
-        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
-            && !self.niri.touch_points.is_empty()
-        {
-            self.niri.touch_points.up(slot);
-            self.niri.queue_redraw_all();
+        let show_touch_points = self.niri.config.borrow().gestures.show_touch_points;
+        if show_touch_points != ShowTouchPoints::Off && !self.niri.touch_points.is_empty() {
+            if self.niri.touch_points.up(slot, show_touch_points) {
+                self.niri.queue_redraw_all();
+            }
         }
 
         // Always feed touchscreen swipe gesture tracker; run the tap action on a
@@ -5827,6 +6006,80 @@ impl State {
             self.do_action(action, false, evt.time());
         }
     }
+    fn edge_zone_gesture_allowed(&self) -> bool {
+        self.niri.monitors_active
+            && !self.niri.is_locking_or_locked()
+            && !self.niri.screenshot_ui.is_open()
+            && !self.niri.window_mru_ui.is_open()
+            && !self.niri.exit_confirm_dialog.is_open()
+    }
+
+    /// Drive an explicit-width exclusive edge-zone gesture. The whole touch sequence
+    /// remains swallowed here until its last slot lifts or is cancelled.
+    fn handle_exclusive_edge_motion(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        if !self.edge_zone_gesture_allowed() {
+            let ended_overview = self.niri.touch_edge_swipe_tracker.exclusive_abort_gesture();
+            if ended_overview || self.niri.touch_edge_overview_output.is_some() {
+                self.end_touch_edge_overview();
+            }
+            self.niri.touch_edge_zone_output = None;
+            return;
+        }
+
+        let Some(event) = self
+            .niri
+            .touch_edge_swipe_tracker
+            .exclusive_touch_motion(slot, pos)
+        else {
+            return;
+        };
+
+        match event {
+            EdgeSwipeEvent::OverviewBegin => {
+                let Some(output) = self.niri.touch_edge_zone_output.clone() else {
+                    let ended_overview =
+                        self.niri.touch_edge_swipe_tracker.exclusive_abort_gesture();
+                    if ended_overview {
+                        self.end_touch_edge_overview();
+                    }
+                    return;
+                };
+                self.niri.pointer_visibility = PointerVisibility::Disabled;
+                self.niri.touch_edge_overview_output = Some(output);
+                self.niri.layout.overview_gesture_begin();
+                self.niri.queue_redraw_all();
+                self.emit_edge_gesture_progress(EdgeGesturePhase::Begin);
+            }
+            EdgeSwipeEvent::OverviewUpdate { delta_y } => {
+                if self.niri.touch_edge_overview_output.is_none() {
+                    return;
+                }
+                let timestamp = Duration::from_micros(time.micros());
+                let updated = self.niri.layout.overview_gesture_update(delta_y, timestamp);
+                if let Some(redraw) = updated {
+                    if redraw {
+                        self.niri.queue_redraw_all();
+                    }
+                    self.emit_edge_gesture_progress(EdgeGesturePhase::Update);
+                }
+            }
+            EdgeSwipeEvent::Trigger(zone) => {
+                let action = self.niri.touch_edge_swipe_tracker.exclusive_action();
+                if let Some(action) = action {
+                    if self.niri.config.borrow().gestures.debug_log {
+                        info!("gesture-debug: edge-zone trigger zone={zone:?} action={action:?}");
+                    }
+                    self.do_action(action, false, time);
+                }
+            }
+        }
+    }
+
     fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
@@ -5837,6 +6090,13 @@ impl State {
         let slot = evt.slot();
 
         self.sync_touch_debug_log();
+
+        // Explicit-width exclusive hot zone owns the entire sequence; never feed other
+        // recognizers or dispatch motion to surfaces.
+        if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+            self.handle_exclusive_edge_motion(slot, pos, evt.time());
+            return;
+        }
 
         // Track movement so a swipe or drag is not mistaken for a retap.
         self.niri.text_input_retap.touch_motion(slot, pos);
@@ -5851,15 +6111,23 @@ impl State {
         }
 
         // Touch point visualization (pure observer; never consumes events).
-        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
-            && !self.niri.touch_points.is_empty()
-        {
-            let min_fingers =
-                usize::from(self.niri.config.borrow().gestures.touchscreen_swipe.fingers);
-            self.niri.touch_points.motion(slot, pos, min_fingers);
-            if let Some((output, _)) = self.niri.output_under(pos) {
-                let output = output.clone();
-                self.niri.queue_redraw(&output);
+        let (show_touch_points, min_fingers) = {
+            let config = self.niri.config.borrow();
+            (
+                config.gestures.show_touch_points,
+                usize::from(config.gestures.touchscreen_swipe.fingers),
+            )
+        };
+        if show_touch_points != ShowTouchPoints::Off && !self.niri.touch_points.is_empty() {
+            let changed = self
+                .niri
+                .touch_points
+                .motion(slot, pos, min_fingers, show_touch_points);
+            if changed {
+                if let Some((output, _)) = self.niri.output_under(pos) {
+                    let output = output.clone();
+                    self.niri.queue_redraw(&output);
+                }
             }
         }
 
@@ -6264,12 +6532,37 @@ impl State {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
+        if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+            return;
+        }
         handle.frame(self);
     }
     fn on_touch_cancel<I: InputBackend>(&mut self, _evt: I::TouchCancelEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
+
+        // A hardware cancel ends every active contact, including exclusive hot-zone
+        // ownership and any continuous Overview it started.
+        if self.niri.touch_edge_swipe_tracker.exclusive_active() {
+            let outcome = self.niri.touch_edge_swipe_tracker.exclusive_cancel();
+            if outcome.ended_overview || self.niri.touch_edge_overview_output.is_some() {
+                self.end_touch_edge_overview();
+            }
+            self.niri.touch_edge_zone_output = None;
+            self.niri.touch_swipe_tracker.reset();
+            self.niri.touch_resize.reset();
+            self.niri.set_touch_resize_handle_press(None);
+            self.niri.touch_input_suspended = false;
+            self.niri.text_input_retap.cancel_touch();
+            let show_touch_points = self.niri.config.borrow().gestures.show_touch_points;
+            if show_touch_points != ShowTouchPoints::Off && !self.niri.touch_points.is_empty() {
+                if self.niri.touch_points.cancel(show_touch_points) {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            return;
+        }
 
         // A hardware cancel must reach the client as wl_touch.cancel, not as a
         // lift: a synthetic up looks like a tap where the finger happened to
@@ -6282,17 +6575,24 @@ impl State {
             handle.cancel(self);
         }
 
-        // Reset the pre-grab tracker so stale state doesn't carry over.
+        // Reset the pre-grab trackers so stale state doesn't carry over. Ending the
+        // edge tracker must also settle any active continuous Overview and emit its
+        // single End event.
+        let edge_overview = self.niri.touch_edge_swipe_tracker.reset();
+        if edge_overview || self.niri.touch_edge_overview_output.is_some() {
+            self.end_touch_edge_overview();
+        }
+        self.niri.touch_edge_zone_output = None;
         self.niri.touch_swipe_tracker.reset();
         self.niri.touch_resize.reset();
         self.niri.set_touch_resize_handle_press(None);
         self.niri.touch_input_suspended = false;
         self.niri.text_input_retap.cancel_touch();
-        if self.niri.config.borrow().gestures.show_touch_points != ShowTouchPoints::Off
-            && !self.niri.touch_points.is_empty()
-        {
-            self.niri.touch_points.cancel();
-            self.niri.queue_redraw_all();
+        let show_touch_points = self.niri.config.borrow().gestures.show_touch_points;
+        if show_touch_points != ShowTouchPoints::Off && !self.niri.touch_points.is_empty() {
+            if self.niri.touch_points.cancel(show_touch_points) {
+                self.niri.queue_redraw_all();
+            }
         }
     }
 

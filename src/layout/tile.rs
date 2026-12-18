@@ -18,8 +18,8 @@ use super::{
     SizeFrac, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
-use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::layout::resize_handle::{ResizeHandle, GRIP_RADIUS};
+use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::layout::SizingMode;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
@@ -111,6 +111,11 @@ pub struct Tile<W: LayoutElement> {
 
     /// Offset during the initial interactive move rubberband.
     pub(super) interactive_move_offset: Point<f64, Logical>,
+
+    /// Temporary upward visual translation in logical pixels (keyboard avoidance).
+    ///
+    /// Owned by `Layout::window_lift`; excluded from layout positions and IPC geometry.
+    temporary_lift_y: f64,
 
     /// Snapshot of the last render for use in the close animation.
     unmap_snapshot: Option<TileRenderSnapshot>,
@@ -238,7 +243,7 @@ impl<W: LayoutElement> Tile<W> {
                 title,
                 false,
                 window.is_urgent(),
-                sizing_mode.is_maximized(),
+                sizing_mode.is_maximized_state(),
             ))
         } else {
             None
@@ -264,6 +269,7 @@ impl<W: LayoutElement> Tile<W> {
             move_y_animation: None,
             alpha_animation: None,
             interactive_move_offset: Point::from((0., 0.)),
+            temporary_lift_y: 0.,
             unmap_snapshot: None,
             minimize_animation_hidden: false,
             placeholder_hidden_until: Cell::new(None),
@@ -311,7 +317,7 @@ impl<W: LayoutElement> Tile<W> {
                         String::new(),
                         self.window.focused(),
                         self.window.is_urgent(),
-                        self.sizing_mode.is_maximized(),
+                        self.sizing_mode.is_maximized_state(),
                     ));
                 }
             }
@@ -368,7 +374,8 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
+                } else if prev_sizing_mode.is_normal_or_column_maximized() && !self.border.is_off()
+                {
                     let width = self.border.width();
                     tile_size.w += width * 2.;
                     tile_size.h += width * 2.;
@@ -389,7 +396,11 @@ impl<W: LayoutElement> Tile<W> {
                 let expanded_from = resize
                     .expanded_progress
                     .map(|anim| anim.clamped_value().clamp(0., 1.))
-                    .unwrap_or(if prev_sizing_mode.is_normal() { 0. } else { 1. });
+                    .unwrap_or(if prev_sizing_mode.is_normal_or_column_maximized() {
+                        0.
+                    } else {
+                        1.
+                    });
 
                 // Also try to reuse the existing offscreen buffer if we have one.
                 (
@@ -407,7 +418,8 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
+                } else if prev_sizing_mode.is_normal_or_column_maximized() && !self.border.is_off()
+                {
                     let width = self.border.width();
                     tile_size.w += width * 2.;
                     tile_size.h += width * 2.;
@@ -419,7 +431,11 @@ impl<W: LayoutElement> Tile<W> {
                     0.
                 };
 
-                let expanded_from = if prev_sizing_mode.is_normal() { 0. } else { 1. };
+                let expanded_from = if prev_sizing_mode.is_normal_or_column_maximized() {
+                    0.
+                } else {
+                    1.
+                };
 
                 (
                     size,
@@ -450,7 +466,11 @@ impl<W: LayoutElement> Tile<W> {
                 } else {
                     0.
                 };
-                let expanded_to = if self.sizing_mode.is_normal() { 0. } else { 1. };
+                let expanded_to = if self.sizing_mode.is_normal_or_column_maximized() {
+                    0.
+                } else {
+                    1.
+                };
                 let fullscreen_progress = (fullscreen_from != fullscreen_to)
                     .then(|| anim.restarted(fullscreen_from, fullscreen_to, 0.));
                 let expanded_progress = (expanded_from != expanded_to)
@@ -543,7 +563,7 @@ impl<W: LayoutElement> Tile<W> {
         if let Some(ssd) = ssd {
             ssd.set_focused(window.focused());
             ssd.set_urgent(window.is_urgent());
-            ssd.set_maximized(sizing_mode.is_maximized());
+            ssd.set_maximized(sizing_mode.is_maximized_state());
             window.with_title(&mut |title| ssd.set_title(title));
         }
     }
@@ -665,7 +685,7 @@ impl<W: LayoutElement> Tile<W> {
         self.scale
     }
 
-    pub fn render_offset(&self) -> Point<f64, Logical> {
+    fn animation_offset(&self) -> Point<f64, Logical> {
         let mut offset = Point::from((0., 0.));
 
         if let Some(move_) = &self.move_x_animation {
@@ -678,6 +698,24 @@ impl<W: LayoutElement> Tile<W> {
         offset += self.interactive_move_offset;
 
         offset
+    }
+
+    pub fn render_offset(&self) -> Point<f64, Logical> {
+        let mut offset = self.animation_offset();
+        offset.y -= self.temporary_lift_y;
+        offset
+    }
+
+    pub fn temporary_lift_y(&self) -> f64 {
+        self.temporary_lift_y
+    }
+
+    pub fn set_temporary_lift_y(&mut self, lift_y: f64) {
+        self.temporary_lift_y = if lift_y.is_finite() && lift_y > 0. {
+            lift_y
+        } else {
+            0.
+        };
     }
 
     pub fn set_open_icon_size(&mut self, icon_size: f64) {
@@ -804,7 +842,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn animate_move_y_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
-        let current_offset = self.render_offset().y;
+        let current_offset = self.animation_offset().y;
 
         // Preserve the previous config if ongoing.
         let move_ = self.move_y_animation.take();
@@ -911,7 +949,7 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        if self.sizing_mode.is_normal() {
+        if self.sizing_mode.is_normal_or_column_maximized() {
             0.
         } else {
             1.
@@ -920,7 +958,7 @@ impl<W: LayoutElement> Tile<W> {
 
     /// Returns `None` if the border is hidden and `Some(width)` if it should be shown.
     pub fn effective_border_width(&self) -> Option<f64> {
-        if !self.sizing_mode.is_normal() {
+        if !self.sizing_mode.is_normal_or_column_maximized() {
             return None;
         }
 
@@ -1184,6 +1222,7 @@ impl<W: LayoutElement> Tile<W> {
             window_size: self.window().size().into(),
             tile_pos_in_workspace_view: None,
             window_offset_in_tile: self.window_loc().into(),
+            lift_y: self.temporary_lift_y,
         }
     }
 
@@ -1219,7 +1258,17 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn request_tile_size(
         &mut self,
+        size: Size<f64, Logical>,
+        animate: bool,
+        transaction: Option<Transaction>,
+    ) {
+        self.request_tile_size_with_mode(size, SizingMode::Normal, animate, transaction);
+    }
+
+    pub fn request_tile_size_with_mode(
+        &mut self,
         mut size: Size<f64, Logical>,
+        mode: SizingMode,
         animate: bool,
         transaction: Option<Transaction>,
     ) {
@@ -1234,12 +1283,8 @@ impl<W: LayoutElement> Tile<W> {
         // The size request has to be i32 unfortunately, due to Wayland. We floor here instead of
         // round to avoid situations where proportionally-sized columns don't fit on the screen
         // exactly.
-        self.window.request_size(
-            size.to_i32_floor(),
-            SizingMode::Normal,
-            animate,
-            transaction,
-        );
+        self.window
+            .request_size(size.to_i32_floor(), mode, animate, transaction);
     }
 
     pub fn tile_width_for_window_width(&self, size: f64) -> f64 {

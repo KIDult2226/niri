@@ -365,7 +365,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .tiles_with_offsets()
             .find(|(tile, _)| tile.window().id() == active_id)?;
 
-        let window_pos = offset + tile.window_loc();
+        let mut window_pos = offset + tile.window_loc();
+        window_pos.y -= tile.temporary_lift_y();
         let window_size = tile.window_size();
         let window_rect = Rectangle::new(window_pos, window_size);
 
@@ -379,6 +380,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 let mut target = self.working_area;
                 target.loc -= pos;
                 target.loc -= tile.window_loc();
+                target.loc.y += tile.temporary_lift_y();
 
                 return Some(target);
             }

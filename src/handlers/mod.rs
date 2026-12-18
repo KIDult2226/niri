@@ -301,6 +301,14 @@ impl TextInputActivation for State {
     fn deactivated(&mut self) {
         self.niri.set_text_input_active(false);
     }
+
+    fn cursor_rectangle_changed(
+        &mut self,
+        surface: &WlSurface,
+        rect: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    ) {
+        self.niri.on_text_input_cursor_rectangle(surface, rect);
+    }
 }
 
 impl KeyboardShortcutsInhibitHandler for State {
@@ -632,14 +640,18 @@ impl ForeignToplevelHandler for State {
     fn set_maximized(&mut self, wl_surface: WlSurface) {
         if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, true);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, true, false);
         }
     }
 
     fn unset_maximized(&mut self, wl_surface: WlSurface) {
         if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, false);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, false, false);
         }
     }
 }

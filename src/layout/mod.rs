@@ -156,6 +156,8 @@ pub type LayoutElementRenderSnapshot =
 pub enum SizingMode {
     Normal,
     Maximized,
+    /// A full-width tiled column that the client sees as Maximized.
+    MaximizedColumn,
     Fullscreen,
 }
 
@@ -393,6 +395,8 @@ pub struct Layout<W: LayoutElement> {
     minimized_windows: Vec<minimized::MinimizedWindow<W>>,
     minimize_animations: Vec<minimize_animation::MinimizeAnimation<W::Id>>,
     minimize_targets: Vec<minimize_animation::TargetHint<W::Id>>,
+    /// Temporary visual lift for one focused window (keyboard avoidance).
+    window_lift: Option<WindowLiftEntry<W::Id>>,
     /// Whether the layout should draw as active.
     ///
     /// This normally indicates that the layout has keyboard focus, but not always. E.g. when the
@@ -423,6 +427,28 @@ pub struct Layout<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LiftBaseline {
+    output_name: String,
+    workspace_id: u64,
+    active_workspace: bool,
+    output_size: (f64, f64),
+    output_transform: Transform,
+    output_scale: f64,
+    window_rect: (f64, f64, f64, f64),
+    tile_size: (f64, f64),
+    window_size: (i32, i32),
+    floating: bool,
+}
+
+#[derive(Debug)]
+struct WindowLiftEntry<Id> {
+    owner: Rc<()>,
+    id: Id,
+    lift: f64,
+    baseline: LiftBaseline,
 }
 
 #[derive(Debug)]
@@ -644,6 +670,23 @@ impl SizingMode {
     pub fn is_maximized(&self) -> bool {
         matches!(self, Self::Maximized)
     }
+
+    #[must_use]
+    pub fn is_column_maximized(&self) -> bool {
+        matches!(self, Self::MaximizedColumn)
+    }
+
+    /// Either kind of xdg_toplevel Maximized state.
+    #[must_use]
+    pub fn is_maximized_state(&self) -> bool {
+        matches!(self, Self::Maximized | Self::MaximizedColumn)
+    }
+
+    /// Sizing modes that use the ordinary tiled-column geometry.
+    #[must_use]
+    pub fn is_normal_or_column_maximized(&self) -> bool {
+        matches!(self, Self::Normal | Self::MaximizedColumn)
+    }
 }
 
 impl<W: LayoutElement> InteractiveMoveState<W> {
@@ -779,6 +822,7 @@ impl<W: LayoutElement> Layout<W> {
             minimized_windows: Vec::new(),
             minimize_animations: Vec::new(),
             minimize_targets: Vec::new(),
+            window_lift: None,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -807,6 +851,7 @@ impl<W: LayoutElement> Layout<W> {
             minimized_windows: Vec::new(),
             minimize_animations: Vec::new(),
             minimize_targets: Vec::new(),
+            window_lift: None,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -3167,11 +3212,7 @@ impl<W: LayoutElement> Layout<W> {
         false
     }
 
-    pub fn update_render_elements(
-        &mut self,
-        output: Option<&Output>,
-        show_resize_handles: bool,
-    ) {
+    pub fn update_render_elements(&mut self, output: Option<&Output>, show_resize_handles: bool) {
         let _span = tracy_client::span!("Layout::update_render_elements");
 
         self.update_render_elements_time = self.clock.now();
@@ -4049,6 +4090,45 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Handle a window-titlebar maximize/unmaximize request.
+    ///
+    /// Returns whether the layout changed. When `from_toggle` is true (compositor-drawn
+    /// titlebar button / double click), a currently maximized window is restored in one click.
+    /// Repeated xdg_toplevel.set_maximized requests from the client are no-ops.
+    pub fn set_column_maximized_request(
+        &mut self,
+        window: &W::Id,
+        maximize: bool,
+        from_toggle: bool,
+    ) -> bool {
+        if self.set_minimized_column_maximized(window, maximize, from_toggle) {
+            return true;
+        }
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.tile.window().id() == window {
+                return false;
+            }
+        }
+
+        for ws in self.workspaces_mut() {
+            if ws.has_window(window) {
+                return ws.column_maximize_request(window, maximize, from_toggle);
+            }
+        }
+        false
+    }
+
+    /// Apply the column-maximized state while mapping a window whose initial configure
+    /// requested Maximized (including windows that are also pending fullscreen).
+    pub fn set_column_maximized(&mut self, window: &W::Id, maximize: bool) {
+        for ws in self.workspaces_mut() {
+            if ws.has_window(window) {
+                ws.set_column_maximized_direct(window, maximize);
+                return;
+            }
+        }
+    }
+
     pub fn workspace_switch_gesture_begin(&mut self, output: &Output, is_touchpad: bool) {
         let monitors = match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => monitors,
@@ -4265,6 +4345,195 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
+    fn window_lift_baseline(&self, id: &W::Id) -> Option<(LiftBaseline, Size<f64, Logical>)> {
+        let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
+            return None;
+        };
+
+        for mon in monitors {
+            let output = mon.output();
+            let out_size = output_size(output);
+            let out_name = output.name().to_string();
+            let transform = output.current_transform();
+            let scale = output.current_scale().fractional_scale();
+            let active_ws_idx = mon.active_workspace_idx();
+
+            for ((ws_idx, ws), geo) in mon.workspaces_with_render_geo_idx() {
+                for (tile, layout) in ws.tiles_with_ipc_layouts() {
+                    if tile.window().id() != id {
+                        continue;
+                    }
+                    let Some(pos) = layout.tile_pos_in_workspace_view else {
+                        return None;
+                    };
+                    let baseline = LiftBaseline {
+                        output_name: out_name.clone(),
+                        workspace_id: ws.id().get(),
+                        active_workspace: ws_idx == active_ws_idx,
+                        output_size: (out_size.w, out_size.h),
+                        output_transform: transform,
+                        output_scale: scale,
+                        window_rect: (
+                            geo.loc.x + pos.0 + layout.window_offset_in_tile.0,
+                            geo.loc.y + pos.1 + layout.window_offset_in_tile.1,
+                            f64::from(layout.window_size.0),
+                            f64::from(layout.window_size.1),
+                        ),
+                        tile_size: layout.tile_size,
+                        window_size: layout.window_size,
+                        floating: ws.is_floating(id),
+                    };
+                    return Some((baseline, out_size));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn apply_window_lift_to_tiles(&mut self) {
+        let target = self
+            .window_lift
+            .as_ref()
+            .map(|entry| (entry.id.clone(), entry.lift));
+
+        let apply = |ws: &mut Workspace<W>| {
+            for tile in ws.tiles_mut() {
+                let lift = target
+                    .as_ref()
+                    .filter(|(id, _)| tile.window().id() == id)
+                    .map_or(0., |(_, lift)| *lift);
+                tile.set_temporary_lift_y(lift);
+            }
+        };
+
+        match &mut self.monitor_set {
+            MonitorSet::Normal { monitors, .. } => {
+                for mon in monitors {
+                    for ws in &mut mon.workspaces {
+                        apply(ws);
+                    }
+                }
+            }
+            MonitorSet::NoOutputs { workspaces } => {
+                for ws in workspaces {
+                    apply(ws);
+                }
+            }
+        }
+    }
+
+    /// Set (or clear with `lift == 0`) the temporary visual upward lift for one window.
+    ///
+    /// The lift is absolute, visual-only, and clamped to the target output's logical
+    /// height. It requires the window to be the focused window on the active workspace.
+    pub fn set_window_lift(&mut self, owner: &Rc<()>, id: W::Id, lift: f64) -> Result<f64, String> {
+        if !lift.is_finite() || lift < 0. {
+            return Err(String::from("invalid window lift"));
+        }
+
+        if lift == 0. {
+            if self
+                .window_lift
+                .as_ref()
+                .is_some_and(|entry| entry.id == id && Rc::ptr_eq(&entry.owner, owner))
+            {
+                self.clear_window_lift();
+            }
+            return Ok(0.);
+        }
+
+        if !self.focus().is_some_and(|window| window.id() == &id) {
+            return Err(String::from("window is not focused"));
+        }
+        if self.interactive_move.is_some() {
+            return Err(String::from("cannot lift during interactive move"));
+        }
+
+        let Some((baseline, out_size)) = self.window_lift_baseline(&id) else {
+            return Err(String::from("window not found in layout"));
+        };
+        if !baseline.active_workspace {
+            return Err(String::from("window is not on the active workspace"));
+        }
+
+        let lift = lift.min(out_size.h.max(0.));
+        if lift == 0. {
+            self.clear_window_lift();
+            return Ok(0.);
+        }
+
+        self.window_lift = Some(WindowLiftEntry {
+            owner: owner.clone(),
+            id,
+            lift,
+            baseline,
+        });
+        self.apply_window_lift_to_tiles();
+        Ok(lift)
+    }
+
+    /// Clear the active lift (if any). Returns whether anything changed.
+    pub fn clear_window_lift(&mut self) -> bool {
+        if self.window_lift.take().is_some() {
+            self.apply_window_lift_to_tiles();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear the lift only if it belongs to `id` and `owner`.
+    pub fn clear_window_lift_for(&mut self, owner: &Rc<()>, id: &W::Id) -> bool {
+        let matches = self
+            .window_lift
+            .as_ref()
+            .is_some_and(|entry| &entry.id == id && Rc::ptr_eq(&entry.owner, owner));
+        if matches {
+            self.clear_window_lift()
+        } else {
+            false
+        }
+    }
+
+    /// Clear the lift owned by `owner`, e.g. when its IPC connection closes.
+    pub fn clear_window_lift_for_owner(&mut self, owner: &Rc<()>) {
+        if self
+            .window_lift
+            .as_ref()
+            .is_some_and(|entry| Rc::ptr_eq(&entry.owner, owner))
+        {
+            self.clear_window_lift();
+        }
+    }
+
+    pub fn window_lift_y(&self, id: &W::Id) -> f64 {
+        self.window_lift
+            .as_ref()
+            .filter(|entry| &entry.id == id)
+            .map_or(0., |entry| entry.lift)
+    }
+
+    /// Drop the lift when its binding becomes stale: focus, workspace, output,
+    /// rotation/scale, layout geometry/size/floating state, or interactive move.
+    pub fn validate_window_lifts(&mut self) -> bool {
+        let Some(entry) = &self.window_lift else {
+            return false;
+        };
+
+        let stale = self.interactive_move.is_some()
+            || !self.focus().is_some_and(|window| window.id() == &entry.id)
+            || self
+                .window_lift_baseline(&entry.id)
+                .is_none_or(|(baseline, _)| baseline != entry.baseline);
+
+        if stale {
+            self.clear_window_lift()
+        } else {
+            false
+        }
+    }
+
     pub fn interactive_move_begin(
         &mut self,
         window_id: W::Id,
@@ -4273,6 +4542,13 @@ impl<W: LayoutElement> Layout<W> {
     ) -> bool {
         if self.interactive_move.is_some() {
             return false;
+        }
+        if self
+            .window_lift
+            .as_ref()
+            .is_some_and(|entry| entry.id == window_id)
+        {
+            self.clear_window_lift();
         }
 
         let Some((mon, (ws, ws_geo))) = self.monitors().find_map(|mon| {
@@ -4856,6 +5132,12 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Current touch/pointer DnD position on `output`, if a DnD is active there.
+    pub fn dnd_position_within_output(&self, output: &Output) -> Option<Point<f64, Logical>> {
+        let dnd = self.dnd.as_ref()?;
+        (dnd.output == *output).then_some(dnd.pointer_pos_within_output)
+    }
+
     pub fn dnd_end(&mut self) {
         if self.dnd.is_none() {
             return;
@@ -4873,6 +5155,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        if self
+            .window_lift
+            .as_ref()
+            .is_some_and(|entry| entry.id == window)
+        {
+            self.clear_window_lift();
+        }
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {

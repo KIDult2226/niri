@@ -7,10 +7,15 @@ use serde::Deserialize;
 use smithay::backend::input::InputTime;
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, utils, LayerSurface,
-    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
-    WindowSurfaceType,
+    PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+    Window, WindowSurfaceType,
 };
-use smithay::input::pointer::Focus;
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+    MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+};
 use smithay::input::tablet::TabletSeatTrait;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -484,7 +489,12 @@ impl XdgShellHandler for State {
         if can_receive_keyboard_focus {
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
-        pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        pointer.set_grab(
+            self,
+            TrustedInputPopupPointerGrab::new(&grab),
+            serial,
+            Focus::Keep,
+        );
         self.niri.popup_grab = Some(PopupGrabState {
             root,
             grab,
@@ -515,7 +525,9 @@ impl XdgShellHandler for State {
             mapped.set_needs_configure();
 
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, true);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, true, false);
         } else if let Some(unmapped) = self.niri.unmapped_windows.get_mut(toplevel.wl_surface()) {
             match &mut unmapped.state {
                 InitialConfigureState::NotConfigured {
@@ -529,6 +541,7 @@ impl XdgShellHandler for State {
                     rules,
                     output,
                     is_pending_maximized,
+                    is_pending_column_maximized,
                     ..
                 } => {
                     // Figure out the monitor following a similar logic to initial configure.
@@ -567,13 +580,22 @@ impl XdgShellHandler for State {
                         // If the window is pending fullscreen, then this will do nothing. But
                         // that's expected: the window remains fullscreen, and we simply remember
                         // that it is now pending maximized.
-                        *is_pending_maximized = true;
+                        let maximize_as_column = rules.open_maximized_to_edges != Some(true);
+                        *is_pending_maximized = !maximize_as_column;
+                        *is_pending_column_maximized = maximize_as_column;
                         toplevel.with_pending_state(|state| {
                             if !state.states.contains(xdg_toplevel::State::Fullscreen) {
                                 state.states.set(xdg_toplevel::State::Maximized);
                             }
                         });
-                        ws.configure_new_window(&unmapped.window, None, None, false, rules);
+                        ws.configure_new_window(
+                            &unmapped.window,
+                            None,
+                            None,
+                            false,
+                            rules,
+                            maximize_as_column,
+                        );
                     }
 
                     // We already sent the initial configure, so we need to reconfigure.
@@ -597,7 +619,9 @@ impl XdgShellHandler for State {
             mapped.set_needs_configure();
 
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, false);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, false, false);
         } else if let Some(unmapped) = self.niri.unmapped_windows.get_mut(toplevel.wl_surface()) {
             match &mut unmapped.state {
                 InitialConfigureState::NotConfigured {
@@ -617,6 +641,7 @@ impl XdgShellHandler for State {
                     output,
                     workspace_name,
                     is_pending_maximized,
+                    is_pending_column_maximized,
                 } => {
                     // Figure out the monitor following a similar logic to initial configure.
                     // FIXME: deduplicate.
@@ -669,6 +694,7 @@ impl XdgShellHandler for State {
                         // window remains fullscreen, and we simply remember that it is no
                         // longer pending maximized.
                         *is_pending_maximized = false;
+                        *is_pending_column_maximized = false;
                         toplevel.with_pending_state(|state| {
                             state.states.unset(xdg_toplevel::State::Maximized);
                         });
@@ -692,6 +718,7 @@ impl XdgShellHandler for State {
                             configure_height,
                             is_floating,
                             rules,
+                            false,
                         );
                     }
 
@@ -785,7 +812,7 @@ impl XdgShellHandler for State {
                             state.states.set(xdg_toplevel::State::Fullscreen);
                             state.states.unset(xdg_toplevel::State::Maximized);
                         });
-                        ws.configure_new_window(&unmapped.window, None, None, false, rules);
+                        ws.configure_new_window(&unmapped.window, None, None, false, rules, false);
                     }
 
                     // We already sent the initial configure, so we need to reconfigure.
@@ -829,6 +856,7 @@ impl XdgShellHandler for State {
                     output,
                     workspace_name,
                     is_pending_maximized,
+                    is_pending_column_maximized,
                 } => {
                     // Figure out the monitor following a similar logic to initial configure.
                     // FIXME: deduplicate.
@@ -879,20 +907,20 @@ impl XdgShellHandler for State {
                         toplevel.with_pending_state(|state| {
                             state.states.unset(xdg_toplevel::State::Fullscreen);
 
-                            if *is_pending_maximized {
+                            if *is_pending_maximized || *is_pending_column_maximized {
                                 state.states.set(xdg_toplevel::State::Maximized);
                             }
                         });
 
                         let is_floating = rules.compute_open_floating(&toplevel);
-                        let configure_width = if is_floating {
+                        let configure_width = if is_floating && !*is_pending_column_maximized {
                             *floating_width
-                        } else if *is_full_width {
+                        } else if *is_full_width || *is_pending_column_maximized {
                             Some(PresetSize::Proportion(1.))
                         } else {
                             *width
                         };
-                        let configure_height = if is_floating {
+                        let configure_height = if is_floating && !*is_pending_column_maximized {
                             *floating_height
                         } else {
                             *height
@@ -903,6 +931,7 @@ impl XdgShellHandler for State {
                             configure_height,
                             is_floating,
                             rules,
+                            *is_pending_column_maximized,
                         );
                     }
 
@@ -1537,10 +1566,14 @@ impl State {
             });
 
         let mut is_pending_maximized = false;
+        let mut is_pending_column_maximized = false;
         if let Some(ws) = ws {
             // Set a fullscreen and maximized state based on window request and window rule.
-            is_pending_maximized = (*wants_maximized && rules.open_maximized_to_edges.is_none())
-                || rules.open_maximized_to_edges == Some(true);
+            // An explicit maximize-window-to-edges rule keeps the original to-edges behavior;
+            // ordinary client maximize requests become full-width tiled columns.
+            is_pending_maximized = rules.open_maximized_to_edges == Some(true);
+            is_pending_column_maximized =
+                *wants_maximized && rules.open_maximized_to_edges.is_none();
 
             if (wants_fullscreen.is_some() && rules.open_fullscreen.is_none())
                 || rules.open_fullscreen == Some(true)
@@ -1548,7 +1581,7 @@ impl State {
                 toplevel.with_pending_state(|state| {
                     state.states.set(xdg_toplevel::State::Fullscreen);
                 });
-            } else if is_pending_maximized {
+            } else if is_pending_maximized || is_pending_column_maximized {
                 toplevel.with_pending_state(|state| {
                     state.states.set(xdg_toplevel::State::Maximized);
                 });
@@ -1559,20 +1592,25 @@ impl State {
             height = ws.resolve_default_height(rules.default_height, false);
             floating_height = ws.resolve_default_height(rules.default_height, true);
 
-            let configure_width = if is_floating {
+            let configure_width = if is_floating && !is_pending_column_maximized {
                 floating_width
-            } else if is_full_width {
+            } else if is_full_width || is_pending_column_maximized {
                 Some(PresetSize::Proportion(1.))
             } else {
                 width
             };
-            let configure_height = if is_floating { floating_height } else { height };
+            let configure_height = if is_floating && !is_pending_column_maximized {
+                floating_height
+            } else {
+                height
+            };
             ws.configure_new_window(
                 window,
                 configure_width,
                 configure_height,
                 is_floating,
                 &rules,
+                is_pending_column_maximized,
             );
 
             if shell_placeholder && toplevel.parent().is_none() {
@@ -1617,6 +1655,7 @@ impl State {
             output,
             workspace_name: ws.and_then(|w| w.name().cloned()),
             is_pending_maximized,
+            is_pending_column_maximized,
         };
 
         trace!(surface = %toplevel.wl_surface().id(), "sending initial configure");
@@ -2042,6 +2081,184 @@ pub fn add_mapped_toplevel_pre_commit_hook(toplevel: &ToplevelSurface) -> HookId
             state.niri.layout.clear_unmap_snapshot(&window);
         }
     })
+}
+
+/// Pointer grab for an xdg_popup that keeps the popup alive while the user
+/// interacts with an explicitly trusted local input layer (on-screen keyboard).
+///
+/// Everything else follows Smithay's [`PopupPointerGrab`]: pressing outside the
+/// popup client still dismisses it, and the grab still ends when the popup ends.
+struct TrustedInputPopupPointerGrab {
+    inner: PopupPointerGrab<State>,
+    popup_grab: PopupGrab<State>,
+}
+
+impl TrustedInputPopupPointerGrab {
+    fn new(grab: &PopupGrab<State>) -> Self {
+        Self {
+            inner: PopupPointerGrab::new(grab),
+            popup_grab: grab.clone(),
+        }
+    }
+}
+
+impl PointerGrab<State> for TrustedInputPopupPointerGrab {
+    fn motion(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        if focus
+            .as_ref()
+            .is_some_and(|(surface, _)| data.niri.is_trusted_input_surface(surface))
+        {
+            // Let the trusted keyboard receive real pointer motion/clicks while the
+            // popup grab stays active and the app keeps its focus.
+            handle.motion(data, focus, event);
+        } else {
+            self.inner.motion(data, handle, focus, event);
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        self.inner.relative_motion(data, handle, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &ButtonEvent,
+    ) {
+        if !self.popup_grab.has_ended() {
+            let location = handle.current_location();
+            let trusted = data
+                .niri
+                .contents_under(location)
+                .surface
+                .filter(|(surface, _)| data.niri.is_trusted_input_surface(surface));
+            if let Some((surface, origin)) = trusted {
+                let already_focused = handle
+                    .current_focus()
+                    .is_some_and(|(focused, _)| focused == surface);
+                if !already_focused {
+                    handle.motion(
+                        data,
+                        Some((surface, origin)),
+                        &MotionEvent {
+                            location,
+                            serial: event.serial,
+                            time: event.time,
+                        },
+                    );
+                }
+                handle.button(data, event);
+                return;
+            }
+        }
+        self.inner.button(data, handle, event);
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        details: AxisFrame,
+    ) {
+        self.inner.axis(data, handle, details);
+    }
+
+    fn frame(&mut self, data: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
+        self.inner.frame(data, handle);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        self.inner.gesture_swipe_begin(data, handle, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        self.inner.gesture_swipe_update(data, handle, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        self.inner.gesture_swipe_end(data, handle, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        self.inner.gesture_pinch_begin(data, handle, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        self.inner.gesture_pinch_update(data, handle, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchEndEvent,
+    ) {
+        self.inner.gesture_pinch_end(data, handle, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        self.inner.gesture_hold_begin(data, handle, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureHoldEndEvent,
+    ) {
+        self.inner.gesture_hold_end(data, handle, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<State> {
+        self.inner.start_data()
+    }
+
+    fn unset(&mut self, data: &mut State) {
+        self.inner.unset(data);
+    }
 }
 
 #[cfg(test)]

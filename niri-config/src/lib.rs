@@ -50,7 +50,9 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::{Gestures, HorizontalSwipe, ShowTouchPoints, TouchscreenSwipe};
+pub use crate::gestures::{
+    EdgeZoneWidth, Gestures, HorizontalSwipe, ShowTouchPoints, TouchscreenSwipe,
+};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -777,6 +779,52 @@ mod tests {
         assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
     }
 
+    #[test]
+    fn gestures_edge_zone_width_parsing_and_bounds() {
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(parsed.gestures.touchscreen_edge_zone_width, None);
+
+        // Sibling corner-only config still parses and keeps the legacy unset value.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-corner-swipe {
+                    top-left { focus-column-left; }
+                }
+            }
+            "#,
+        );
+        assert_eq!(parsed.gestures.touchscreen_edge_zone_width, None);
+        assert!(parsed.gestures.touchscreen_corner_swipe.top_left.is_some());
+
+        for width in [0, 1, 12, 48] {
+            let parsed = do_parse(&format!(
+                "gestures {{ touchscreen-edge-zone-width {width}; }}"
+            ));
+            assert_eq!(
+                parsed.gestures.touchscreen_edge_zone_width,
+                Some(EdgeZoneWidth(width))
+            );
+        }
+
+        for (text, message) in [
+            (
+                "gestures { touchscreen-edge-zone-width 49; }",
+                "between 0 and 48",
+            ),
+            (
+                "gestures { touchscreen-edge-zone-width -1; }",
+                "invalid digit",
+            ),
+            (
+                "gestures { touchscreen-edge-zone-width 12.5; }",
+                "only whole numbers",
+            ),
+        ] {
+            assert_parse_error(text, message);
+        }
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -1375,6 +1423,25 @@ mod tests {
     }
 
     #[test]
+    fn y900_edge_zone_width_and_touch_resize_handles_parse_together() {
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-zone-width 13
+            }
+            layout {
+                touch-resize-handles
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_zone_width,
+            Some(EdgeZoneWidth(13))
+        );
+        assert!(parsed.layout.touch_resize_handles);
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -1920,6 +1987,7 @@ mod tests {
                         hdr: Some(
                             Hdr {
                                 mode: On,
+                                windowed: false,
                                 reference_luminance: Some(
                                     FloatOrInt(
                                         203.0,
@@ -2598,6 +2666,7 @@ mod tests {
                         ),
                     ),
                 },
+                touchscreen_edge_zone_width: None,
                 show_touch_points: Gestures,
                 debug_log: true,
             },

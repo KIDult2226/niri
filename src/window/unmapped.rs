@@ -97,12 +97,14 @@ pub enum InitialConfigureState {
         /// Workspace to open this window on.
         workspace_name: Option<String>,
 
-        /// Whether the window should be maximized.
+        /// Whether the window should be maximized to the screen edges.
         ///
-        /// This corresponds to the window having the Maximized toplevel state. However, if the
-        /// window is also pending fullscreen, then it has the Fullscreen toplevel state, so we
-        /// need to store pending maximized elsewhere, hence this field.
+        /// This corresponds to the window having the Maximized toplevel state, with the
+        /// traditional maximize-to-edges layout.
         is_pending_maximized: bool,
+
+        /// Whether the window should be maximized as a full-width tiled column.
+        is_pending_column_maximized: bool,
     },
 }
 

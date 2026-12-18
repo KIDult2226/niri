@@ -368,7 +368,7 @@ impl Thumbnail {
         let bob_offset = Point::new(0., bob_y);
 
         // Clip thumbnails to their geometry.
-        let radius = if mapped.sizing_mode().is_normal() {
+        let radius = if mapped.sizing_mode().is_normal_or_column_maximized() {
             mapped.geometry_corner_radius()
         } else {
             CornerRadius::default()

@@ -130,6 +130,7 @@ impl CompositorHandler for State {
                         output,
                         workspace_id,
                         is_pending_maximized,
+                        is_pending_column_maximized,
                     ) = if let InitialConfigureState::Configured {
                         rules,
                         width,
@@ -140,6 +141,7 @@ impl CompositorHandler for State {
                         output,
                         workspace_name,
                         is_pending_maximized,
+                        is_pending_column_maximized,
                     } = state
                     {
                         // Check that the output is still connected.
@@ -160,6 +162,7 @@ impl CompositorHandler for State {
                             output,
                             workspace_id,
                             is_pending_maximized,
+                            is_pending_column_maximized,
                         )
                     } else {
                         // Can happen when a surface unmaps by attaching a null buffer while
@@ -172,6 +175,7 @@ impl CompositorHandler for State {
                             false,
                             None,
                             None,
+                            false,
                             false,
                         )
                     };
@@ -228,7 +232,7 @@ impl CompositorHandler for State {
                     let hook = add_mapped_toplevel_pre_commit_hook(toplevel);
                     let mapped = {
                         let config = self.niri.config.borrow();
-                        Mapped::new(window, rules, hook, &config)
+                        Mapped::new(window, rules, hook, &config, is_pending_column_maximized)
                     };
                     let window = mapped.window.clone();
                     let id = mapped.id();
@@ -265,6 +269,10 @@ impl CompositorHandler for State {
                     if let Some((mapped, _)) = self.niri.layout.find_window_and_output(surface) {
                         if mapped.pending_sizing_mode().is_fullscreen() && is_pending_maximized {
                             self.niri.layout.set_maximized(&window, true);
+                        } else if mapped.pending_sizing_mode().is_fullscreen()
+                            && is_pending_column_maximized
+                        {
+                            self.niri.layout.set_column_maximized(&window, true);
                         }
                     } else {
                         error!("layout is missing the window that we just added");

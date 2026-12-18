@@ -872,6 +872,7 @@ fn print_window(window: &Window) {
         window_size,
         tile_pos_in_workspace_view,
         window_offset_in_tile,
+        lift_y,
     } = window.layout;
 
     println!("  Layout:");
@@ -899,6 +900,9 @@ fn print_window(window: &Window) {
         fmt_rounded(window_offset_in_tile.0),
         fmt_rounded(window_offset_in_tile.1)
     );
+    if lift_y != 0.0 {
+        println!("    Temporary lift: {}", fmt_rounded(lift_y));
+    }
 }
 
 fn print_cast(cast: &Cast) {

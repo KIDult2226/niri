@@ -12,6 +12,12 @@ pub struct Gestures {
     pub touchscreen_swipe: TouchscreenSwipe,
     pub touchscreen_edge_swipe: TouchscreenEdgeSwipe,
     pub touchscreen_corner_swipe: TouchscreenCornerSwipe,
+    /// Width of the reserved border hot zone for single-finger edge/corner swipes,
+    /// in logical pixels.
+    ///
+    /// `None` keeps the legacy 48px passive behavior for configs that omit the field.
+    /// `Some(0)` disables edge/corner recognition while keeping configured bindings.
+    pub touchscreen_edge_zone_width: Option<EdgeZoneWidth>,
     /// Visualize touch points on screen (translucent dots that follow the
     /// fingers). Meant for demo videos and debugging gestures; off by default.
     pub show_touch_points: ShowTouchPoints,
@@ -37,6 +43,8 @@ pub struct GesturesPart {
     #[knuffel(child)]
     pub touchscreen_corner_swipe: Option<TouchscreenCornerSwipePart>,
     #[knuffel(child, unwrap(argument))]
+    pub touchscreen_edge_zone_width: Option<EdgeZoneWidth>,
+    #[knuffel(child, unwrap(argument))]
     pub show_touch_points: Option<ShowTouchPoints>,
     #[knuffel(child)]
     pub debug_log: bool,
@@ -53,11 +61,74 @@ impl MergeWith<GesturesPart> for Gestures {
             touchscreen_corner_swipe,
         );
         merge_clone!((self, part), hot_corners);
+        if let Some(width) = part.touchscreen_edge_zone_width {
+            self.touchscreen_edge_zone_width = Some(width);
+        }
         if let Some(show_touch_points) = part.show_touch_points {
             self.show_touch_points = show_touch_points;
         }
         if part.debug_log {
             self.debug_log = true;
+        }
+    }
+}
+
+/// Width in logical pixels of the reserved border hot zone for single-finger
+/// edge/corner swipe gestures, from `gestures { touchscreen-edge-zone-width N }`.
+///
+/// The value is an integer from 0 through 48. Omitting the field leaves it
+/// unset (`None`), which preserves the legacy 48px passive edge behavior.
+/// An explicit 0 disables edge/corner recognition while leaving configured
+/// bindings and other gestures untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeZoneWidth(pub u8);
+
+impl Default for EdgeZoneWidth {
+    fn default() -> Self {
+        Self(48)
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for EdgeZoneWidth {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        if let Some(type_name) = &type_name {
+            ctx.emit_error(DecodeError::unexpected(
+                type_name,
+                "type name",
+                "no type name expected for this node",
+            ));
+        }
+    }
+
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        match &**val {
+            knuffel::ast::Literal::Int(ref value) => match value.try_into() {
+                Ok(v) if (0..=48).contains(&v) => Ok(Self(v)),
+                Ok(_) => {
+                    ctx.emit_error(DecodeError::conversion(
+                        val,
+                        "touchscreen-edge-zone-width must be between 0 and 48",
+                    ));
+                    Ok(Self::default())
+                }
+                Err(e) => {
+                    ctx.emit_error(DecodeError::conversion(val, e));
+                    Ok(Self::default())
+                }
+            },
+            _ => {
+                ctx.emit_error(DecodeError::unsupported(
+                    val,
+                    "Unsupported value, only whole numbers are recognized",
+                ));
+                Ok(Self::default())
+            }
         }
     }
 }

@@ -431,3 +431,248 @@ fn custom_primaries_description() {
         })
     );
 }
+
+mod windowed {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::sync::{Arc, OnceLock};
+
+    use smithay::backend::allocator::Fourcc;
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+    use smithay::utils::Transform;
+    use wayland_client::protocol::{wl_registry, wl_shm};
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+
+    use super::*;
+    use crate::layout::ActivateWindow;
+    use crate::render_helpers::blend::set_frame_blend;
+    use crate::render_helpers::{render_to_vec, RenderCtx, RenderTarget};
+    use crate::tests::client::{LayerConfigureProps, State};
+
+    // Single-pixel protocol buffers take the solid-color path. Use real SHM textures.
+    type Shm = Arc<OnceLock<wl_shm::WlShm>>;
+    impl Dispatch<wl_registry::WlRegistry, Shm> for State {
+        fn event(
+            _: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            shm: &Shm,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name, interface, ..
+            } = event
+            {
+                if interface == "wl_shm" {
+                    shm.set(registry.bind(name, 1, qh, ())).unwrap();
+                }
+            }
+        }
+    }
+
+    fn map(f: &mut Fixture, id: ClientId, shm: &wl_shm::WlShm, value: u8) -> WlSurface {
+        let w = f.client(id).create_window();
+        let surface = w.surface.clone();
+        w.commit();
+        f.double_roundtrip(id);
+        let w = f.client(id).window(&surface);
+        use smithay::reexports::rustix::fs::{memfd_create, MemfdFlags};
+        let mut file = std::fs::File::from(memfd_create("pq", MemfdFlags::CLOEXEC).unwrap());
+        file.write_all(&[value, value, value, 255]).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 4, &w.qh, ());
+        let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &w.qh, ());
+        w.surface.attach(Some(&buf), 0, 0);
+        w.set_size(120, 80);
+        w.ack_last_and_commit();
+        f.double_roundtrip(id);
+        surface
+    }
+
+    fn scene(f: &mut Fixture, expected: bool, check_pixels: bool) {
+        let output = f.niri_output(1);
+        let state = f.niri_state();
+        state.niri.update_render_elements(Some(&output));
+        state
+            .backend
+            .with_primary_renderer(|renderer| {
+                let ctx = RenderCtx {
+                    renderer,
+                    target: RenderTarget::Output,
+                    xray: None,
+                };
+                let elements = state.niri.render_to_vec(ctx, &output, false);
+                assert_eq!(
+                    state.niri.windowed_hdr_visible(&output, &elements),
+                    expected
+                );
+                if check_pixels {
+                    set_frame_blend(renderer, expected.then_some(203.), None);
+                    use smithay::backend::renderer::element::{Element, Id, RenderElement};
+                    use smithay::wayland::color::management::get_surface_description;
+                    // Inspect the real scene's exported buffers. Both clients stay mapped
+                    // across focus changes, but the safe passthrough client must swap.
+                    let mut checked = [false; 2];
+                    for window in state.niri.layout.windows_for_output(&output) {
+                        let wl = window.toplevel().wl_surface();
+                        let id = Id::from_wayland_resource(wl);
+                        let elem = elements.iter().find(|e| e.id() == &id).unwrap();
+                        let pq = get_surface_description(wl).0.is_some_and(|d| d.is_hdr());
+                        assert_eq!(elem.underlying_storage(renderer).is_some(), pq == expected);
+                        checked[pq as usize] = true;
+                    }
+                    assert_eq!(checked, [true, true]);
+                    let pixels = render_to_vec(
+                        renderer,
+                        (480, 200).into(),
+                        1.0.into(),
+                        Transform::Normal,
+                        Fourcc::Abgr2101010,
+                        elements.into_iter().rev(),
+                    )
+                    .unwrap();
+                    set_frame_blend(renderer, None, None);
+                    // SDR white -> ST 2084(203 nits) = 0.5807. Client PQ is not re-encoded.
+                    // On withdrawal the unfocused 1000-nit patch must also map to white.
+                    let codes: &[u32] = if expected { &[594, 770] } else { &[1023] };
+                    for &code in codes {
+                        let n = pixels
+                            .chunks_exact(4)
+                            .filter(|p| {
+                                let rgb = u32::from_ne_bytes((*p).try_into().unwrap());
+                                [0, 10, 20]
+                                    .iter()
+                                    .all(|shift| ((rgb >> shift) & 1023u32).abs_diff(code) <= 2)
+                            })
+                            .count();
+                        let min = if expected { 4000 } else { 15000 };
+                        assert!(n > min, "only {n} pixels near {code}");
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn mixed_pq_follows_focus_occlusion_minimize_and_lock() {
+        let config = Config::parse_mem(
+            r#"
+            output "headless-1" { hdr mode="auto" { windowed; }; }
+            animations { off; }
+            hotkey-overlay { skip-at-startup; }
+        "#,
+        )
+        .unwrap();
+        let mut f = Fixture::with_config(config);
+        f.niri_state().backend.headless().add_renderer().unwrap();
+        f.add_output(1, (480, 200));
+        let output = f.niri_output(1);
+        output.user_data().insert_if_missing(|| {
+            Mutex::new(OutputHdrCaps {
+                supported: true,
+                max_luminance: 1207,
+                ..Default::default()
+            })
+        });
+        let id = f.add_client();
+        let shm = Shm::default();
+        let c = f.client(id);
+        c.display.get_registry(&c.qh, shm.clone());
+        f.double_roundtrip(id);
+        let shm = shm.get().unwrap();
+        let _white = map(&mut f, id, shm, 255);
+        let surface = map(&mut f, id, shm, 192);
+        let pq = f.niri().layout.focus().unwrap().id();
+        let c = f.client(id);
+        let manager = c.state.color_manager.clone().unwrap();
+        let cm = manager.get_surface(&surface, &c.qh, ());
+        let set = |c: &mut client::Client, tf, primaries| {
+            let creator = manager.create_parametric_creator(&c.qh, ());
+            creator.set_tf_named(tf);
+            creator.set_primaries_named(primaries);
+            cm.set_image_description(&creator.create(&c.qh, ()), RenderIntent::Perceptual);
+        };
+        set(c, TransferFunction::Gamma22, Primaries::Bt2020);
+        surface.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, false, false); // SDR with a wide gamut
+        set(f.client(id), TransferFunction::St2084Pq, Primaries::Srgb);
+        surface.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, false, false); // wrong container primaries for numeric passthrough
+        set(f.client(id), TransferFunction::St2084Pq, Primaries::Bt2020);
+        f.double_roundtrip(id);
+        scene(&mut f, false, false); // pending description must not trigger
+        surface.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, true, true);
+        assert!(!f.niri().output_blend_description(&output).is_hdr());
+        // The headless backend has no VBlank. Inject the successful flip and
+        // verify the client is *still* not asked to produce PQ in a window.
+        f.niri()
+            .output_state
+            .get_mut(&output)
+            .unwrap()
+            .hdr_scanout_active = true;
+        assert!(f.niri().output_blend_description(&output).is_hdr());
+        f.client(id).probe_surface_preferred(&surface);
+        f.double_roundtrip(id);
+        assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
+
+        let layer = f.client(id).create_layer(None, Layer::Overlay, "cover");
+        let cover = layer.surface.clone();
+        layer.set_configure_props(LayerConfigureProps {
+            size: Some((480, 200)),
+            ..Default::default()
+        });
+        layer.commit();
+        f.roundtrip(id);
+        let layer = f.client(id).layer(&cover);
+        let black = layer
+            .spbm
+            .create_u32_rgba_buffer(0, 0, 0, u32::MAX, &layer.qh, ());
+        layer.surface.attach(Some(&black), 0, 0);
+        layer.set_size(480, 200);
+        layer.ack_last_and_commit();
+        f.double_roundtrip(id);
+        assert_eq!(f.niri().layout.focus().unwrap().id(), pq);
+        scene(&mut f, false, false);
+        cover.attach(None, 0, 0);
+        cover.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, true, false);
+        f.niri().layout.focus_left();
+        f.double_roundtrip(id);
+        scene(&mut f, false, true);
+        let pq = f.niri().find_window_by_id(pq).unwrap();
+        f.niri().layout.activate_window(&pq);
+        f.double_roundtrip(id);
+        scene(&mut f, true, false);
+        assert!(f.niri().layout.minimize_window(&pq));
+        f.double_roundtrip(id);
+        scene(&mut f, false, false);
+        f.niri()
+            .layout
+            .restore_window(Some(&pq), None, ActivateWindow::Yes)
+            .unwrap();
+        f.double_roundtrip(id);
+        scene(&mut f, true, false);
+        cm.unset_image_description();
+        surface.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, false, false);
+        set(f.client(id), TransferFunction::St2084Pq, Primaries::Bt2020);
+        surface.commit();
+        f.double_roundtrip(id);
+        scene(&mut f, true, false);
+        let c = f.client(id);
+        let _lock = c
+            .state
+            .session_lock_manager
+            .as_ref()
+            .unwrap()
+            .lock(&c.qh, ());
+        f.double_roundtrip(id);
+        scene(&mut f, false, false);
+    }
+}

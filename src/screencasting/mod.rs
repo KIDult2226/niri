@@ -585,6 +585,13 @@ impl Niri {
                             elements.push(elem.into())
                         });
                     }
+                } else if matches!(
+                    self.pointer_visibility,
+                    crate::niri::PointerVisibility::Disabled
+                ) {
+                    self.render_touch_dnd_icon(renderer, output, &mut |elem| {
+                        elements.push(elem.into())
+                    });
                 }
 
                 let main_start = elements.len();

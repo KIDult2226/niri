@@ -2,7 +2,7 @@ use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -83,7 +83,7 @@ use smithay::wayland::color::management::{
 };
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
-    CompositorState, HookId, SurfaceData, TraversalAction,
+    CompositorState, HookId, SubsurfaceCachedState, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
@@ -234,6 +234,193 @@ pub struct SavedKeyboardState {
 pub struct DockEdgeZoneEntry {
     pub owner: std::rc::Rc<()>,
     pub zones: Vec<niri_ipc::DockEdgeZone>,
+}
+
+const TRUSTED_SHELL_EXE: &str = "/usr/bin/dms";
+const TRUSTED_SHELL_UNIT: &str = "dms.service";
+
+/// Whether a `/proc/<pid>/cgroup` body identifies the user's Dux shell service.
+pub(crate) fn cgroup_indicates_trusted_shell(cgroup: &str, uid: u32) -> bool {
+    let mut unified = None;
+    let mut other = Vec::new();
+    for line in cgroup.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(_id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if controllers.is_empty() {
+            unified = Some(path);
+            break;
+        }
+        other.push(path);
+    }
+
+    let expected =
+        format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{TRUSTED_SHELL_UNIT}");
+    let matches = |path: &str| path.trim_end_matches('/') == expected;
+    match unified {
+        Some(path) => matches(path),
+        None => other.into_iter().any(matches),
+    }
+}
+
+pub(crate) fn shell_exe_path_is_trusted(path: &Path) -> bool {
+    path == Path::new(TRUSTED_SHELL_EXE)
+}
+
+pub(crate) fn shell_exe_metadata_is_trusted(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+/// Read-only `/proc` identity check for the real Dux shell process. Does not read
+/// environment variables, command-line arguments, credentials, or client text.
+pub(crate) fn pid_is_trusted_desktop_shell(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = unsafe { libc::geteuid() };
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let Ok(proc_meta) = std::fs::symlink_metadata(&proc_dir) else {
+        return false;
+    };
+    if proc_meta.uid() != uid {
+        return false;
+    }
+
+    let exe_link = proc_dir.join("exe");
+    let Ok(exe) = std::fs::read_link(&exe_link) else {
+        return false;
+    };
+    if !shell_exe_path_is_trusted(&exe) {
+        return false;
+    }
+    let Ok(exe_meta) = std::fs::metadata(&exe_link) else {
+        return false;
+    };
+    if !shell_exe_metadata_is_trusted(&exe_meta) {
+        return false;
+    }
+
+    let Ok(cgroup) = std::fs::read_to_string(proc_dir.join("cgroup")) else {
+        return false;
+    };
+    cgroup_indicates_trusted_shell(&cgroup, uid)
+}
+
+/// One IPC connection's trusted local input layer namespace (e.g. on-screen keyboard).
+#[derive(Debug)]
+pub struct TrustedInputLayerEntry {
+    pub owner: std::rc::Rc<()>,
+    pub pid: u32,
+    pub namespace: String,
+}
+
+/// Validated text-input-v3 cursor geometry for the focused text-input window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputGeometryState {
+    pub window_id: u64,
+    /// Content-local logical `[x, y, width, height]`.
+    pub rect: [i32; 4],
+    pub window_size: [i32; 2],
+}
+
+/// Validated confirmed editor tap point for the focused text-input window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextInputTapState {
+    pub window_id: u64,
+    /// Content-local logical `[x, y]`.
+    pub point: [i32; 2],
+    pub window_size: [i32; 2],
+}
+
+#[derive(Debug, Clone)]
+enum TextInputGeometryAudience {
+    All,
+    Trusted,
+    Only(Vec<(u32, String)>),
+}
+
+fn text_input_geometry_event(state: &TextInputGeometryState) -> niri_ipc::TextInputGeometryEvent {
+    niri_ipc::TextInputGeometryEvent::TextInputGeometry {
+        window_id: Some(state.window_id),
+        rect: Some(state.rect),
+    }
+}
+
+fn text_input_tap_event(state: &TextInputTapState) -> niri_ipc::TextInputGeometryEvent {
+    niri_ipc::TextInputGeometryEvent::TextInputTap {
+        window_id: state.window_id,
+        point: state.point,
+    }
+}
+
+fn text_input_geometry_clear_event() -> niri_ipc::TextInputGeometryEvent {
+    niri_ipc::TextInputGeometryEvent::TextInputGeometry {
+        window_id: None,
+        rect: None,
+    }
+}
+
+fn text_input_rect_inside(rect: [i32; 4], window_size: [i32; 2]) -> bool {
+    let [x, y, w, h] = rect;
+    let [window_w, window_h] = window_size;
+    w >= 0
+        && h >= 0
+        && (w > 0 || h > 0)
+        && x >= 0
+        && y >= 0
+        && (x as i64 + w as i64) <= window_w as i64
+        && (y as i64 + h as i64) <= window_h as i64
+}
+
+fn text_input_point_inside(point: [i32; 2], window_size: [i32; 2]) -> bool {
+    point[0] >= 0 && point[1] >= 0 && point[0] < window_size[0] && point[1] < window_size[1]
+}
+
+fn normalize_text_input_rect(
+    raw_rect: Rectangle<i32, Logical>,
+    window_geometry: Rectangle<i32, Logical>,
+    surface_offset: Point<i32, Logical>,
+) -> Option<[i32; 4]> {
+    let x = raw_rect.loc.x as i64 + surface_offset.x as i64 - window_geometry.loc.x as i64;
+    let y = raw_rect.loc.y as i64 + surface_offset.y as i64 - window_geometry.loc.y as i64;
+    let w = raw_rect.size.w as i64;
+    let h = raw_rect.size.h as i64;
+    if w < 0 || h < 0 || (w == 0 && h == 0) {
+        return None;
+    }
+    let max_w = window_geometry.size.w as i64;
+    let max_h = window_geometry.size.h as i64;
+    if max_w <= 0 || max_h <= 0 {
+        return None;
+    }
+    if x < 0 || y < 0 || x + w > max_w || y + h > max_h {
+        return None;
+    }
+    Some([x as i32, y as i32, w as i32, h as i32])
+}
+
+fn surface_offset_to_root(surface: &WlSurface, root: &WlSurface) -> Option<Point<i32, Logical>> {
+    let mut current = surface.clone();
+    let mut offset = Point::from((0, 0));
+    for _ in 0..64 {
+        if &current == root {
+            return Some(offset);
+        }
+        let parent = get_parent(&current)?;
+        let location = with_states(&current, |states| {
+            states
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .current()
+                .location
+        });
+        offset += location;
+        current = parent;
+    }
+    None
 }
 
 pub struct Niri {
@@ -487,9 +674,17 @@ pub struct Niri {
     /// connection that owns them. Touches that start inside one go to the surface under the
     /// finger instead of arming an edge gesture.
     pub dock_edge_zones: Vec<DockEdgeZoneEntry>,
+    /// Shell-declared trusted local input layer namespaces, bound to the IPC connection
+    /// and the same process's Wayland client.
+    pub trusted_input_layers: Vec<TrustedInputLayerEntry>,
+    /// Test-only process identity allow-list for synthetic trusted-shell tests.
+    #[cfg(test)]
+    pub trusted_shell_test_pid: Option<u32>,
     /// Output whose bottom edge is currently driving a continuous Overview gesture, while
     /// that gesture is active.
     pub touch_edge_overview_output: Option<Output>,
+    /// Output captured when an explicit-width exclusive edge-zone gesture starts.
+    pub touch_edge_zone_output: Option<Output>,
     /// Action deferred by a discrete touch gesture grab, to be run from
     /// `on_touch_up` after all grab callbacks (and their locks) have returned.
     pub pending_touch_action: Option<niri_config::Action>,
@@ -555,11 +750,27 @@ pub struct Niri {
     /// Published as a one-shot [`niri_ipc::Event::TextInputRetapped`] on a real short tap/click.
     pub text_input_retap: TextInputRetap,
 
+    /// Latest validated cursor rectangle stream state (geometry or clear). Invariant:
+    /// `text_input_geometry` and `text_input_tap` are never both `Some`.
+    pub text_input_geometry: Option<TextInputGeometryState>,
+    /// Latest validated confirmed tap point, used only while no cursor geometry is known.
+    pub text_input_tap: Option<TextInputTapState>,
+    /// Confirmed tap on the focused window that preceded text-input activation.
+    pub pending_activation_tap: Option<(TextInputTapState, Instant)>,
+    /// Activation tap held until the new session's first cursor-rectangle update.
+    pub text_input_activation_tap: Option<TextInputTapState>,
+    /// Coalesced horizontal-only geometry update waiting to be published.
+    pub text_input_geometry_pending: Option<TextInputGeometryState>,
+    /// One-shot trailing timer for `text_input_geometry_pending`.
+    pub text_input_geometry_timer: Option<RegistrationToken>,
+
     /// Corner-grip candidates for touch window resizing (see `input::touch_resize`).
     pub touch_resize: crate::input::touch_resize::TouchResizeHandles,
     /// The window and grip currently drawn highlighted.
-    pub touch_resize_press:
-        Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)>,
+    pub touch_resize_press: Option<(
+        smithay::desktop::Window,
+        crate::layout::resize_handle::ResizeHandle,
+    )>,
 
     pub satellite: Option<Satellite>,
 
@@ -624,8 +835,8 @@ pub struct OutputState {
     ///
     /// 1. Upon a successful DRM frame submission. Notably, we don't wait for the VBlank here,
     ///    because the client buffers are already "latched" at the point of submission. Even if a
-    ///    client submits a new buffer right away, we will wait for a VBlank to draw it, which
-    ///    means that busy looping is avoided.
+    ///    client submits a new buffer right away, at most one further frame can be latched before
+    ///    the next VBlank.
     /// 2. If a frame resulted in empty damage, a timer is queued to fire roughly when a VBlank
     ///    would occur, based on the last presentation time and output refresh interval. Sequence
     ///    is incremented in that timer, before attempting a redraw or sending frame callbacks.
@@ -644,6 +855,31 @@ pub struct OutputState {
     /// The blend-space image description last notified to color-management clients for this
     /// output, to avoid spurious `image_description_changed` events.
     pub blend_description: Option<ImageDescription>,
+    /// Actual connector state after the last successful color flip, not the requested state.
+    pub hdr_scanout_active: bool,
+}
+
+/// Smithay can keep one rendered frame behind the pending KMS flip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSlot {
+    Closed,
+    Available { earliest: Duration },
+    Queued,
+}
+
+impl FrameSlot {
+    pub(crate) fn after_flip(self, presented: Duration, period: Option<Duration>) -> RedrawState {
+        if self != Self::Queued {
+            return RedrawState::Idle;
+        }
+        // The promoted frame is pending. Its successor is at least two scans away.
+        RedrawState::WaitingForVBlank {
+            redraw_needed: false,
+            slot: period.map_or(Self::Closed, |dt| Self::Available {
+                earliest: presented + dt * 2,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -654,7 +890,10 @@ pub enum RedrawState {
     /// A redraw is queued.
     Queued,
     /// We submitted a frame to the KMS and waiting for it to be presented.
-    WaitingForVBlank { redraw_needed: bool },
+    WaitingForVBlank {
+        redraw_needed: bool,
+        slot: FrameSlot,
+    },
     /// We did not submit anything to KMS and made a timer to fire at the estimated VBlank.
     WaitingForEstimatedVBlank(RegistrationToken),
     /// A redraw is queued on top of the above.
@@ -806,9 +1045,43 @@ impl RedrawState {
             }
 
             // We're waiting for VBlank, request a redraw afterwards.
-            RedrawState::WaitingForVBlank { .. } => RedrawState::WaitingForVBlank {
+            RedrawState::WaitingForVBlank { slot, .. } => RedrawState::WaitingForVBlank {
+                slot,
                 redraw_needed: true,
             },
+        }
+    }
+
+    fn ready(&self, allow_ahead: bool) -> bool {
+        match self {
+            Self::Queued | Self::WaitingForEstimatedVBlankAndQueued(_) => true,
+            Self::WaitingForVBlank {
+                redraw_needed: true,
+                slot: FrameSlot::Available { .. },
+            } => allow_ahead,
+            _ => false,
+        }
+    }
+
+    fn reserve_ahead(&mut self) -> Option<Duration> {
+        if let Self::WaitingForVBlank {
+            redraw_needed: true,
+            slot,
+        } = self
+        {
+            if let FrameSlot::Available { earliest } = *slot {
+                // Even an empty or failed attempt must wait for the real VBlank.
+                // Preserve redraw_needed to retry after that flip.
+                *slot = FrameSlot::Closed;
+                return Some(earliest);
+            }
+        }
+        None
+    }
+
+    fn clear_scanout(&mut self) {
+        if matches!(self, Self::WaitingForVBlank { .. }) {
+            *self = Self::Idle;
         }
     }
 }
@@ -982,6 +1255,7 @@ impl State {
         // object destroyed by the client (destroyed() does not always call deactivated()) and
         // any other path that cleared the active input without a focus change.
         self.refresh_text_input_active();
+        self.niri.validate_text_input_geometry();
 
         self.niri.cursor_manager.check_cursor_image_surface_alive();
         self.niri.refresh_pointer_outputs();
@@ -3163,6 +3437,649 @@ impl Niri {
             .retain(|e| !Rc::ptr_eq(&e.owner, owner));
     }
 
+    /// Whether `pid` is the live Dux modular shell service process for this user.
+    ///
+    /// This binds the trusted input layer and geometry stream to the actual desktop
+    /// shell deployment: a root-owned `/usr/bin/dms` executable in the user's
+    /// `dms.service` systemd cgroup. Public layer namespaces, process names, argv, and
+    /// copied build hashes are deliberately not sufficient.
+    pub(crate) fn is_trusted_desktop_shell(&self, pid: u32) -> bool {
+        #[cfg(test)]
+        if let Some(test_pid) = self.trusted_shell_test_pid {
+            return test_pid == pid;
+        }
+        pid_is_trusted_desktop_shell(pid)
+    }
+
+    /// Replace `owner`'s trusted local input layer namespace. Trust ends with the IPC
+    /// connection and is bound to the caller's process id.
+    pub fn set_trusted_input_layer(&mut self, owner: &Rc<()>, pid: u32, namespace: Option<String>) {
+        if namespace.as_deref().is_some_and(|ns| !ns.is_empty())
+            && !self.is_trusted_desktop_shell(pid)
+        {
+            warn!("refusing trusted input layer registration from untrusted process {pid}");
+            return;
+        }
+        let removed: Vec<(u32, String)> = self
+            .trusted_input_layers
+            .iter()
+            .filter(|e| Rc::ptr_eq(&e.owner, owner))
+            .map(|e| (e.pid, e.namespace.clone()))
+            .collect();
+        self.trusted_input_layers
+            .retain(|e| !Rc::ptr_eq(&e.owner, owner));
+        let mut still_same = false;
+        if let Some(namespace) = namespace {
+            if !namespace.is_empty() {
+                still_same = removed
+                    .iter()
+                    .any(|(old_pid, old_ns)| *old_pid == pid && old_ns == &namespace);
+                self.trusted_input_layers.push(TrustedInputLayerEntry {
+                    owner: owner.clone(),
+                    pid,
+                    namespace,
+                });
+            }
+        }
+        let removed: Vec<(u32, String)> = removed
+            .into_iter()
+            .filter(|(old_pid, old_ns)| {
+                !still_same
+                    && !self
+                        .trusted_input_layers
+                        .iter()
+                        .any(|e| e.pid == *old_pid && e.namespace == *old_ns)
+            })
+            .collect();
+        if !removed.is_empty() {
+            self.publish_text_input_geometry_event(
+                text_input_geometry_clear_event(),
+                TextInputGeometryAudience::Only(removed),
+            );
+        }
+    }
+
+    /// Forget `owner`'s trusted local input layer, e.g. when its IPC connection closed.
+    pub fn clear_trusted_input_layers(&mut self, owner: &Rc<()>) {
+        let removed: Vec<(u32, String)> = self
+            .trusted_input_layers
+            .iter()
+            .filter(|e| Rc::ptr_eq(&e.owner, owner))
+            .map(|e| (e.pid, e.namespace.clone()))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        self.trusted_input_layers
+            .retain(|e| !Rc::ptr_eq(&e.owner, owner));
+        let removed: Vec<(u32, String)> = removed
+            .into_iter()
+            .filter(|(old_pid, old_ns)| {
+                !self
+                    .trusted_input_layers
+                    .iter()
+                    .any(|e| e.pid == *old_pid && e.namespace == *old_ns)
+            })
+            .collect();
+        if !removed.is_empty() {
+            self.publish_text_input_geometry_event(
+                text_input_geometry_clear_event(),
+                TextInputGeometryAudience::Only(removed),
+            );
+        }
+    }
+
+    /// Clear and revoke all trusted text-input geometry streams, e.g. when the
+    /// keyboard layer unmaps or is destroyed. Clients must resubscribe.
+    pub fn revoke_text_input_geometry_streams(&mut self) {
+        let Some(server) = &self.ipc_server else {
+            return;
+        };
+        server.send_text_input_geometry_event(text_input_geometry_clear_event(), |_, _| true, true);
+    }
+
+    /// Whether `surface` is a live, non-focusable layer-shell surface (overlay/top)
+    /// on the unlocked desktop whose client pid and namespace were explicitly
+    /// registered by the same process over IPC.
+    pub fn is_trusted_input_surface(&self, surface: &WlSurface) -> bool {
+        if self.trusted_input_layers.is_empty()
+            || self.is_locking_or_locked()
+            || self.layout.is_overview_open()
+        {
+            return false;
+        }
+
+        let Some((layer, _output)) = self.layout.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned()
+                .map(|layer| (layer, output.clone()))
+        }) else {
+            return false;
+        };
+
+        if !matches!(layer.layer(), Layer::Overlay | Layer::Top) {
+            return false;
+        }
+        if layer.cached_state().keyboard_interactivity != wlr_layer::KeyboardInteractivity::None {
+            return false;
+        }
+        if self
+            .mapped_layer_surfaces
+            .get(&layer)
+            .is_none_or(|mapped| mapped.place_within_backdrop())
+        {
+            return false;
+        }
+
+        let Some(client) = layer.wl_surface().client() else {
+            return false;
+        };
+        let Ok(credentials) = client.get_credentials(&self.display_handle) else {
+            return false;
+        };
+        if credentials.pid <= 0 {
+            return false;
+        }
+        let pid = credentials.pid as u32;
+        let namespace = layer.namespace();
+        if !self
+            .trusted_input_layers
+            .iter()
+            .any(|entry| entry.pid == pid && entry.namespace == namespace)
+        {
+            return false;
+        }
+        self.is_trusted_desktop_shell(pid)
+    }
+
+    /// Whether a dedicated text-input geometry subscriber from `pid` for `namespace`
+    /// is currently authorized by a live, mapped trusted input layer.
+    pub fn is_trusted_text_input_namespace(&self, pid: u32, namespace: &str) -> bool {
+        if self.trusted_input_layers.is_empty()
+            || self.is_locking_or_locked()
+            || self.layout.is_overview_open()
+        {
+            return false;
+        }
+        if !self
+            .trusted_input_layers
+            .iter()
+            .any(|entry| entry.pid == pid && entry.namespace == namespace)
+        {
+            return false;
+        }
+        if !self.is_trusted_desktop_shell(pid) {
+            return false;
+        }
+
+        self.layout.outputs().any(|output| {
+            let map = layer_map_for_output(output);
+            let matched = map.layers().any(|layer| {
+                if layer.namespace() != namespace {
+                    return false;
+                }
+                if !matches!(layer.layer(), Layer::Overlay | Layer::Top) {
+                    return false;
+                }
+                if layer.cached_state().keyboard_interactivity
+                    != wlr_layer::KeyboardInteractivity::None
+                {
+                    return false;
+                }
+                if self
+                    .mapped_layer_surfaces
+                    .get(layer)
+                    .is_none_or(|mapped| mapped.place_within_backdrop())
+                {
+                    return false;
+                }
+                let Some(client) = layer.wl_surface().client() else {
+                    return false;
+                };
+                let Ok(credentials) = client.get_credentials(&self.display_handle) else {
+                    return false;
+                };
+                credentials.pid > 0 && credentials.pid as u32 == pid
+            });
+            matched
+        })
+    }
+
+    /// Snapshot of the trusted text-input stream state for a new subscriber.
+    pub fn text_input_stream_snapshot(&self) -> niri_ipc::TextInputGeometryEvent {
+        if let Some(geometry) = &self.text_input_geometry {
+            text_input_geometry_event(geometry)
+        } else if let Some(tap) = &self.text_input_tap {
+            text_input_tap_event(tap)
+        } else {
+            text_input_geometry_clear_event()
+        }
+    }
+
+    fn publish_text_input_geometry_event(
+        &mut self,
+        event: niri_ipc::TextInputGeometryEvent,
+        audience: TextInputGeometryAudience,
+    ) {
+        let Some(server) = self.ipc_server.as_ref() else {
+            return;
+        };
+        match audience {
+            TextInputGeometryAudience::All => {
+                server.send_text_input_geometry_event(event, |_, _| true, false);
+            }
+            TextInputGeometryAudience::Only(targets) => {
+                server.send_text_input_geometry_event(
+                    event,
+                    |pid, namespace| {
+                        targets.iter().any(|(target_pid, target_ns)| {
+                            *target_pid == pid && target_ns == namespace
+                        })
+                    },
+                    true,
+                );
+            }
+            TextInputGeometryAudience::Trusted => {
+                server.send_text_input_geometry_event(
+                    event,
+                    |pid, namespace| self.is_trusted_text_input_namespace(pid, namespace),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn cancel_text_input_geometry_timer(&mut self) {
+        if let Some(token) = self.text_input_geometry_timer.take() {
+            self.event_loop.remove(token);
+        }
+    }
+
+    fn clear_text_input_stream_state(&mut self) {
+        self.cancel_text_input_geometry_timer();
+        self.text_input_geometry_pending = None;
+        self.pending_activation_tap = None;
+        self.text_input_activation_tap = None;
+        let had_state =
+            self.text_input_geometry.take().is_some() | self.text_input_tap.take().is_some();
+        if had_state {
+            self.publish_text_input_geometry_event(
+                text_input_geometry_clear_event(),
+                TextInputGeometryAudience::All,
+            );
+        }
+    }
+
+    fn schedule_text_input_geometry_flush(&mut self) {
+        self.cancel_text_input_geometry_timer();
+        let timer = Timer::from_duration(Duration::from_millis(250));
+        match self.event_loop.insert_source(timer, |_, _, state| {
+            state.niri.text_input_geometry_timer = None;
+            state.niri.flush_text_input_geometry_pending();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.text_input_geometry_timer = Some(token),
+            Err(err) => {
+                warn!("error scheduling text-input geometry flush: {err:?}");
+                self.flush_text_input_geometry_pending();
+            }
+        }
+    }
+
+    fn flush_text_input_geometry_pending(&mut self) {
+        let Some(pending) = self.text_input_geometry_pending.take() else {
+            return;
+        };
+        if self.text_input_geometry.as_ref() != Some(&pending) {
+            return;
+        }
+        if self
+            .ipc_server
+            .as_ref()
+            .is_some_and(|server| server.has_text_input_geometry_subscribers())
+        {
+            self.publish_text_input_geometry_event(
+                text_input_geometry_event(&pending),
+                TextInputGeometryAudience::Trusted,
+            );
+        }
+    }
+
+    fn apply_text_input_geometry(&mut self, geometry: Option<TextInputGeometryState>) {
+        let Some(new_geometry) = geometry else {
+            self.clear_text_input_stream_state();
+            return;
+        };
+
+        // Any cursor geometry replaces a tap-only anchor; the stream has a single state.
+        self.text_input_tap = None;
+
+        let old_geometry = self.text_input_geometry.clone();
+        if old_geometry.as_ref() == Some(&new_geometry) {
+            return;
+        }
+        self.text_input_geometry = Some(new_geometry.clone());
+
+        let has_subscribers = self
+            .ipc_server
+            .as_ref()
+            .is_some_and(|server| server.has_text_input_geometry_subscribers());
+        if !has_subscribers {
+            self.cancel_text_input_geometry_timer();
+            self.text_input_geometry_pending = None;
+            return;
+        }
+
+        // Session/window/vertical geometry changes and the first rectangle are immediate;
+        // horizontal caret motion (typing) is coalesced with a trailing timer.
+        let immediate = match &old_geometry {
+            None => true,
+            Some(old) => {
+                old.window_id != new_geometry.window_id
+                    || old.window_size != new_geometry.window_size
+                    || old.rect[1] != new_geometry.rect[1]
+                    || old.rect[3] != new_geometry.rect[3]
+            }
+        };
+
+        if immediate {
+            self.cancel_text_input_geometry_timer();
+            self.text_input_geometry_pending = None;
+            self.publish_text_input_geometry_event(
+                text_input_geometry_event(&new_geometry),
+                TextInputGeometryAudience::Trusted,
+            );
+        } else {
+            self.text_input_geometry_pending = Some(new_geometry);
+            self.schedule_text_input_geometry_flush();
+        }
+    }
+
+    fn text_input_geometry_target(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(u64, Rectangle<i32, Logical>, Point<i32, Logical>)> {
+        if !self.text_input_active || self.is_locking_or_locked() || self.layout.is_overview_open()
+        {
+            return None;
+        }
+        let mapped = self.layout.focus()?;
+        if mapped.is_minimized() {
+            return None;
+        }
+        let toplevel = mapped.toplevel().wl_surface().clone();
+        if self.text_input_editor_root().as_ref() != Some(&toplevel) {
+            return None;
+        }
+        let geometry = mapped.window.geometry();
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            return None;
+        }
+        let offset = surface_offset_to_root(surface, &toplevel)?;
+        Some((mapped.id().get(), geometry, offset))
+    }
+
+    /// Handle a committed text-input-v3 cursor rectangle for the active editor surface.
+    pub fn on_text_input_cursor_rectangle(
+        &mut self,
+        surface: &WlSurface,
+        rect: Option<Rectangle<i32, Logical>>,
+    ) {
+        // A new session without a caret emits cursor_rectangle_changed(None) right after
+        // activation. Keep the activating tap as fallback until this first cursor update
+        // decides whether real caret geometry exists.
+        let activation_tap = self.text_input_activation_tap.take();
+        let Some(raw_rect) = rect else {
+            self.apply_text_input_geometry(None);
+            if let Some(tap) = activation_tap {
+                self.promote_text_input_tap(tap);
+            }
+            return;
+        };
+        let Some((window_id, window_geometry, surface_offset)) =
+            self.text_input_geometry_target(surface)
+        else {
+            self.apply_text_input_geometry(None);
+            if let Some(tap) = activation_tap {
+                self.promote_text_input_tap(tap);
+            }
+            return;
+        };
+        let Some(rect) = normalize_text_input_rect(raw_rect, window_geometry, surface_offset)
+        else {
+            self.apply_text_input_geometry(None);
+            if let Some(tap) = activation_tap {
+                self.promote_text_input_tap(tap);
+            }
+            return;
+        };
+        self.apply_text_input_geometry(Some(TextInputGeometryState {
+            window_id,
+            rect,
+            window_size: [window_geometry.size.w, window_geometry.size.h],
+        }));
+    }
+
+    /// Content-local tap for an input hit on the focused window, without requiring text-input
+    /// edit focus (used for taps that precede text-input activation).
+    fn focused_window_tap_state_at(
+        &self,
+        position: Point<f64, Logical>,
+    ) -> Option<TextInputTapState> {
+        if self.is_locking_or_locked() || self.layout.is_overview_open() {
+            return None;
+        }
+        let mapped = self.layout.focus()?;
+        if mapped.is_minimized() {
+            return None;
+        }
+        let window_geometry = mapped.window.geometry();
+        if window_geometry.size.w <= 0 || window_geometry.size.h <= 0 {
+            return None;
+        }
+
+        let under = self.contents_under(position);
+        let Some((window, HitType::Input { win_pos })) = under.window else {
+            return None;
+        };
+        if mapped.window != window {
+            return None;
+        }
+        let Some(output) = under.output else {
+            return None;
+        };
+        let Some(output_geometry) = self.global_space.output_geometry(&output) else {
+            return None;
+        };
+
+        let point_in_content = position
+            - output_geometry.loc.to_f64()
+            - win_pos
+            - Point::from((window_geometry.loc.x as f64, window_geometry.loc.y as f64));
+        let x = point_in_content.x.round();
+        let y = point_in_content.y.round();
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.
+            || y < 0.
+            || x >= window_geometry.size.w as f64
+            || y >= window_geometry.size.h as f64
+        {
+            return None;
+        }
+
+        Some(TextInputTapState {
+            window_id: mapped.id().get(),
+            point: [x as i32, y as i32],
+            window_size: [window_geometry.size.w, window_geometry.size.h],
+        })
+    }
+
+    fn text_input_tap_target_valid(&self, tap: &TextInputTapState) -> bool {
+        if !self.text_input_active
+            || self.text_input_geometry.is_some()
+            || self.is_locking_or_locked()
+            || self.layout.is_overview_open()
+        {
+            return false;
+        }
+        let Some(mapped) = self.layout.focus() else {
+            return false;
+        };
+        if mapped.is_minimized() {
+            return false;
+        }
+        let window_geometry = mapped.window.geometry();
+        let window_size = [window_geometry.size.w, window_geometry.size.h];
+        if mapped.id().get() != tap.window_id
+            || window_size != tap.window_size
+            || !text_input_point_inside(tap.point, tap.window_size)
+            || self.text_input_editor_root().as_ref() != Some(mapped.toplevel().wl_surface())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn promote_text_input_tap(&mut self, tap: TextInputTapState) {
+        if !self.text_input_tap_target_valid(&tap) {
+            return;
+        }
+        if self.text_input_tap.as_ref() == Some(&tap) {
+            return;
+        }
+        self.text_input_tap = Some(tap.clone());
+        if self
+            .ipc_server
+            .as_ref()
+            .is_some_and(|server| server.has_text_input_geometry_subscribers())
+        {
+            self.publish_text_input_geometry_event(
+                text_input_tap_event(&tap),
+                TextInputGeometryAudience::Trusted,
+            );
+        }
+    }
+
+    /// Retain a confirmed tap on the focused window for the upcoming text-input activation.
+    fn record_pending_activation_tap(&mut self, position: Point<f64, Logical>) {
+        if self.text_input_active || self.text_input_geometry.is_some() {
+            return;
+        }
+        let Some(tap) = self.focused_window_tap_state_at(position) else {
+            return;
+        };
+        self.pending_activation_tap = Some((tap, Instant::now()));
+    }
+
+    /// Move the retained activating tap into the new session, awaiting its first cursor update.
+    fn prepare_activation_tap(&mut self) {
+        self.text_input_activation_tap = None;
+        let Some((tap, at)) = self.pending_activation_tap.take() else {
+            return;
+        };
+        if at.elapsed() > Duration::from_secs(2) || !self.text_input_tap_target_valid(&tap) {
+            return;
+        }
+        self.text_input_activation_tap = Some(tap);
+    }
+
+    /// Publish a confirmed tap/click point in the focused text-input editor window.
+    pub fn publish_text_input_tap_at(&mut self, position: Point<f64, Logical>) {
+        if self.text_input_geometry.is_some() {
+            return;
+        }
+        if !self.text_input_active || self.is_locking_or_locked() || self.layout.is_overview_open()
+        {
+            return;
+        }
+        let Some(mapped) = self.layout.focus() else {
+            return;
+        };
+        if mapped.is_minimized() {
+            return;
+        }
+        let toplevel = mapped.toplevel().wl_surface().clone();
+        if self.text_input_editor_root().as_ref() != Some(&toplevel) {
+            return;
+        }
+        let Some(tap) = self.focused_window_tap_state_at(position) else {
+            return;
+        };
+        if self.text_input_tap.as_ref() == Some(&tap) {
+            return;
+        }
+        self.text_input_tap = Some(tap.clone());
+        if self
+            .ipc_server
+            .as_ref()
+            .is_some_and(|server| server.has_text_input_geometry_subscribers())
+        {
+            self.publish_text_input_geometry_event(
+                text_input_tap_event(&tap),
+                TextInputGeometryAudience::Trusted,
+            );
+        }
+    }
+
+    /// Drop stream state when the focused window/session/size no longer matches.
+    pub fn validate_text_input_geometry(&mut self) {
+        if let Some((tap, at)) = &self.pending_activation_tap {
+            let valid = !self.text_input_active
+                && at.elapsed() <= Duration::from_secs(2)
+                && !self.is_locking_or_locked()
+                && !self.layout.is_overview_open()
+                && self.layout.focus().is_some_and(|mapped| {
+                    let size = mapped.window.geometry().size;
+                    mapped.id().get() == tap.window_id
+                        && !mapped.is_minimized()
+                        && [size.w, size.h] == tap.window_size
+                });
+            if !valid {
+                self.pending_activation_tap = None;
+            }
+        }
+        if let Some(tap) = &self.text_input_activation_tap {
+            if !self.text_input_tap_target_valid(tap) {
+                self.text_input_activation_tap = None;
+            }
+        }
+        if self.text_input_geometry.is_none() && self.text_input_tap.is_none() {
+            return;
+        }
+        if !self.text_input_active || self.is_locking_or_locked() || self.layout.is_overview_open()
+        {
+            self.clear_text_input_stream_state();
+            return;
+        }
+        let Some(mapped) = self.layout.focus() else {
+            self.clear_text_input_stream_state();
+            return;
+        };
+        let toplevel = mapped.toplevel().wl_surface();
+        let root_matches = self.text_input_editor_root().as_ref() == Some(toplevel);
+        let window_id = mapped.id().get();
+        let geometry = mapped.window.geometry();
+        let window_size = [geometry.size.w, geometry.size.h];
+        let valid = root_matches
+            && !mapped.is_minimized()
+            && if let Some(state) = &self.text_input_geometry {
+                state.window_id == window_id
+                    && state.window_size == window_size
+                    && text_input_rect_inside(state.rect, window_size)
+            } else if let Some(state) = &self.text_input_tap {
+                state.window_id == window_id
+                    && state.window_size == window_size
+                    && text_input_point_inside(state.point, window_size)
+            } else {
+                true
+            };
+        if !valid {
+            self.clear_text_input_stream_state();
+        }
+    }
+
     /// Bottom-edge hot zones for `output`, converted from the shell's surface coordinates
     /// (after the output transform) into output-local logical ranges along the bottom edge.
     pub fn bottom_hot_zones(
@@ -3213,7 +4130,101 @@ impl Niri {
         if !window.sizing_mode().is_fullscreen() {
             return None;
         }
-        surface_tree_hdr_description(window.toplevel().wl_surface())
+        surface_tree_hdr_description(window.toplevel().wl_surface(), |_, _, _| true)
+    }
+
+    /// Windowed auto requires a client-initiated PQ commit. Never offer PQ as the
+    /// window's preferred description: an SDR client following it could latch HDR on.
+    pub(crate) fn windowed_hdr_visible(&self, output: &Output, elements: &[impl Element]) -> bool {
+        use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+        use smithay::wayland::color::management::Chromaticities;
+        use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
+
+        let KeyboardFocus::Layout {
+            surface: Some(root),
+        } = &self.keyboard_focus
+        else {
+            return false;
+        };
+        let Some(window) = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|m| m.active_window())
+        else {
+            return false;
+        };
+        if self.is_locking_or_locked()
+            || window.sizing_mode().is_fullscreen()
+            || window.toplevel().wl_surface() != root
+        {
+            return false;
+        }
+
+        surface_tree_hdr_description(root, |surface, states, desc| {
+            // is_hdr() includes HLG, scRGB and even SDR BT.2020. Only PQ in the
+            // output primaries can pass through the blend shader numerically.
+            if desc.transfer != CmTransferFunction::St2084Pq
+                || !(desc.primaries.named == Some(CmPrimaries::Bt2020)
+                    || desc.primaries.values
+                        == Some(Chromaticities::from_named(CmPrimaries::Bt2020)))
+            {
+                return false;
+            }
+            // A single-pixel buffer uses draw_solid, not the PQ texture path.
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return false;
+            };
+            if !data
+                .lock()
+                .unwrap()
+                .buffer()
+                .is_some_and(|b| get_single_pixel_buffer(b).is_err())
+            {
+                return false;
+            }
+
+            // Use this frame's front-to-back scene, not the previous flip or just
+            // the toplevel bounds. Omitted, cropped and fully covered buffers don't count.
+            let id = Id::from_wayland_resource(surface);
+            let scale = Scale::from(output.current_scale().fractional_scale());
+            let bounds = Rectangle::from_size(output_size(output).to_physical_precise_round(scale));
+            elements.iter().enumerate().any(|(index, elem)| {
+                if elem.id() != &id || elem.alpha() <= 0. {
+                    return false;
+                }
+                let Some(area) = bounds.intersection(elem.geometry(scale)) else {
+                    return false;
+                };
+                let covers = elements[..index]
+                    .iter()
+                    .flat_map(|front| {
+                        let loc = front.geometry(scale).loc;
+                        front.opaque_regions(scale).into_iter().map(move |mut r| {
+                            r.loc += loc;
+                            r
+                        })
+                    })
+                    .filter(|r| r.overlaps(area));
+                let mut covers = covers.peekable();
+                covers.peek().is_none() || !area.subtract_rects(covers).is_empty()
+            })
+        })
+        .is_some()
+    }
+
+    /// Profile managers rewrite entire output nodes. Allow the session to opt a
+    /// connector into windowed auto without shadowing its generated output config.
+    pub(crate) fn effective_hdr(
+        output: &niri_config::Output,
+        name: &OutputName,
+    ) -> Option<niri_config::output::Hdr> {
+        use std::sync::LazyLock;
+
+        static CONNECTOR: LazyLock<Option<String>> =
+            LazyLock::new(|| std::env::var("NIRI_WINDOWED_HDR_OUTPUT").ok());
+        let mut hdr = output.hdr.clone()?;
+        hdr.windowed |= CONNECTOR.as_deref() == Some(name.connector.as_str());
+        Some(hdr)
     }
 
     /// Returns the HDR config of an output, but only if the output can actually do HDR
@@ -3231,7 +4242,7 @@ impl Niri {
             return None;
         }
         let name = output.user_data().get::<OutputName>()?;
-        let hdr = self.config.borrow().outputs.find(name)?.hdr.clone()?;
+        let hdr = Self::effective_hdr(self.config.borrow().outputs.find(name)?, name)?;
         Some((hdr, caps))
     }
 
@@ -3273,8 +4284,7 @@ impl Niri {
     /// The image description describing how this output is presented (its blend space).
     ///
     /// With `hdr mode="on"`, an HDR-capable output always reports its PQ/BT.2020 description.
-    /// In auto mode it reports PQ only while HDR is actually engaged (fullscreen HDR content),
-    /// so clients are never told the output is in HDR before the connector is.
+    /// Windowed auto reports the blend space of the last successful connector flip.
     pub fn output_blend_description(&self, output: &Output) -> ImageDescription {
         let Some((hdr, caps)) = self.output_hdr_config(output) else {
             return ImageDescription::SRGB;
@@ -3282,7 +4292,16 @@ impl Niri {
         match hdr.mode {
             HdrMode::On => Self::hdr_blend_description(&hdr, caps),
             HdrMode::Auto => {
-                if self.output_hdr_image_description(output).is_some() {
+                // Visibility is only known when the backend builds the scene. Never
+                // announce PQ for an occluded window or a rejected TEST_ONLY commit.
+                let active = if hdr.windowed {
+                    self.output_state
+                        .get(output)
+                        .is_some_and(|s| s.hdr_scanout_active)
+                } else {
+                    self.output_hdr_image_description(output).is_some()
+                };
+                if active {
                     Self::hdr_blend_description(&hdr, caps)
                 } else {
                     ImageDescription::SRGB
@@ -3863,7 +4882,11 @@ impl Niri {
             ),
             touch_edge_swipe_tracker: crate::input::touch_edge_swipe::EdgeSwipeTracker::default(),
             dock_edge_zones: Vec::new(),
+            trusted_input_layers: Vec::new(),
+            #[cfg(test)]
+            trusted_shell_test_pid: None,
             touch_edge_overview_output: None,
+            touch_edge_zone_output: None,
             pending_touch_action: None,
             touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
@@ -3913,6 +4936,12 @@ impl Niri {
             ipc_server,
             text_input_active: false,
             text_input_retap: TextInputRetap::default(),
+            text_input_geometry: None,
+            text_input_tap: None,
+            pending_activation_tap: None,
+            text_input_activation_tap: None,
+            text_input_geometry_pending: None,
+            text_input_geometry_timer: None,
             touch_resize: Default::default(),
             touch_resize_press: None,
             ipc_outputs_changed: false,
@@ -4178,6 +5207,7 @@ impl Niri {
             screen_rotation: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
             blend_description: None,
+            hdr_scanout_active: false,
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");
@@ -4342,6 +5372,8 @@ impl Niri {
         self.monitors_active = false;
         for state in self.output_state.values_mut() {
             state.screen_rotation = None;
+            // DrmCompositor::clear drops both pending and queued buffers.
+            state.redraw_state.clear_scanout();
         }
         backend.set_monitors_active(false);
     }
@@ -5113,11 +6145,12 @@ impl Niri {
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
         let _span = tracy_client::span!("Niri::redraw_queued_outputs");
 
+        let allow_ahead =
+            self.monitors_active && backend.is_active() && !self.is_locking_or_locked();
         while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
-            matches!(
-                state.redraw_state,
-                RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
-            )
+            state
+                .redraw_state
+                .ready(allow_ahead && !state.frame_clock.vrr())
         }) {
             trace!("redrawing output");
             let output = output.clone();
@@ -5191,6 +6224,17 @@ impl Niri {
             }
         }
 
+        self.render_dnd_icon_at(renderer, output, pointer_pos, push);
+    }
+
+    fn render_dnd_icon_at<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        pointer_pos: Point<f64, Logical>,
+        push: &mut dyn FnMut(PointerRenderElements<R>),
+    ) {
+        let output_scale = Scale::from(output.current_scale().fractional_scale());
         if let Some(dnd_icon) = self.dnd_icon.as_ref() {
             let pointer_pos =
                 (pointer_pos + dnd_icon.offset.to_f64()).to_physical_precise_round(output_scale);
@@ -5204,6 +6248,20 @@ impl Niri {
                 &mut |elem| push(elem.into()),
             );
         }
+    }
+
+    /// Touch DnD hides the pointer/cursor surface, but the drag ghost surface must
+    /// still be rendered at the last touch DnD position on this output.
+    pub fn render_touch_dnd_icon<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        push: &mut dyn FnMut(PointerRenderElements<R>),
+    ) {
+        let Some(pointer_pos) = self.layout.dnd_position_within_output(output) else {
+            return;
+        };
+        self.render_dnd_icon_at(renderer, output, pointer_pos, push);
     }
 
     /// Checks if the pointer should be included on a window cast or screenshot.
@@ -5481,6 +6539,15 @@ impl Niri {
         };
 
         self.layout.refresh(layout_is_active);
+
+        let lift_changed = if self.keyboard_focus.is_layout() && !self.is_locking_or_locked() {
+            self.layout.validate_window_lifts()
+        } else {
+            self.layout.clear_window_lift()
+        };
+        if lift_changed {
+            self.queue_redraw_all();
+        }
     }
 
     pub fn refresh_idle_inhibit(&mut self) {
@@ -5732,9 +6799,21 @@ impl Niri {
             push
         };
 
-        // The pointer goes on the top.
-        if include_pointer && self.pointer_visibility.is_visible() {
-            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+        // The pointer goes on the top. During touch DnD the pointer/cursor is
+        // disabled, but the drag ghost icon still belongs on top at the touch DnD
+        // position (otherwise touch drags show no ghost while mouse drags do).
+        if include_pointer {
+            match self.pointer_visibility {
+                PointerVisibility::Visible => {
+                    self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+                }
+                PointerVisibility::Disabled
+                    if self.layout.dnd_position_within_output(output).is_some() =>
+                {
+                    self.render_touch_dnd_icon(ctx.renderer, output, &mut |elem| push(elem.into()));
+                }
+                _ => {}
+            }
         }
 
         // Captures use the live layout and their own block-out rules. Never export a
@@ -6204,12 +7283,12 @@ impl Niri {
 
         // Verify our invariant.
         let state = self.output_state.get_mut(output).unwrap();
-        assert!(matches!(
-            state.redraw_state,
-            RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
-        ));
-
-        let target_presentation_time = state.frame_clock.next_presentation_time();
+        debug_assert!(state.redraw_state.ready(true));
+        let ahead = state.redraw_state.reserve_ahead();
+        let target_presentation_time = state
+            .frame_clock
+            .next_presentation_time()
+            .max(ahead.unwrap_or_default());
 
         // Freeze the clock at the target time.
         self.clock.set_unadjusted(target_presentation_time);
@@ -6221,11 +7300,13 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if monitors_active {
+            let touch_points_mode = self.config.borrow().gestures.show_touch_points;
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
                 self.config_error_notification.are_animations_ongoing();
-            state.unfinished_animations_remain |= self.touch_points.are_animations_ongoing();
+            state.unfinished_animations_remain |=
+                self.touch_points.are_animations_ongoing(touch_points_mode);
             state.unfinished_animations_remain |= self.exit_confirm_dialog.are_animations_ongoing();
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
@@ -6255,14 +7336,14 @@ impl Niri {
 
         // If we didn't submit, queue the estimated timer to fire at the predicted time.
         // It will send frame callbacks if any surfaces wanted them.
-        if res != RenderResult::Submitted {
+        if res != RenderResult::Submitted && ahead.is_none() {
             self.queue_estimated_vblank_timer(output.clone(), target_presentation_time);
         }
 
         let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
 
-        if res == RenderResult::Skipped {
+        if res == RenderResult::Skipped && ahead.is_none() {
             // Update the redraw state on failed render.
             state.redraw_state = if let RedrawState::WaitingForEstimatedVBlank(token)
             | RedrawState::WaitingForEstimatedVBlankAndQueued(token) =
@@ -7865,6 +8946,8 @@ impl Niri {
                 // then toggle it in the screenshot UI as needed.
                 if self.pointer_visibility != PointerVisibility::Disabled {
                     self.render_pointer(renderer, &output, &mut |elem| pointer.push(elem));
+                } else if self.layout.dnd_position_within_output(&output).is_some() {
+                    self.render_touch_dnd_icon(renderer, &output, &mut |elem| pointer.push(elem));
                 }
 
                 let res_pointer = if pointer.is_empty() {
@@ -8254,6 +9337,8 @@ impl Niri {
         self.pending_release_binds.clear();
         self.pending_mouse_release_binds.clear();
         self.pending_tablet_release_binds.clear();
+        self.pending_activation_tap = None;
+        self.text_input_activation_tap = None;
         self.text_input_retap.cancel_touch();
 
         // Stop ongoing key repeat if any.
@@ -8285,11 +9370,17 @@ impl Niri {
 
     /// Publishes a text-input edit-focus transition once per change.
     pub fn set_text_input_active(&mut self, active: bool) {
+        if !active {
+            self.clear_text_input_stream_state();
+        }
         if self.text_input_active == active {
             return;
         }
 
         self.text_input_active = active;
+        if active {
+            self.prepare_activation_tap();
+        }
 
         let Some(server) = &self.ipc_server else {
             return;
@@ -8312,7 +9403,10 @@ impl Niri {
     /// the highlight actually moves.
     pub fn set_touch_resize_handle_press(
         &mut self,
-        press: Option<(smithay::desktop::Window, crate::layout::resize_handle::ResizeHandle)>,
+        press: Option<(
+            smithay::desktop::Window,
+            crate::layout::resize_handle::ResizeHandle,
+        )>,
     ) {
         if self.touch_resize_press == press {
             return;
@@ -8322,24 +9416,35 @@ impl Niri {
             self.layout.set_resize_handle_press(&window, None);
         }
         if let Some((window, handle)) = &press {
-            self.layout
-                .set_resize_handle_press(window, Some(*handle));
+            self.layout.set_resize_handle_press(window, Some(*handle));
         }
 
         self.touch_resize_press = press;
         self.queue_redraw_all();
     }
 
-    /// The given surface's root, but only if it currently holds text-input edit focus.
-    fn text_input_retap_root(&self, surface: &WlSurface) -> Option<WlSurface> {
+    /// The given surface's root when it currently holds text-input edit focus, or the focused
+    /// window root before text-input activation (marked `false`) so the activating tap can be
+    /// retained as a geometry fallback.
+    fn text_input_retap_root(&self, surface: &WlSurface) -> Option<(WlSurface, bool)> {
         let root = self.find_root_shell_surface(surface);
-        (self.text_input_editor_root().as_ref() == Some(&root)).then_some(root)
+        if self.text_input_editor_root().as_ref() == Some(&root) {
+            return Some((root, true));
+        }
+        if self.text_input_active || self.is_locking_or_locked() || self.layout.is_overview_open() {
+            return None;
+        }
+        let mapped = self.layout.focus()?;
+        if mapped.is_minimized() || mapped.toplevel().wl_surface() != &root {
+            return None;
+        }
+        Some((root, false))
     }
 
-    /// Records an eligible touch contact for retap detection.
+    /// Records an eligible touch contact for retap/activation-tap detection.
     ///
     /// `surface` is `None` when the compositor took the touch stream, when this is not the first
-    /// finger, or when the contact does not target the focused editor.
+    /// finger, or when the contact does not target the focused editor/window.
     pub fn text_input_retap_touch_down(
         &mut self,
         slot: TouchSlot,
@@ -8347,22 +9452,37 @@ impl Niri {
         position: Point<f64, Logical>,
         time: Duration,
     ) {
-        let root = surface.and_then(|surface| self.text_input_retap_root(surface));
-        self.text_input_retap.touch_down(slot, root, position, time);
+        self.pending_activation_tap = None;
+        self.text_input_activation_tap = None;
+        let (root, editor_focused) =
+            match surface.and_then(|surface| self.text_input_retap_root(surface)) {
+                Some((root, editor_focused)) => (Some(root), editor_focused),
+                None => (None, false),
+            };
+        self.text_input_retap
+            .touch_down(slot, root, editor_focused, position, time);
     }
 
-    /// Records an eligible primary-button press for retap detection.
+    /// Records an eligible primary-button press for retap/activation-tap detection.
     pub fn text_input_retap_pointer_down(
         &mut self,
         surface: Option<&WlSurface>,
         position: Point<f64, Logical>,
         time: Duration,
     ) {
-        let root = surface.and_then(|surface| self.text_input_retap_root(surface));
-        self.text_input_retap.pointer_down(root, position, time);
+        self.pending_activation_tap = None;
+        self.text_input_activation_tap = None;
+        let (root, editor_focused) =
+            match surface.and_then(|surface| self.text_input_retap_root(surface)) {
+                Some((root, editor_focused)) => (Some(root), editor_focused),
+                None => (None, false),
+            };
+        self.text_input_retap
+            .pointer_down(root, editor_focused, position, time);
     }
 
-    /// Validates a completed tap/click and publishes [`niri_ipc::Event::TextInputRetapped`].
+    /// Validates a completed tap/click and publishes [`niri_ipc::Event::TextInputRetapped`]
+    /// or retains an activating tap for the upcoming text-input activation.
     pub fn finish_text_input_retap(&mut self, tap: RetapTap) {
         // Never report a retap while locked or while a shell modal owns the input.
         if self.is_locking_or_locked()
@@ -8373,27 +9493,51 @@ impl Niri {
             return;
         }
 
-        // The editor must still be the active text-input target: the same surface tree, the same
-        // keyboard focus, and a live text-input-v3 instance for that focus.
-        let Some(root) = self.text_input_editor_root() else {
-            return;
-        };
-        if tap.root != root {
+        if self.text_input_active {
+            // The editor must still be the active text-input target: the same surface tree, the
+            // same keyboard focus, and a live text-input-v3 instance for that focus.
+            let Some(root) = self.text_input_editor_root() else {
+                return;
+            };
+            if tap.root != root {
+                return;
+            }
+
+            // And the gesture must have finished on that same surface tree.
+            let Some((surface, _)) = self.contents_under(tap.position).surface else {
+                return;
+            };
+            if self.find_root_shell_surface(&surface) != root {
+                return;
+            }
+
+            // A gesture that began after edit focus was already held is a real retap. A gesture
+            // that began before activation (enable committed before touch-up) only supplies the
+            // missing-caret anchor and must not emit TextInputRetapped.
+            if tap.editor_focused {
+                if let Some(server) = &self.ipc_server {
+                    server.send_event(niri_ipc::Event::TextInputRetapped {});
+                }
+            }
+            self.publish_text_input_tap_at(tap.position);
             return;
         }
 
-        // And the gesture must have finished on that same surface tree.
+        // No active editor yet: keep this completed tap only for the still-focused window and
+        // only until the next touch/focus/lock/timeout/activation; it seeds the first snapshot.
+        let Some(mapped) = self.layout.focus() else {
+            return;
+        };
+        if mapped.is_minimized() || &tap.root != mapped.toplevel().wl_surface() {
+            return;
+        }
         let Some((surface, _)) = self.contents_under(tap.position).surface else {
             return;
         };
-        if self.find_root_shell_surface(&surface) != root {
+        if self.find_root_shell_surface(&surface) != tap.root {
             return;
         }
-
-        let Some(server) = &self.ipc_server else {
-            return;
-        };
-        server.send_event(niri_ipc::Event::TextInputRetapped {});
+        self.record_pending_activation_tap(tap.position);
     }
 
     pub fn lock(&mut self, confirmation: SessionLocker) {
@@ -9150,13 +10294,16 @@ impl ClientData for ClientState {
 /// Clients differ in where they attach the description: mpv attaches it to the toplevel surface
 /// itself, while winewayland (Proton) presents Vulkan content on a subsurface and attaches it
 /// there.
-fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription> {
+fn surface_tree_hdr_description(
+    surface: &WlSurface,
+    accept: impl Fn(&WlSurface, &SurfaceData, &ImageDescription) -> bool,
+) -> Option<ImageDescription> {
     let mut found = None;
     with_surface_tree_downward(
         surface,
         (),
         |_, _, _| TraversalAction::DoChildren(()),
-        |_, states, _| {
+        |surface, states, _| {
             if found.is_none() {
                 // The surface's states are already locked by the traversal, so read the cached
                 // state through them rather than via get_surface_description() (which would
@@ -9165,7 +10312,7 @@ fn surface_tree_hdr_description(surface: &WlSurface) -> Option<ImageDescription>
                     .cached_state
                     .get::<ColorManagementSurfaceCachedState>();
                 if let Some(desc) = guard.current().description {
-                    if desc.is_hdr() {
+                    if desc.is_hdr() && accept(surface, states, &desc) {
                         found = Some(desc);
                     }
                 }
@@ -9231,5 +10378,61 @@ niri_render_elements! {
         Minimize = crate::layout::minimize_animation::MinimizeAnimationRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
+    }
+}
+
+#[cfg(test)]
+mod frame_slot_tests {
+    use super::{Duration, FrameSlot, RedrawState};
+
+    fn pending(slot: FrameSlot) -> RedrawState {
+        RedrawState::WaitingForVBlank {
+            redraw_needed: false,
+            slot,
+        }
+    }
+
+    #[test]
+    fn one_successor_per_flip_and_no_early_lock_frame() {
+        let period = Duration::from_nanos(8_333_333);
+        let t = Duration::from_secs(4);
+        let available = FrameSlot::Available {
+            earliest: t + period,
+        };
+        let mut next = pending(available).queue_redraw().queue_redraw();
+        assert!(!next.ready(false));
+        assert!(next.ready(true));
+        assert_eq!(next.reserve_ahead(), Some(t + period));
+        assert!(!next.ready(true));
+        let full = pending(FrameSlot::Queued).queue_redraw();
+        assert!(!full.ready(true));
+        let mut promoted = FrameSlot::Queued.after_flip(t, Some(period)).queue_redraw();
+        assert_eq!(promoted.reserve_ahead(), Some(t + period * 2));
+        assert!(matches!(
+            available.after_flip(t, Some(period)),
+            RedrawState::Idle
+        ));
+    }
+
+    #[test]
+    fn empty_attempt_and_power_off_do_not_spin_or_wait_for_cancelled_flip() {
+        let mut state = pending(FrameSlot::Available {
+            earliest: Duration::ZERO,
+        })
+        .queue_redraw();
+        state.reserve_ahead();
+        state = state.queue_redraw();
+        assert!(matches!(
+            state,
+            RedrawState::WaitingForVBlank {
+                redraw_needed: true,
+                slot: FrameSlot::Closed
+            }
+        ));
+        assert!(!state.ready(true));
+        for mut cancelled in [state, pending(FrameSlot::Queued)] {
+            cancelled.clear_scanout();
+            assert!(cancelled.queue_redraw().ready(false));
+        }
     }
 }

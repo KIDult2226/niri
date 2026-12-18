@@ -151,8 +151,14 @@ mod tests {
         let start = pt(100., 100.);
 
         // Below the threshold, either direction.
-        assert!(!crossed_threshold(start, pt(100. + DRAG_THRESHOLD - 0.5, 100.)));
-        assert!(!crossed_threshold(start, pt(100. - DRAG_THRESHOLD + 0.5, 100.)));
+        assert!(!crossed_threshold(
+            start,
+            pt(100. + DRAG_THRESHOLD - 0.5, 100.)
+        ));
+        assert!(!crossed_threshold(
+            start,
+            pt(100. - DRAG_THRESHOLD + 0.5, 100.)
+        ));
 
         // Just past the threshold, both directions.
         assert!(crossed_threshold(start, pt(100. + DRAG_THRESHOLD, 100.)));
@@ -171,8 +177,13 @@ mod tests {
     #[test]
     fn no_hit_never_presses() {
         let mut t = TouchResizeHandles::default();
-        assert_eq!(t.touch_down(TouchSlot::from(Some(0)), None, pt(10., 10.)), None);
-        assert!(t.touch_motion(TouchSlot::from(Some(0)), pt(100., 10.)).is_none());
+        assert_eq!(
+            t.touch_down(TouchSlot::from(Some(0)), None, pt(10., 10.)),
+            None
+        );
+        assert!(t
+            .touch_motion(TouchSlot::from(Some(0)), pt(100., 10.))
+            .is_none());
         assert_eq!(t.touch_up(TouchSlot::from(Some(0))), None);
     }
 
@@ -182,8 +193,12 @@ mod tests {
         // Without a real Window we can only exercise the no-hit path, which is exactly the
         // condition that must never produce a resize.
         t.touch_down(TouchSlot::from(Some(1)), None, pt(0., 0.));
-        assert!(t.touch_motion(TouchSlot::from(Some(1)), pt(0., 200.)).is_none());
-        assert!(t.touch_motion(TouchSlot::from(Some(1)), pt(-40., 0.)).is_none());
+        assert!(t
+            .touch_motion(TouchSlot::from(Some(1)), pt(0., 200.))
+            .is_none());
+        assert!(t
+            .touch_motion(TouchSlot::from(Some(1)), pt(-40., 0.))
+            .is_none());
     }
 
     #[test]

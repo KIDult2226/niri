@@ -12,22 +12,28 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::damage::ExtraDamage;
 use crate::render_helpers::framebuffer_effect::{FramebufferEffect, FramebufferEffectElement};
 use crate::render_helpers::xray::{XrayElement, XrayPos};
-use crate::render_helpers::RenderCtx;
+use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::region::TransformedRegion;
 use crate::utils::surface_geo;
 
 #[derive(Debug)]
 pub struct BackgroundEffect {
-    nonxray: FramebufferEffect,
-    /// Damage when options change.
-    damage: ExtraDamage,
-    /// Corner radius for clipping.
-    ///
-    /// Stored here in addition to `RenderParams` to damage when it changes.
-    // FIXME: would be good to remove this duplication of radius.
+    // Output, screen capture and screencast have independent damage histories.
+    targets: [Option<Box<TargetState>>; RenderTarget::COUNT],
     corner_radius: CornerRadius,
     blur_config: niri_config::Blur,
     options: Options,
+}
+
+#[derive(Debug)]
+struct TargetState {
+    framebuffer: FramebufferEffect,
+    damage: ExtraDamage,
+    params: RenderParams,
+    blur: Option<BlurOptions>,
+    xray: Option<(Point<f64, Logical>, f64)>,
+    noise: f32,
+    saturation: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -48,7 +54,7 @@ impl Options {
 }
 
 /// Render-time parameters.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderParams {
     /// Geometry of the background effect.
     pub geometry: Rectangle<f64, Logical>,
@@ -63,6 +69,20 @@ pub struct RenderParams {
 }
 
 impl RenderParams {
+    fn draw_bounds(&self) -> Rectangle<f64, Logical> {
+        // Capture covers the whole geometry. Only the final draw is masked.
+        self.subregion
+            .as_ref()
+            .and_then(|region| {
+                region
+                    .iter()
+                    .map(|(a, b)| Rectangle::from_extremities(a, b))
+                    .reduce(|a, b| a.merge(b))
+                    .and_then(|bounds| bounds.intersection(self.geometry))
+            })
+            .unwrap_or(self.geometry)
+    }
+
     fn fit_clip_radius(&mut self) {
         if let Some((geo, radius)) = &mut self.clip {
             // HACK: increase radius to avoid slight bleed on rounded corners.
@@ -84,28 +104,15 @@ niri_render_elements! {
 impl BackgroundEffect {
     pub fn new() -> Self {
         Self {
-            nonxray: FramebufferEffect::new(),
-            damage: ExtraDamage::new(),
+            targets: Default::default(),
             corner_radius: CornerRadius::default(),
             blur_config: niri_config::Blur::default(),
             options: Options::default(),
         }
     }
 
-    /// Damage the background effect, for example when a blur subregion changes.
-    pub fn damage(&mut self) {
-        self.damage.damage_all();
-        self.nonxray.damage();
-    }
-
     pub fn update_config(&mut self, config: niri_config::Blur) {
-        if self.blur_config == config {
-            return;
-        }
-
         self.blur_config = config;
-        self.damage.damage_all();
-        self.nonxray.damage();
     }
 
     pub fn update_render_elements(
@@ -134,14 +141,8 @@ impl BackgroundEffect {
             options.xray = true;
         }
 
-        if self.options == options && self.corner_radius == corner_radius {
-            return;
-        }
-
         self.options = options;
         self.corner_radius = corner_radius;
-        self.damage.damage_all();
-        self.nonxray.damage();
     }
 
     pub fn is_visible(&self) -> bool {
@@ -149,7 +150,7 @@ impl BackgroundEffect {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         ctx: RenderCtx<GlesRenderer>,
         ns: Option<usize>,
         mut params: RenderParams,
@@ -165,8 +166,6 @@ impl BackgroundEffect {
         }
         params.fit_clip_radius();
 
-        let damage = self.damage.render(params.geometry);
-
         // Use noise/saturation from options, falling back to blur defaults if blurred, and
         // to no effect if not blurred.
         let blur = self.options.blur && !self.blur_config.off;
@@ -180,12 +179,51 @@ impl BackgroundEffect {
         };
         let saturation = self.options.saturation.unwrap_or(saturation) as f32;
 
+        let position = self
+            .options
+            .xray
+            .then_some((xray_pos.pos_in_backdrop, xray_pos.zoom));
+        let state = self.targets[ctx.target as usize].get_or_insert_with(|| {
+            Box::new(TargetState {
+                framebuffer: FramebufferEffect::new(),
+                damage: ExtraDamage::new().render(params.draw_bounds()),
+                params: params.clone(),
+                blur: blur_options,
+                xray: position,
+                noise,
+                saturation,
+            })
+        });
+        // Smithay tracks changes below the effect. Do not invalidate the
+        // framebuffer texture for changes to the client's mask or final shader.
+        let recapture = state.params.geometry != params.geometry
+            || state.params.scale != params.scale
+            || state.blur != blur_options
+            || state.xray.is_some() != position.is_some();
+        if recapture {
+            state.framebuffer.damage();
+            state.blur = blur_options;
+        }
+        if recapture
+            || state.params != params
+            || state.xray != position
+            || state.noise != noise
+            || state.saturation != saturation
+        {
+            state.damage.damage_all();
+            state.damage = state.damage.render(params.draw_bounds());
+            state.params = params.clone();
+            state.xray = position;
+            state.noise = noise;
+            state.saturation = saturation;
+        }
+
         if self.options.xray {
             let Some(xray) = ctx.xray else {
                 return;
             };
 
-            push(damage.into());
+            push(state.damage.clone().into());
             xray.render(
                 ctx,
                 params,
@@ -196,9 +234,10 @@ impl BackgroundEffect {
                 &mut |elem| push(elem.into()),
             );
         } else {
-            // Render non-xray effect.
-            let elem = self
-                .nonxray
+            // In front-to-back order the extra damage must precede the effect.
+            push(state.damage.clone().into());
+            let elem = state
+                .framebuffer
                 .render(ns, params, blur_options, noise, saturation);
             push(elem.into());
         }
@@ -272,12 +311,6 @@ impl SurfaceBackgroundEffect {
     }
 }
 
-pub fn damage_surface(states: &SurfaceData) {
-    if let Some(effect) = states.data_map.get::<SurfaceBackgroundEffect>() {
-        effect.0.lock().unwrap().damage();
-    }
-}
-
 pub fn render_for_tile(
     ctx: RenderCtx<GlesRenderer>,
     ns: Option<usize>,
@@ -327,3 +360,6 @@ pub fn render_for_tile(
         background_effect.render(ctx, ns, params, xray_pos, push);
     });
 }
+
+#[cfg(test)]
+mod regression;

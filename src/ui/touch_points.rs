@@ -86,9 +86,24 @@ impl TouchPoints {
         )
     }
 
-    pub fn down(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, min_fingers: usize) {
+    fn is_visible(mode: ShowTouchPoints, qualified: bool) -> bool {
+        match mode {
+            ShowTouchPoints::Off => false,
+            ShowTouchPoints::All => true,
+            ShowTouchPoints::Gestures => qualified,
+        }
+    }
+
+    /// Returns whether the visible dots changed and need a redraw.
+    pub fn down(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        min_fingers: usize,
+        mode: ShowTouchPoints,
+    ) -> bool {
         let appear = Self::animation(&self.clock, 0., 1., APPEAR_MS);
-        self.dots.insert(
+        let previous = self.dots.insert(
             slot,
             Dot::Active {
                 pos,
@@ -96,51 +111,95 @@ impl TouchPoints {
                 qualified: false,
             },
         );
-        self.update_qualification(min_fingers);
+        // A new, hidden contact can replace a still-visible fading dot.
+        let removed = matches!(
+            previous,
+            Some(
+                Dot::Active {
+                    qualified: true,
+                    ..
+                } | Dot::Released {
+                    qualified: true,
+                    ..
+                }
+            )
+        );
+        let newly_qualified = self.update_qualification(min_fingers);
+        Self::is_visible(mode, removed || newly_qualified)
     }
 
-    pub fn motion(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, min_fingers: usize) {
-        match self.dots.get_mut(&slot) {
-            Some(Dot::Active { pos: p, .. }) => *p = pos,
+    /// Returns whether the visible dots changed and need a redraw.
+    pub fn motion(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        min_fingers: usize,
+        mode: ShowTouchPoints,
+    ) -> bool {
+        let moved_visible = match self.dots.get_mut(&slot) {
+            Some(Dot::Active {
+                pos: p, qualified, ..
+            }) => {
+                let moved = *p != pos;
+                *p = pos;
+                moved && Self::is_visible(mode, *qualified)
+            }
             // Motion for a lifted or unknown slot: nothing to move.
-            _ => (),
-        }
-        self.update_qualification(min_fingers);
+            _ => false,
+        };
+        let qualification_changed = self.update_qualification(min_fingers);
+        moved_visible || (qualification_changed && mode == ShowTouchPoints::Gestures)
     }
 
     /// Marks all active dots as qualified once enough fingers are down
     /// concurrently — including late joiners that arrived before the
-    /// threshold was reached.
-    fn update_qualification(&mut self, min_fingers: usize) {
+    /// threshold was reached. Returns whether any dot became visible.
+    fn update_qualification(&mut self, min_fingers: usize) -> bool {
+        let mut changed = false;
         if self.active_count() >= min_fingers.max(1) {
             for dot in self.dots.values_mut() {
                 if let Dot::Active { qualified, .. } = dot {
-                    *qualified = true;
+                    if !*qualified {
+                        *qualified = true;
+                        changed = true;
+                    }
                 }
             }
         }
+        changed
     }
 
-    pub fn up(&mut self, slot: TouchSlot) {
-        if let Some(Dot::Active { pos, qualified, .. }) = self.dots.remove(&slot) {
-            let fade = Self::animation(&self.clock, 1., 0., FADE_OUT_MS);
-            self.dots.insert(
-                slot,
-                Dot::Released {
-                    pos,
-                    fade,
-                    qualified,
-                },
-            );
+    /// Returns whether the visible dots changed and need a redraw.
+    pub fn up(&mut self, slot: TouchSlot, mode: ShowTouchPoints) -> bool {
+        match self.dots.remove(&slot) {
+            Some(Dot::Active { pos, qualified, .. }) => {
+                if !Self::is_visible(mode, qualified) {
+                    return false;
+                }
+                let fade = Self::animation(&self.clock, 1., 0., FADE_OUT_MS);
+                self.dots.insert(
+                    slot,
+                    Dot::Released {
+                        pos,
+                        fade,
+                        qualified,
+                    },
+                );
+                true
+            }
+            Some(Dot::Released { qualified, .. }) => Self::is_visible(mode, qualified),
+            None => false,
         }
     }
 
     /// Backend cancelled the touches (e.g. device gone): fade everything out.
-    pub fn cancel(&mut self) {
+    pub fn cancel(&mut self, mode: ShowTouchPoints) -> bool {
         let slots: Vec<_> = self.dots.keys().cloned().collect();
+        let mut changed = false;
         for slot in slots {
-            self.up(slot);
+            changed |= self.up(slot, mode);
         }
+        changed
     }
 
     pub fn is_empty(&self) -> bool {
@@ -156,10 +215,14 @@ impl TouchPoints {
         });
     }
 
-    pub fn are_animations_ongoing(&self) -> bool {
+    pub fn are_animations_ongoing(&self, mode: ShowTouchPoints) -> bool {
         self.dots.values().any(|dot| match dot {
-            Dot::Active { appear, .. } => !appear.is_clamped_done(),
-            Dot::Released { fade, .. } => !fade.is_clamped_done(),
+            Dot::Active {
+                appear, qualified, ..
+            } => Self::is_visible(mode, *qualified) && !appear.is_clamped_done(),
+            Dot::Released {
+                fade, qualified, ..
+            } => Self::is_visible(mode, *qualified) && !fade.is_clamped_done(),
         })
     }
 
@@ -214,7 +277,8 @@ impl TouchPoints {
         mode: ShowTouchPoints,
         push: &mut dyn FnMut(PrimaryGpuTextureRenderElement),
     ) {
-        if self.dots.is_empty() {
+        let dots = self.renderable_dots(mode);
+        if dots.is_empty() {
             return;
         }
 
@@ -232,7 +296,7 @@ impl TouchPoints {
         let size = buffer.logical_size();
         let half = Point::from((size.w / 2., size.h / 2.));
 
-        for (pos, alpha) in self.renderable_dots(mode) {
+        for (pos, alpha) in dots {
             // Output-relative dot center.
             let center = pos - output_geometry.loc;
 
@@ -327,13 +391,13 @@ mod tests {
     fn down_shows_dot_and_up_fades_it_out() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        tp.down(slot(1), Point::from((100., 200.)), 3);
+        assert!(tp.down(slot(1), Point::from((100., 200.)), 3, ShowTouchPoints::All));
         assert!(!tp.is_empty());
-        assert!(tp.are_animations_ongoing());
+        assert!(tp.are_animations_ongoing(ShowTouchPoints::All));
 
         // Well past the fade-out duration after lifting.
         clock.set_unadjusted(Duration::from_millis(1000));
-        tp.up(slot(1));
+        assert!(tp.up(slot(1), ShowTouchPoints::All));
         assert!(!tp.is_empty(), "released dot lingers while fading");
 
         clock.set_unadjusted(Duration::from_millis(2000));
@@ -345,32 +409,35 @@ mod tests {
     fn motion_moves_only_active_dots() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        tp.down(slot(1), Point::from((0., 0.)), 3);
-        tp.motion(slot(1), Point::from((50., 60.)), 3);
+        assert!(tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::All));
+        assert!(tp.motion(slot(1), Point::from((50., 60.)), 3, ShowTouchPoints::All));
 
         clock.set_unadjusted(Duration::from_millis(500));
-        tp.up(slot(1));
+        assert!(tp.up(slot(1), ShowTouchPoints::All));
 
         // Motion after lift must not move the fading dot.
-        tp.motion(slot(1), Point::from((999., 999.)), 3);
+        assert!(!tp.motion(slot(1), Point::from((999., 999.)), 3, ShowTouchPoints::All));
         let Dot::Released { pos, .. } = tp.dots.get(&slot(1)).unwrap() else {
             panic!("expected a released dot");
         };
         assert_eq!(*pos, Point::from((50., 60.)));
 
         // Unknown slots are ignored.
-        tp.motion(slot(7), Point::from((1., 1.)), 3);
+        assert!(!tp.motion(slot(7), Point::from((1., 1.)), 3, ShowTouchPoints::All));
     }
 
     #[test]
     fn appear_animation_settles() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        tp.down(slot(1), Point::from((10., 10.)), 3);
-        assert!(tp.are_animations_ongoing());
+        assert!(tp.down(slot(1), Point::from((10., 10.)), 3, ShowTouchPoints::All));
+        assert!(tp.are_animations_ongoing(ShowTouchPoints::All));
 
         clock.set_unadjusted(Duration::from_millis(500));
-        assert!(!tp.are_animations_ongoing(), "appear finished");
+        assert!(
+            !tp.are_animations_ongoing(ShowTouchPoints::All),
+            "appear finished"
+        );
 
         // The dot stays while the finger is down.
         tp.advance_animations();
@@ -381,11 +448,11 @@ mod tests {
     fn cancel_fades_everything() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        tp.down(slot(1), Point::from((0., 0.)), 3);
-        tp.down(slot(2), Point::from((10., 10.)), 3);
+        assert!(tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::All));
+        assert!(tp.down(slot(2), Point::from((10., 10.)), 3, ShowTouchPoints::All));
 
         clock.set_unadjusted(Duration::from_millis(100));
-        tp.cancel();
+        assert!(tp.cancel(ShowTouchPoints::All));
         assert_eq!(tp.dots.len(), 2);
 
         clock.set_unadjusted(Duration::from_millis(1000));
@@ -398,19 +465,29 @@ mod tests {
         let (mut clock, mut tp) = touch_points_at(0);
 
         // Two fingers down: below the gesture threshold, no dots render.
-        tp.down(slot(1), Point::from((0., 0.)), 3);
-        tp.down(slot(2), Point::from((10., 10.)), 3);
+        assert!(!tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::Gestures));
+        assert!(!tp.down(
+            slot(2),
+            Point::from((10., 10.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
         clock.set_unadjusted(Duration::from_millis(500));
         assert!(tp.renderable_dots(ShowTouchPoints::Gestures).is_empty());
 
         // Third finger joins: now all three render, including the two early
         // ones that started below the threshold.
-        tp.down(slot(3), Point::from((20., 20.)), 3);
+        assert!(tp.down(
+            slot(3),
+            Point::from((20., 20.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
         assert_eq!(tp.renderable_dots(ShowTouchPoints::Gestures).len(), 3);
 
         // All mode shows everything, even a single finger.
         let (mut clock, mut tp2) = touch_points_at(0);
-        tp2.down(slot(1), Point::from((0., 0.)), 3);
+        assert!(tp2.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::All));
         clock.set_unadjusted(Duration::from_millis(500));
         assert_eq!(tp2.renderable_dots(ShowTouchPoints::All).len(), 1);
 
@@ -422,32 +499,128 @@ mod tests {
     fn unqualified_dot_does_not_appear_at_lift() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        // One finger touches and moves: never enough for a gesture.
-        tp.down(slot(1), Point::from((0., 0.)), 3);
-        tp.motion(slot(1), Point::from((50., 60.)), 3);
+        // One finger touches and moves: never enough for a gesture. Gestures
+        // mode must neither render it nor keep animation/redraw work alive.
+        assert!(!tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::Gestures));
+        assert!(!tp.are_animations_ongoing(ShowTouchPoints::Gestures));
+        assert!(!tp.motion(
+            slot(1),
+            Point::from((50., 60.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert!(!tp.are_animations_ongoing(ShowTouchPoints::Gestures));
         assert!(tp.renderable_dots(ShowTouchPoints::Gestures).is_empty());
 
         // Regression: lifting an invisible dot must not flash it on screen
         // just to fade out.
         clock.set_unadjusted(Duration::from_millis(500));
-        tp.up(slot(1));
+        assert!(!tp.up(slot(1), ShowTouchPoints::Gestures));
+        assert!(tp.is_empty());
+        assert!(!tp.are_animations_ongoing(ShowTouchPoints::Gestures));
         assert!(tp.renderable_dots(ShowTouchPoints::Gestures).is_empty());
+    }
+
+    #[test]
+    fn unqualified_cancel_drops_without_redraw() {
+        let (_clock, mut tp) = touch_points_at(0);
+
+        assert!(!tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::Gestures));
+        assert!(!tp.cancel(ShowTouchPoints::Gestures));
+        assert!(tp.is_empty());
+    }
+
+    #[test]
+    fn late_qualification_keeps_latest_positions_and_redraws() {
+        let (_clock, mut tp) = touch_points_at(0);
+
+        assert!(!tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::Gestures));
+        assert!(!tp.motion(
+            slot(1),
+            Point::from((25., 35.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert!(!tp.down(
+            slot(2),
+            Point::from((10., 10.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert!(tp.down(
+            slot(3),
+            Point::from((20., 20.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+
+        let dots = tp.renderable_dots(ShowTouchPoints::Gestures);
+        assert_eq!(dots.len(), 3);
+        assert!(dots.iter().any(|(pos, _)| *pos == Point::from((25., 35.))));
+        assert!(tp.are_animations_ongoing(ShowTouchPoints::Gestures));
+
+        // Qualified dots redraw on movement, but identical positions do not.
+        assert!(tp.motion(
+            slot(1),
+            Point::from((30., 40.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert!(!tp.motion(
+            slot(1),
+            Point::from((30., 40.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert_eq!(tp.renderable_dots(ShowTouchPoints::Gestures).len(), 3);
+
+        // All mode keeps the single-finger feedback and its redraw triggers.
+        let (_clock, mut all) = touch_points_at(0);
+        assert!(all.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::All));
+        assert!(all.are_animations_ongoing(ShowTouchPoints::All));
+        assert!(all.motion(slot(1), Point::from((5., 5.)), 3, ShowTouchPoints::All));
+        assert!(all.up(slot(1), ShowTouchPoints::All));
+        assert_eq!(all.renderable_dots(ShowTouchPoints::All).len(), 1);
+    }
+
+    #[test]
+    fn reused_slot_erases_visible_fade_even_below_threshold() {
+        let (_, mut tp) = touch_points_at(0);
+        let mode = ShowTouchPoints::Gestures;
+        let pos = Point::from((50., 90.));
+        assert!(tp.down(slot(1), pos, 1, mode));
+        assert!(tp.up(slot(1), mode));
+        assert_eq!(tp.renderable_dots(mode).len(), 1);
+        assert!(tp.down(slot(1), pos, 3, mode));
+        assert!(tp.renderable_dots(mode).is_empty());
+        assert!(!tp.are_animations_ongoing(mode));
+        assert!(!tp.up(slot(1), mode));
     }
 
     #[test]
     fn released_dots_finish_fading_in_gestures_mode() {
         let (mut clock, mut tp) = touch_points_at(0);
 
-        tp.down(slot(1), Point::from((0., 0.)), 3);
-        tp.down(slot(2), Point::from((10., 10.)), 3);
-        tp.down(slot(3), Point::from((20., 20.)), 3);
+        assert!(!tp.down(slot(1), Point::from((0., 0.)), 3, ShowTouchPoints::Gestures));
+        assert!(!tp.down(
+            slot(2),
+            Point::from((10., 10.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
+        assert!(tp.down(
+            slot(3),
+            Point::from((20., 20.)),
+            3,
+            ShowTouchPoints::Gestures
+        ));
         clock.set_unadjusted(Duration::from_millis(500));
 
         // Two lift: the lifted dots were on screen during the gesture, so
         // they keep rendering while they fade out. The finger still down was
         // part of the gesture too, so it stays visible until it lifts.
-        tp.up(slot(1));
-        tp.up(slot(2));
+        assert!(tp.up(slot(1), ShowTouchPoints::Gestures));
+        assert!(tp.up(slot(2), ShowTouchPoints::Gestures));
         let visible = tp.renderable_dots(ShowTouchPoints::Gestures);
         assert_eq!(
             visible.len(),
@@ -456,7 +629,7 @@ mod tests {
         );
 
         clock.set_unadjusted(Duration::from_millis(2000));
-        tp.up(slot(3));
+        assert!(tp.up(slot(3), ShowTouchPoints::Gestures));
 
         // Past every fade duration: all three dots are gone.
         clock.set_unadjusted(Duration::from_millis(3000));

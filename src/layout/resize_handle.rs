@@ -53,10 +53,7 @@ impl ResizeHandle {
     /// `top_inset` is the distance from the tile's top edge to the window content (the
     /// border plus any compositor-drawn titlebar). The top grips start below it so they
     /// never cover titlebar buttons, which live in the same corners.
-    fn centers(
-        size: Size<f64, Logical>,
-        top_inset: f64,
-    ) -> [(Self, Point<f64, Logical>); 4] {
+    fn centers(size: Size<f64, Logical>, top_inset: f64) -> [(Self, Point<f64, Logical>); 4] {
         let x_inset = GRIP_INSET + GRIP_SIZE / 2.;
         let top_y = top_inset + GRIP_INSET + GRIP_SIZE / 2.;
         let bottom_y = size.h - GRIP_INSET - GRIP_SIZE / 2.;
@@ -76,15 +73,12 @@ impl ResizeHandle {
         size: Size<f64, Logical>,
         top_inset: f64,
     ) -> [(Self, Rectangle<f64, Logical>); 4] {
-        Self::centers(size, top_inset).map(|(handle, center)| (handle, rect_around(center, GRIP_SIZE)))
+        Self::centers(size, top_inset)
+            .map(|(handle, center)| (handle, rect_around(center, GRIP_SIZE)))
     }
 
     /// Touch hit rectangle for one grip in tile-local coordinates.
-    pub fn hit_rect(
-        self,
-        size: Size<f64, Logical>,
-        top_inset: f64,
-    ) -> Rectangle<f64, Logical> {
+    pub fn hit_rect(self, size: Size<f64, Logical>, top_inset: f64) -> Rectangle<f64, Logical> {
         let center = Self::centers(size, top_inset)
             .into_iter()
             .find(|(handle, _)| *handle == self)
@@ -94,11 +88,7 @@ impl ResizeHandle {
     }
 
     /// The grip whose touch area contains `pos`, if any.
-    pub fn hit(
-        size: Size<f64, Logical>,
-        top_inset: f64,
-        pos: Point<f64, Logical>,
-    ) -> Option<Self> {
+    pub fn hit(size: Size<f64, Logical>, top_inset: f64, pos: Point<f64, Logical>) -> Option<Self> {
         Self::centers(size, top_inset)
             .into_iter()
             .find(|(_, center)| {

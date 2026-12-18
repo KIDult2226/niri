@@ -446,6 +446,16 @@ impl Client {
     /// Creates a subsurface of `parent` with a buffer attached and committed, like winewayland does
     /// for Vulkan swapchain presentation. Returns the subsurface's wl_surface.
     pub fn create_committed_subsurface(&mut self, parent: &WlSurface) -> WlSurface {
+        self.create_positioned_subsurface(parent, 0, 0)
+    }
+
+    /// Creates a committed subsurface of `parent` at a parent-surface-relative position.
+    pub fn create_positioned_subsurface(
+        &mut self,
+        parent: &WlSurface,
+        x: i32,
+        y: i32,
+    ) -> WlSurface {
         let compositor = self.state.compositor.as_ref().unwrap();
         let subcompositor = self
             .state
@@ -455,7 +465,8 @@ impl Client {
         let spbm = self.state.spbm.as_ref().unwrap();
 
         let surface = compositor.create_surface(&self.qh, ());
-        let _subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
+        let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
+        subsurface.set_position(x, y);
         let buffer = spbm.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &self.qh, ());
         surface.attach(Some(&buffer), 0, 0);
         surface.commit();
@@ -1759,6 +1770,13 @@ impl Client {
             done: false,
         });
         state.popups.last_mut().unwrap()
+    }
+
+    pub fn create_grabbed_popup(&mut self, parent: &WlSurface, serial: u32) -> &mut Popup {
+        let seat = self.state.seat.clone().expect("seat not bound");
+        let popup = self.create_popup(parent);
+        popup.popup.grab(&seat, serial);
+        popup
     }
 }
 

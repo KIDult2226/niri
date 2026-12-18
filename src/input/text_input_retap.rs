@@ -32,8 +32,10 @@ enum Source {
 #[derive(Debug)]
 struct Candidate {
     source: Source,
-    /// Root surface that held text-input edit focus when the gesture started.
+    /// Root surface that held focus when the gesture started.
     root: WlSurface,
+    /// Whether `root` already held text-input edit focus at gesture start.
+    editor_focused: bool,
     start_time: Duration,
     start_position: Point<f64, Logical>,
     last_position: Point<f64, Logical>,
@@ -41,10 +43,17 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn new(source: Source, root: WlSurface, position: Point<f64, Logical>, time: Duration) -> Self {
+    fn new(
+        source: Source,
+        root: WlSurface,
+        editor_focused: bool,
+        position: Point<f64, Logical>,
+        time: Duration,
+    ) -> Self {
         Self {
             source,
             root,
+            editor_focused,
             start_time: time,
             start_position: position,
             last_position: position,
@@ -68,17 +77,18 @@ impl Candidate {
         }
         Some(RetapTap {
             root: self.root,
+            editor_focused: self.editor_focused,
             position: self.last_position,
         })
     }
 }
 
-/// A completed short tap/click on the surface tree that had edit focus.
-///
-/// Still has to be validated against the live compositor state before publishing the event.
+/// A completed short tap/click on a tracked surface tree (the focused editor, or the focused
+/// window before text-input activation so the activation click can seed a missing-caret anchor).
 #[derive(Debug)]
 pub struct RetapTap {
     pub root: WlSurface,
+    pub editor_focused: bool,
     pub position: Point<f64, Logical>,
 }
 
@@ -93,11 +103,12 @@ pub struct TextInputRetap {
 
 impl TextInputRetap {
     /// Notes a touch contact. `root` is `Some` only for the first finger and only when the
-    /// compositor has not taken the stream and the contact targets the focused editor.
+    /// compositor has not taken the stream and the contact targets the focused editor/window.
     pub fn touch_down(
         &mut self,
         slot: TouchSlot,
         root: Option<WlSurface>,
+        editor_focused: bool,
         position: Point<f64, Logical>,
         time: Duration,
     ) {
@@ -113,7 +124,8 @@ impl TextInputRetap {
         }
 
         self.multi_touch = false;
-        self.candidate = root.map(|root| Candidate::new(Source::Touch(slot), root, position, time));
+        self.candidate = root
+            .map(|root| Candidate::new(Source::Touch(slot), root, editor_focused, position, time));
     }
 
     /// Tracks finger movement so a swipe or drag is not mistaken for a tap.
@@ -151,6 +163,7 @@ impl TextInputRetap {
     pub fn pointer_down(
         &mut self,
         root: Option<WlSurface>,
+        editor_focused: bool,
         position: Point<f64, Logical>,
         time: Duration,
     ) {
@@ -159,7 +172,8 @@ impl TextInputRetap {
             return;
         }
         self.multi_touch = false;
-        self.candidate = root.map(|root| Candidate::new(Source::Pointer, root, position, time));
+        self.candidate =
+            root.map(|root| Candidate::new(Source::Pointer, root, editor_focused, position, time));
     }
 
     /// Tracks pointer movement while the primary button is held.

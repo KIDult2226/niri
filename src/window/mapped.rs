@@ -194,11 +194,20 @@ pub struct Mapped {
     /// We have to track this ourselves due to windowed fullscreen.
     is_pending_maximized: bool,
 
+    /// Whether the committed Maximized state represents a full-width tiled column.
+    column_maximized: bool,
+
+    /// Whether the pending Maximized state represents a full-width tiled column.
+    is_pending_column_maximized: bool,
+
     /// Pending maximized updates.
     ///
     /// These have been "sent" to the window in form of configures, but the window hadn't committed
     /// in response yet.
     uncommitted_maximized: Vec<(Serial, bool)>,
+
+    /// Pending column-maximize style updates.
+    uncommitted_column_maximized: Vec<(Serial, bool)>,
 
     /// Most recent monotonic time when the window had the focus.
     focus_timestamp: Option<Duration>,
@@ -299,7 +308,13 @@ enum Suspend {
 }
 
 impl Mapped {
-    pub fn new(window: Window, rules: ResolvedWindowRules, hook: HookId, config: &Config) -> Self {
+    pub fn new(
+        window: Window,
+        rules: ResolvedWindowRules,
+        hook: HookId,
+        config: &Config,
+        initial_column_maximized: bool,
+    ) -> Self {
         let surface = window.wl_surface().expect("no X11 support");
         let credentials = get_credentials_for_surface(&surface);
         let mut rv = Self {
@@ -334,13 +349,16 @@ impl Mapped {
             uncommitted_windowed_fullscreen: Vec::new(),
             is_maximized: false,
             is_pending_maximized: false,
+            column_maximized: initial_column_maximized,
+            is_pending_column_maximized: initial_column_maximized,
             uncommitted_maximized: Vec::new(),
+            uncommitted_column_maximized: Vec::new(),
             focus_timestamp: None,
             suspend: Suspend::default(),
         };
 
-        rv.is_maximized = rv.sizing_mode().is_maximized();
-        rv.is_pending_maximized = rv.pending_sizing_mode().is_maximized();
+        rv.is_maximized = rv.sizing_mode().is_maximized_state();
+        rv.is_pending_maximized = rv.pending_sizing_mode().is_maximized_state();
 
         rv
     }
@@ -904,8 +922,11 @@ impl LayoutElement for Mapped {
             }
         }
 
-        self.is_pending_maximized = mode == SizingMode::Maximized;
-        if self.is_maximized != self.is_pending_maximized {
+        self.is_pending_maximized = mode.is_maximized_state();
+        self.is_pending_column_maximized = mode.is_column_maximized();
+        if self.is_maximized != self.is_pending_maximized
+            || self.column_maximized != self.is_pending_column_maximized
+        {
             // Make sure we receive a commit to update self.is_maximized later on.
             self.needs_configure = true;
         }
@@ -917,7 +938,7 @@ impl LayoutElement for Mapped {
             if mode.is_fullscreen() || self.is_pending_windowed_fullscreen {
                 state.states.set(xdg_toplevel::State::Fullscreen);
                 state.states.unset(xdg_toplevel::State::Maximized);
-            } else if mode.is_maximized() {
+            } else if mode.is_maximized_state() {
                 state.states.unset(xdg_toplevel::State::Fullscreen);
                 state.states.set(xdg_toplevel::State::Maximized);
             } else {
@@ -950,7 +971,10 @@ impl LayoutElement for Mapped {
         self.transaction_for_next_configure = None;
 
         self.is_pending_maximized = false;
-        if self.is_maximized != self.is_pending_maximized {
+        self.is_pending_column_maximized = false;
+        if self.is_maximized != self.is_pending_maximized
+            || self.column_maximized != self.is_pending_column_maximized
+        {
             // Make sure we receive a commit to update self.is_maximized later on.
             self.needs_configure = true;
         }
@@ -1317,6 +1341,16 @@ impl LayoutElement for Mapped {
                 self.uncommitted_maximized
                     .push((serial, self.is_pending_maximized));
             }
+
+            let last_sent_column_maximized = self
+                .uncommitted_column_maximized
+                .last()
+                .map(|(_, value)| *value)
+                .unwrap_or(self.column_maximized);
+            if last_sent_column_maximized != self.is_pending_column_maximized {
+                self.uncommitted_column_maximized
+                    .push((serial, self.is_pending_column_maximized));
+            }
         } else {
             self.interactive_resize = match self.interactive_resize.take() {
                 // We probably started and stopped resizing in the same loop cycle without anything
@@ -1333,7 +1367,11 @@ impl LayoutElement for Mapped {
     fn sizing_mode(&self) -> SizingMode {
         if self.is_windowed_fullscreen {
             return if self.is_maximized {
-                SizingMode::Maximized
+                if self.column_maximized {
+                    SizingMode::MaximizedColumn
+                } else {
+                    SizingMode::Maximized
+                }
             } else {
                 SizingMode::Normal
             };
@@ -1350,7 +1388,11 @@ impl LayoutElement for Mapped {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
                 SizingMode::Fullscreen
             } else if state.states.contains(xdg_toplevel::State::Maximized) {
-                SizingMode::Maximized
+                if self.column_maximized {
+                    SizingMode::MaximizedColumn
+                } else {
+                    SizingMode::Maximized
+                }
             } else {
                 SizingMode::Normal
             }
@@ -1360,7 +1402,11 @@ impl LayoutElement for Mapped {
     fn pending_sizing_mode(&self) -> SizingMode {
         if self.is_pending_windowed_fullscreen {
             return if self.is_pending_maximized {
-                SizingMode::Maximized
+                if self.is_pending_column_maximized {
+                    SizingMode::MaximizedColumn
+                } else {
+                    SizingMode::Maximized
+                }
             } else {
                 SizingMode::Normal
             };
@@ -1370,7 +1416,11 @@ impl LayoutElement for Mapped {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
                 SizingMode::Fullscreen
             } else if state.states.contains(xdg_toplevel::State::Maximized) {
-                SizingMode::Maximized
+                if self.is_pending_column_maximized {
+                    SizingMode::MaximizedColumn
+                } else {
+                    SizingMode::Maximized
+                }
             } else {
                 SizingMode::Normal
             }
@@ -1450,7 +1500,7 @@ impl LayoutElement for Mapped {
             //
             // Pending windowed fullscreen is good (means not real fullscreen), unless it's also
             // pending maximized (means maximized windowed fullscreen, so maximized size, bad).
-            if maximized
+            if (maximized && !self.is_pending_column_maximized)
                 || (fullscreen
                     && (!self.is_pending_windowed_fullscreen || self.is_pending_maximized))
             {
@@ -1590,5 +1640,15 @@ impl LayoutElement for Mapped {
                 true
             }
         });
+
+        self.uncommitted_column_maximized
+            .retain_mut(|(serial, value)| {
+                if commit_serial.is_no_older_than(serial) {
+                    self.column_maximized = *value;
+                    false
+                } else {
+                    true
+                }
+            });
     }
 }

@@ -70,6 +70,12 @@ impl BacklightController {
             return;
         };
 
+        // Some panels switch transfer functions without changing the backlight.
+        // A redundant sysfs write can require privileges and retrigger hardware.
+        if read_brightness(path).is_ok_and(|current| current == value) {
+            return;
+        }
+
         if let Err(err) = fs::write(path, value.to_string()) {
             warn!("error restoring backlight brightness after HDR: {err}");
         }
@@ -193,6 +199,28 @@ mod tests {
         fs::write(&brightness, "2500").unwrap();
         controller.exit_hdr();
         assert_eq!(read(&brightness), "1234");
+    }
+
+    #[test]
+    fn unchanged_brightness_is_not_rewritten() {
+        let tmp = TempDir::new();
+        let drm = tmp.path().join("class/drm");
+        let backlight = tmp.path().join("class/backlight");
+        let brightness = backlight.join("panel/brightness");
+        write(&brightness, "455\n");
+        write(&backlight.join("panel/max_brightness"), "4095\n");
+        let mut controller = BacklightController::discover(&drm, &backlight, "DSI-1");
+
+        controller.enter_hdr();
+        controller.exit_hdr();
+        assert_eq!(fs::read_to_string(&brightness).unwrap(), "455\n");
+
+        // The snapshot was consumed even though no write was necessary.
+        write(&brightness, "470\n");
+        controller.enter_hdr();
+        write(&brightness, "800");
+        controller.exit_hdr();
+        assert_eq!(read(&brightness), "470");
     }
 
     #[test]

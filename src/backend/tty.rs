@@ -26,7 +26,8 @@ use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneE
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     Colorspace, ConnectorColorState, CtaCoordinate, DrmDevice, DrmDeviceFd, DrmEvent,
-    DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, Eotf, HdrOutputMetadata, NodeType, VrrSupport,
+    DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, Eotf, HdrOutputMetadata, NodeType,
+    VrrSupport,
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
@@ -73,7 +74,7 @@ use super::backlight::BacklightController;
 use super::{IpcOutputMap, OutputHdrCaps, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::niri::{Niri, RedrawState, State};
+use crate::niri::{FrameSlot, Niri, RedrawState, State};
 use crate::render_helpers::blend::{
     self, resample_gamma_ramp, set_frame_blend, DEFAULT_REFERENCE_LUMINANCE,
 };
@@ -186,7 +187,10 @@ const HDR_COLOR_FORMATS: [Fourcc; 5] = [
 
 /// Explicit high-depth formats to render-test, followed by the regular scanout list.
 /// The upstream list also contains AB30, so explicitly forcing 8-bit must bypass it.
-fn scanout_formats(mode: TenBitMode, eight_bit_only: bool) -> (&'static [Fourcc], &'static [Fourcc]) {
+fn scanout_formats(
+    mode: TenBitMode,
+    eight_bit_only: bool,
+) -> (&'static [Fourcc], &'static [Fourcc]) {
     if eight_bit_only {
         return (&[], &SUPPORTED_COLOR_FORMATS);
     }
@@ -568,6 +572,7 @@ struct Surface {
     failed_color_state: Option<ConnectorColorState>,
     /// Refresh the cached IPC color fields on the first presented frame after staging.
     ipc_color_pending: bool,
+    render_ahead: bool,
     /// Whether the user was already warned that `hdr` is configured but this output scans out
     /// 8-bit, so HDR stays off until the compositor is recreated.
     hdr_8bit_warned: bool,
@@ -1826,33 +1831,33 @@ impl Tty {
         let mut remaining = formats().skip_while(|&f| f != selected).skip(1);
         while probes.contains(&compositor.format()) {
             let format = compositor.format();
-            let render_ok = match self.gpu_manager.renderer(
-                &self.primary_render_node,
-                &render_node,
-                format,
-            ) {
-                Ok(mut renderer) => {
-                    let no_elements: [SolidColorRenderElement; 0] = [];
-                    match compositor.render_frame(
-                        &mut renderer,
-                        &no_elements,
-                        [0.; 4],
-                        FrameFlags::empty(),
-                    ) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            warn!(?format, "scanout format is not renderable: {err:?}");
-                            false
+            let render_ok =
+                match self
+                    .gpu_manager
+                    .renderer(&self.primary_render_node, &render_node, format)
+                {
+                    Ok(mut renderer) => {
+                        let no_elements: [SolidColorRenderElement; 0] = [];
+                        match compositor.render_frame(
+                            &mut renderer,
+                            &no_elements,
+                            [0.; 4],
+                            FrameFlags::empty(),
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                warn!(?format, "scanout format is not renderable: {err:?}");
+                                false
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    warn!(?format, "could not probe scanout renderability: {err:?}");
-                    // Preserve the multi-GPU HDR path's 10-bit best effort, but never
-                    // risk FP16 or opt-in SDR if we couldn't construct a renderer.
-                    ten_bit == TenBitMode::Hdr && format != Fourcc::Abgr16161616f
-                }
-            };
+                    Err(err) => {
+                        warn!(?format, "could not probe scanout renderability: {err:?}");
+                        // Preserve the multi-GPU HDR path's 10-bit best effort, but never
+                        // risk FP16 or opt-in SDR if we couldn't construct a renderer.
+                        ten_bit == TenBitMode::Hdr && format != Fourcc::Abgr16161616f
+                    }
+                };
             if render_ok {
                 break;
             }
@@ -1965,6 +1970,7 @@ impl Tty {
             max_bpc_range,
             failed_color_state: None,
             ipc_color_pending: true,
+            render_ahead: std::env::var_os("NIRI_RENDER_AHEAD").is_some_and(|v| v == "1"),
             hdr_8bit_warned: false,
             last_blend: None,
             compositor,
@@ -2166,8 +2172,17 @@ impl Tty {
             return;
         }
 
-        let redraw_needed = match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
-            RedrawState::WaitingForVBlank { redraw_needed } => redraw_needed,
+        let submitted = surface.compositor.frame_submitted();
+        // A late flip after clear() no longer owns a pending buffer. Leave any new
+        // redraw or timer alone.
+        if matches!(submitted, Ok(None)) {
+            return;
+        }
+        let (mut redraw_needed, slot) = match mem::take(&mut output_state.redraw_state) {
+            RedrawState::WaitingForVBlank {
+                redraw_needed,
+                slot,
+            } => (redraw_needed, slot),
             state @ (RedrawState::Idle
             | RedrawState::Queued
             | RedrawState::WaitingForEstimatedVBlank(_)
@@ -2189,20 +2204,21 @@ impl Tty {
                     niri.event_loop.remove(token);
                 }
 
-                true
+                (true, FrameSlot::Closed)
             }
         };
 
-        // Mark the last frame as submitted.
-        match surface.compositor.frame_submitted() {
+        match submitted {
             Ok(Some((mut feedback, target_presentation_time))) => {
+                output_state.redraw_state = slot.after_flip(time, refresh_interval);
                 // TEST_ONLY is not a transition. Publish what actually reached scanout,
                 // without polling DRM or locking the IPC map on ordinary frames.
                 if mem::take(&mut surface.ipc_color_pending) {
+                    let color = surface.compositor.current_color_state();
+                    output_state.hdr_scanout_active = color.hdr_metadata.is_some();
                     if let Some(info) = device.known_crtcs.get(&crtc) {
                         let mut outputs = self.ipc_outputs.lock().unwrap();
                         if let Some(ipc) = outputs.get_mut(&info.id) {
-                            let color = surface.compositor.current_color_state();
                             niri.ipc_outputs_changed |= update_ipc_color(ipc, color);
                         }
                     }
@@ -2239,9 +2255,13 @@ impl Tty {
                     );
                 }
             }
-            Ok(None) => (),
+            Ok(None) => unreachable!(),
             Err(err) => {
                 warn!("error marking frame as submitted: {err}");
+                // The queued flip failed after the first one succeeded; neither slot
+                // remains pending. Force a fresh buffer rather than wait for a VBlank.
+                surface.compositor.reset_buffer_ages();
+                redraw_needed = true;
             }
         }
 
@@ -2301,6 +2321,10 @@ impl Tty {
 
         let mut rv = RenderResult::Skipped;
 
+        let ahead = matches!(
+            niri.output_state[output].redraw_state,
+            RedrawState::WaitingForVBlank { .. }
+        );
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
         let Some(device) = self.devices.get_mut(&tty_state.node) else {
             error!("missing output device");
@@ -2324,20 +2348,45 @@ impl Tty {
             return rv;
         }
 
+        let was_hdr = matches!(surface.last_blend, Some(Some(_)));
+        if ahead && (was_hdr || surface.ipc_color_pending || surface.pending_gamma_change.is_some())
+        {
+            return RenderResult::Skipped;
+        }
+
+        let mut renderer = match self.gpu_manager.renderer(
+            &self.primary_render_node,
+            &device.render_node.unwrap_or(self.primary_render_node),
+            surface.compositor.format(),
+        ) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                warn!("error creating renderer for primary GPU: {err:?}");
+                return rv;
+            }
+        };
+
+        // Render the elements.
+        let ctx = RenderCtx {
+            renderer: &mut renderer,
+            target: RenderTarget::Output,
+            xray: None,
+        };
+        let mut elements = niri.render_to_vec(ctx, output, true);
+
         // Reconcile the output's blend space and HDR signalling with the config and content.
         //
         // With hdr mode="on", the connector stays in HDR (BT.2020 + PQ) and the desktop is
-        // composited into that blend space. In auto mode, HDR engages only while a fullscreen
-        // surface carries an HDR image description (passthrough), so the output is SDR
-        // otherwise.
+        // composited into that blend space. Auto accepts fullscreen HDR and, only
+        // with explicit opt-in, focused visible PQ windows in this frame.
         //
         // The connector state is only *staged* here; smithay applies it inside its own commit
         // as a single atomic modeset together with mode, CRTC and plane state (committing
         // connector color properties standalone hangs some drivers, notably nvidia).
-        let (blend_hdr, hdr_content, reference_luminance) = {
+        let (blend_hdr, composite, reference_luminance) = {
             let config = self.config.borrow();
             let output_config = config.outputs.find(&surface.name);
-            let hdr_config = output_config.and_then(|o| o.hdr.clone());
+            let hdr_config = output_config.and_then(|o| Niri::effective_hdr(o, &surface.name));
             // HDR is gated on the scanout format and not just on the connector: an 8-bit
             // framebuffer cannot hold PQ without banding, and the compositor's format is fixed
             // for its lifetime, so enabling `hdr` at runtime does not renegotiate it.
@@ -2371,7 +2420,15 @@ impl Tty {
             let hdr_desc = hdr_allowed
                 .then(|| niri.output_hdr_image_description(output))
                 .flatten();
-            let want_hdr = hdr_allowed && (always_on || hdr_desc.is_some());
+            let windowed = !always_on
+                && hdr_allowed
+                && hdr_desc.is_none()
+                && hdr_config.as_ref().is_some_and(|h| h.windowed)
+                && format_carries_hdr(surface.compositor.format())
+                && max_bpc.is_none_or(|bpc| bpc >= 10)
+                && niri.windowed_hdr_visible(output, &elements)
+                && shaders::Shaders::get(&mut renderer).texture_hdr.is_some();
+            let want_hdr = hdr_allowed && (always_on || hdr_desc.is_some() || windowed);
 
             let desired = if want_hdr {
                 // Without fullscreen HDR content, the metadata comes from the sink's EDID.
@@ -2402,9 +2459,12 @@ impl Tty {
                 }
             };
 
-            let was_hdr = matches!(surface.last_blend, Some(Some(_)));
             let staging = surface.compositor.pending_color_state() != desired
                 && surface.failed_color_state != Some(desired);
+            // Gamma and connector transitions belong to their own atomic flip.
+            if ahead && (staging || want_hdr) {
+                return RenderResult::Skipped;
+            }
 
             // Entering HDR: clear the SDR GAMMA_LUT *before* staging the color state.
             // `use_color_state` validates with a TEST_ONLY commit built from the current CRTC
@@ -2487,7 +2547,10 @@ impl Tty {
                 }
             }
 
-            (blend_hdr, hdr_desc.is_some(), reference_luminance)
+            // Mixed HDR frames need composition. On SDR, each surface needing a
+            // color transform vetoes its own scanout, not that of other windows.
+            let composite = blend_hdr && hdr_desc.is_none();
+            (blend_hdr, composite, reference_luminance)
         };
 
         // A blend-space change alters what every shader outputs without any element damage,
@@ -2497,26 +2560,6 @@ impl Tty {
             surface.last_blend = Some(blend);
             surface.compositor.reset_buffers();
         }
-
-        let mut renderer = match self.gpu_manager.renderer(
-            &self.primary_render_node,
-            &device.render_node.unwrap_or(self.primary_render_node),
-            surface.compositor.format(),
-        ) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                warn!("error creating renderer for primary GPU: {err:?}");
-                return rv;
-            }
-        };
-
-        // Render the elements.
-        let ctx = RenderCtx {
-            renderer: &mut renderer,
-            target: RenderTarget::Output,
-            xray: None,
-        };
-        let mut elements = niri.render_to_vec(ctx, output, true);
 
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
@@ -2556,13 +2599,13 @@ impl Tty {
             if blend_hdr {
                 // The cursor plane is filled without going through GLES, so its content would
                 // bypass the blend transform; render the cursor on the primary plane instead.
-                flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
-                flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-                if !hdr_content {
-                    // SDR content must go through the blend shader.
-                    flags.remove(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT);
-                    flags.remove(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY);
-                }
+                flags.remove(
+                    FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+                        | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
+                );
+            }
+            if composite {
+                flags.remove(primary_scanout_flag);
             }
 
             flags
@@ -2610,13 +2653,30 @@ impl Tty {
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
                             let output_state = niri.output_state.get_mut(output).unwrap();
+                            let slot = if ahead {
+                                FrameSlot::Queued
+                            } else if surface.render_ahead
+                                && !blend_hdr
+                                && !surface.ipc_color_pending
+                                && !output_state.frame_clock.vrr()
+                            {
+                                output_state.frame_clock.refresh_interval().map_or(
+                                    FrameSlot::Closed,
+                                    |dt| FrameSlot::Available {
+                                        earliest: target_presentation_time + dt,
+                                    },
+                                )
+                            } else {
+                                FrameSlot::Closed
+                            };
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
+                                slot,
                             };
                             match mem::replace(&mut output_state.redraw_state, new_state) {
                                 RedrawState::Idle => unreachable!(),
                                 RedrawState::Queued => (),
-                                RedrawState::WaitingForVBlank { .. } => unreachable!(),
+                                RedrawState::WaitingForVBlank { .. } => debug_assert!(ahead),
                                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                                     niri.event_loop.remove(token);
@@ -4642,9 +4702,15 @@ mod tests {
         assert_eq!((output.hdr_active, output.max_bpc), (Some(true), Some(10)));
         color.hdr_metadata = Some(HdrOutputMetadata::pq_bt2020(1200, 1, 1200, 600));
         assert!(!update_ipc_color(&mut output, color));
-        assert!(update_ipc_color(&mut output, ConnectorColorState::default()));
+        assert!(update_ipc_color(
+            &mut output,
+            ConnectorColorState::default()
+        ));
         assert_eq!((output.hdr_active, output.max_bpc), (Some(false), Some(10)));
-        assert!(!update_ipc_color(&mut output, ConnectorColorState::default()));
+        assert!(!update_ipc_color(
+            &mut output,
+            ConnectorColorState::default()
+        ));
     }
 
     #[test]

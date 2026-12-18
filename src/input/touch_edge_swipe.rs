@@ -12,6 +12,7 @@
 //! Shell-owned hot zones (a hidden dock's peek strip) are excluded before any of this: touches
 //! that start inside one belong to the surface under the finger.
 
+use niri_config::Action;
 use smithay::backend::input::TouchSlot;
 use smithay::input::touch::{
     DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, OrientationEvent, ShapeEvent,
@@ -97,6 +98,150 @@ impl SwipeZone {
     }
 }
 
+/// Effective single-finger edge/corner gestures configured for an explicit
+/// `touchscreen-edge-zone-width`.
+///
+/// Unbound actions do not reserve space. The bottom edge is effective when bound or
+/// when continuous Overview is active with no bottom binding / `toggle-overview`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectiveEdgeZones {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+    pub bottom_continuous: bool,
+}
+
+impl EffectiveEdgeZones {
+    pub fn from_gestures(gestures: &niri_config::Gestures) -> Self {
+        let edge = &gestures.touchscreen_edge_swipe;
+        let corner = &gestures.touchscreen_corner_swipe;
+        let bottom_continuous =
+            edge.continuous_overview && matches!(edge.bottom, None | Some(Action::ToggleOverview));
+        Self {
+            top: edge.top.is_some(),
+            bottom: edge.bottom.is_some() || bottom_continuous,
+            left: edge.left.is_some(),
+            right: edge.right.is_some(),
+            top_left: corner.top_left.is_some(),
+            top_right: corner.top_right.is_some(),
+            bottom_left: corner.bottom_left.is_some(),
+            bottom_right: corner.bottom_right.is_some(),
+            bottom_continuous,
+        }
+    }
+}
+
+/// Classification result for the explicit-width exclusive hot zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusiveEdgeHit {
+    pub zone: SwipeZone,
+    pub continuous: bool,
+}
+
+/// Classify a first-finger touch-down for the explicit-width reserved edge zone.
+///
+/// Distances are measured from the output geometry in logical pixels. The boundary
+/// is inclusive. A bound corner wins inside its corner square; otherwise the nearest
+/// effective adjacent edge is used (ties prefer Top, Bottom, Left, Right in that order).
+/// A stroke that starts outside the configured width is never claimed by the legacy
+/// 48px zone.
+pub fn classify_exclusive(
+    pos: Point<f64, Logical>,
+    geom: Rectangle<f64, Logical>,
+    width: f64,
+    effective: EffectiveEdgeZones,
+) -> Option<ExclusiveEdgeHit> {
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+
+    let dist_left = pos.x - geom.loc.x;
+    let dist_right = geom.loc.x + geom.size.w - pos.x;
+    let dist_top = pos.y - geom.loc.y;
+    let dist_bottom = geom.loc.y + geom.size.h - pos.y;
+
+    let within = |d: f64| d >= 0.0 && d <= width;
+    let near_left = within(dist_left);
+    let near_right = within(dist_right);
+    let near_top = within(dist_top);
+    let near_bottom = within(dist_bottom);
+
+    // Bound corners win, matching the legacy classifier's deterministic corner order.
+    if near_top && near_left && effective.top_left {
+        return Some(ExclusiveEdgeHit {
+            zone: SwipeZone::TopLeft,
+            continuous: false,
+        });
+    }
+    if near_top && near_right && effective.top_right {
+        return Some(ExclusiveEdgeHit {
+            zone: SwipeZone::TopRight,
+            continuous: false,
+        });
+    }
+    if near_bottom && near_left && effective.bottom_left {
+        return Some(ExclusiveEdgeHit {
+            zone: SwipeZone::BottomLeft,
+            continuous: false,
+        });
+    }
+    if near_bottom && near_right && effective.bottom_right {
+        return Some(ExclusiveEdgeHit {
+            zone: SwipeZone::BottomRight,
+            continuous: false,
+        });
+    }
+
+    // No bound corner here: use the nearest effective edge in range. This also lets
+    // an unbound corner fall through to an effective adjacent edge instead of leaving
+    // a dead corner square.
+    let mut best: Option<(f64, u8, SwipeZone)> = None;
+    let mut consider = |active: bool, dist: f64, rank: u8, zone: SwipeZone| {
+        if !active || !within(dist) {
+            return;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_dist, best_rank, _)) => {
+                dist < best_dist || (dist == best_dist && rank < best_rank)
+            }
+        };
+        if replace {
+            best = Some((dist, rank, zone));
+        }
+    };
+    consider(effective.top, dist_top, 0, SwipeZone::Top);
+    consider(effective.bottom, dist_bottom, 1, SwipeZone::Bottom);
+    consider(effective.left, dist_left, 2, SwipeZone::Left);
+    consider(effective.right, dist_right, 3, SwipeZone::Right);
+
+    let (_, _, zone) = best?;
+    Some(ExclusiveEdgeHit {
+        zone,
+        continuous: effective.bottom_continuous && zone == SwipeZone::Bottom,
+    })
+}
+
+/// Outcome of lifting one finger during exclusive edge-zone ownership.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExclusiveUpOutcome {
+    pub handled: bool,
+    pub ended_overview: bool,
+    pub session_ended: bool,
+}
+
+/// Outcome of cancelling the whole touch stream during exclusive edge-zone ownership.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExclusiveCancelOutcome {
+    pub handled: bool,
+    pub ended_overview: bool,
+}
+
 /// What a tracked edge stroke wants to do next.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeSwipeEvent {
@@ -127,8 +272,26 @@ impl BottomHotZone {
 #[derive(Debug, Default)]
 pub struct EdgeSwipeTracker {
     /// The tracked finger and its classified zone, if a single-finger edge gesture is in
-    /// progress.
+    /// progress (legacy behavior when `touchscreen-edge-zone-width` is omitted).
     tracked: Option<Tracked>,
+    /// Explicit-width exclusive hot-zone session; owns all contacts from first down until
+    /// the last contact is released or cancelled.
+    exclusive: Option<ExclusiveTracked>,
+}
+
+#[derive(Debug)]
+struct ExclusiveTracked {
+    owner: TouchSlot,
+    slots: Vec<TouchSlot>,
+    start: Point<f64, Logical>,
+    zone: SwipeZone,
+    continuous: bool,
+    action: Option<Action>,
+    latched: bool,
+    overview: bool,
+    primary_active: bool,
+    aborted: bool,
+    last: Point<f64, Logical>,
 }
 
 #[derive(Debug)]
@@ -272,6 +435,182 @@ impl EdgeSwipeTracker {
     pub fn reset(&mut self) -> bool {
         let overview = self.tracked.take().is_some_and(|t| t.overview);
         overview
+    }
+
+    pub fn has_legacy_tracked(&self) -> bool {
+        self.tracked.is_some()
+    }
+
+    pub fn exclusive_active(&self) -> bool {
+        self.exclusive.is_some()
+    }
+
+    /// Start exclusive ownership for an explicit-width hit. Only a fresh touch sequence
+    /// with no legacy stroke may reserve.
+    pub fn start_exclusive(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        zone: SwipeZone,
+        continuous: bool,
+        action: Option<Action>,
+    ) -> bool {
+        if self.exclusive.is_some() || self.tracked.is_some() {
+            return false;
+        }
+        debug!(
+            "touch_edge_swipe: exclusive hot zone {zone:?} from ({:.0},{:.0}) continuous={continuous}",
+            pos.x, pos.y
+        );
+        self.exclusive = Some(ExclusiveTracked {
+            owner: slot,
+            slots: vec![slot],
+            start: pos,
+            zone,
+            continuous,
+            action,
+            latched: false,
+            overview: false,
+            primary_active: true,
+            aborted: false,
+            last: pos,
+        });
+        true
+    }
+
+    /// Add a subsequent contact to an active exclusive session. Returns true when the
+    /// event was consumed by exclusive ownership.
+    pub fn exclusive_touch_down(&mut self, slot: TouchSlot) -> bool {
+        let Some(ex) = self.exclusive.as_mut() else {
+            return false;
+        };
+        if !ex.slots.contains(&slot) {
+            ex.slots.push(slot);
+        }
+        true
+    }
+
+    /// Feed motion for a contact during exclusive ownership. Only the owning primary finger
+    /// drives the gesture; all other contacts are ignored (but remain swallowed).
+    pub fn exclusive_touch_motion(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+    ) -> Option<EdgeSwipeEvent> {
+        let ex = self.exclusive.as_mut()?;
+        if slot != ex.owner || !ex.primary_active || ex.latched || ex.aborted {
+            return None;
+        }
+
+        let dx = pos.x - ex.start.x;
+        let dy = pos.y - ex.start.y;
+
+        if ex.continuous {
+            if !ex.overview {
+                if dy <= -OVERVIEW_START_PX && dy.abs() >= dx.abs() {
+                    ex.overview = true;
+                    ex.last = pos;
+                    debug!(
+                        "touch_edge_swipe: exclusive continuous bottom overview began from ({:.0},{:.0})",
+                        ex.start.x, ex.start.y
+                    );
+                    return Some(EdgeSwipeEvent::OverviewBegin);
+                }
+
+                // Predominantly horizontal travel cancels the gesture, but ownership stays
+                // with this touch sequence until all contacts lift.
+                if dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
+                    debug!("touch_edge_swipe: exclusive bottom swipe turned horizontal, aborting gesture");
+                    ex.aborted = true;
+                    ex.latched = true;
+                }
+                return None;
+            }
+
+            let delta_y = ex.last.y - pos.y;
+            ex.last = pos;
+            if delta_y == 0. {
+                return None;
+            }
+            return Some(EdgeSwipeEvent::OverviewUpdate { delta_y });
+        }
+
+        if ex.zone.triggered(dx, dy) {
+            ex.latched = true;
+            ex.aborted = true;
+            debug!("touch_edge_swipe: exclusive {:?} swipe triggered", ex.zone);
+            return Some(EdgeSwipeEvent::Trigger(ex.zone));
+        }
+        None
+    }
+
+    /// Abort any pending trigger/overview while keeping exclusive ownership of the contacts.
+    /// Returns true when an active continuous Overview must be ended.
+    pub fn exclusive_abort_gesture(&mut self) -> bool {
+        let Some(ex) = self.exclusive.as_mut() else {
+            return false;
+        };
+        ex.latched = true;
+        ex.aborted = true;
+        if ex.overview {
+            ex.overview = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn exclusive_action(&self) -> Option<Action> {
+        self.exclusive.as_ref().and_then(|ex| ex.action.clone())
+    }
+
+    pub fn exclusive_overview_active(&self) -> bool {
+        self.exclusive.as_ref().is_some_and(|ex| ex.overview)
+    }
+
+    /// Lift one contact from an exclusive session. Primary lift ends a continuous Overview
+    /// but keeps swallowing any remaining contacts until the last one leaves.
+    pub fn exclusive_touch_up(&mut self, slot: TouchSlot) -> ExclusiveUpOutcome {
+        let Some(ex) = self.exclusive.as_mut() else {
+            return ExclusiveUpOutcome::default();
+        };
+
+        let position = ex.slots.iter().position(|s| *s == slot);
+        let was_primary = position.is_some() && ex.owner == slot && ex.primary_active;
+        if let Some(position) = position {
+            ex.slots.remove(position);
+        }
+
+        let mut ended_overview = false;
+        if was_primary {
+            ex.primary_active = false;
+            if ex.overview {
+                ex.overview = false;
+                ended_overview = true;
+            }
+        }
+
+        let session_ended = ex.slots.is_empty();
+        if session_ended {
+            self.exclusive = None;
+        }
+
+        ExclusiveUpOutcome {
+            handled: true,
+            ended_overview,
+            session_ended,
+        }
+    }
+
+    /// Hardware touch cancel: drop all exclusive ownership.
+    pub fn exclusive_cancel(&mut self) -> ExclusiveCancelOutcome {
+        let Some(ex) = self.exclusive.take() else {
+            return ExclusiveCancelOutcome::default();
+        };
+        ExclusiveCancelOutcome {
+            handled: true,
+            ended_overview: ex.overview,
+        }
     }
 }
 
@@ -857,5 +1196,262 @@ mod tests {
         let mut tracker = EdgeSwipeTracker::default();
         tracker.touch_down(slot(0), pt(500.0, 1270.0), g, &[], false);
         assert!(!tracker.reset());
+    }
+
+    #[test]
+    fn effective_zones_only_include_bound_or_continuous_edges() {
+        let config = niri_config::Config::parse_mem("").unwrap();
+        let eff = EffectiveEdgeZones::from_gestures(&config.gestures);
+        assert!(eff.bottom);
+        assert!(eff.bottom_continuous);
+        assert!(!eff.top && !eff.left && !eff.right);
+        assert!(!eff.top_left && !eff.top_right && !eff.bottom_left && !eff.bottom_right);
+
+        // A corner-only binding with continuous_overview explicitly disabled has no
+        // effective edge; the corner alone is reserved.
+        let config = niri_config::Config::parse_mem(
+            r#"
+            gestures {
+                touchscreen-edge-zone-width 12
+                touchscreen-edge-swipe {
+                    continuous-overview false
+                }
+                touchscreen-corner-swipe {
+                    top-left { focus-column-left; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let eff = EffectiveEdgeZones::from_gestures(&config.gestures);
+        assert!(!eff.bottom && !eff.top && !eff.left && !eff.right);
+        assert!(eff.top_left && !eff.top_right && !eff.bottom_left && !eff.bottom_right);
+
+        // Bottom bound to a non-overview action disables continuous mode but keeps the edge.
+        let config = niri_config::Config::parse_mem(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    bottom { toggle-window-floating; }
+                    top { focus-column-left; }
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let eff = EffectiveEdgeZones::from_gestures(&config.gestures);
+        assert!(eff.bottom && eff.top && !eff.bottom_continuous);
+    }
+
+    #[test]
+    fn exclusive_hot_zone_boundary_is_inclusive_and_has_no_legacy_fallback() {
+        let g = geom(0., 0., 1000., 1280.);
+        let eff = EffectiveEdgeZones {
+            bottom: true,
+            bottom_continuous: true,
+            ..Default::default()
+        };
+
+        // 12 logical px from the bottom is inside (inclusive); 13 px is outside, even
+        // though it is inside the legacy 48px zone.
+        let hit = classify_exclusive(pt(500.0, 1268.0), g, 12.0, eff).unwrap();
+        assert_eq!(hit.zone, SwipeZone::Bottom);
+        assert!(hit.continuous);
+        assert_eq!(classify_exclusive(pt(500.0, 1267.0), g, 12.0, eff), None);
+        assert_eq!(classify_exclusive(pt(500.0, 1232.0), g, 12.0, eff), None);
+
+        // Width zero disables classification.
+        assert_eq!(classify_exclusive(pt(500.0, 1279.9), g, 0.0, eff), None);
+
+        // Unbound top/left/right edges are not reserved.
+        assert_eq!(classify_exclusive(pt(500.0, 1.0), g, 12.0, eff), None);
+        assert_eq!(classify_exclusive(pt(1.0, 600.0), g, 12.0, eff), None);
+        assert_eq!(classify_exclusive(pt(999.0, 600.0), g, 12.0, eff), None);
+    }
+
+    #[test]
+    fn exclusive_corner_priority_and_nearest_effective_edge() {
+        let g = geom(0., 0., 1000., 1280.);
+
+        // Bound corner wins even when the touch is closer to one adjacent edge.
+        let eff = EffectiveEdgeZones {
+            top: true,
+            left: true,
+            top_left: true,
+            ..Default::default()
+        };
+        let hit = classify_exclusive(pt(2.0, 9.0), g, 12.0, eff).unwrap();
+        assert_eq!(hit.zone, SwipeZone::TopLeft);
+        assert!(!hit.continuous);
+
+        // Unbound corner falls through to the nearest effective adjacent edge.
+        let eff = EffectiveEdgeZones {
+            top: true,
+            left: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_exclusive(pt(5.0, 9.0), g, 12.0, eff).unwrap().zone,
+            SwipeZone::Left
+        );
+        assert_eq!(
+            classify_exclusive(pt(9.0, 5.0), g, 12.0, eff).unwrap().zone,
+            SwipeZone::Top
+        );
+
+        // Equal distance tie is deterministic: Top before Left.
+        assert_eq!(
+            classify_exclusive(pt(5.0, 5.0), g, 12.0, eff).unwrap().zone,
+            SwipeZone::Top
+        );
+
+        // Only one adjacent edge bound: use it instead of leaving a dead corner.
+        let eff = EffectiveEdgeZones {
+            left: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_exclusive(pt(5.0, 5.0), g, 12.0, eff).unwrap().zone,
+            SwipeZone::Left
+        );
+
+        // Neither adjacent edge nor corner bound: no reservation.
+        let eff = EffectiveEdgeZones::default();
+        assert_eq!(classify_exclusive(pt(5.0, 5.0), g, 12.0, eff), None);
+
+        // Bottom continuous wins the unbound bottom-left corner when it is the only
+        // effective adjacent edge.
+        let eff = EffectiveEdgeZones {
+            bottom: true,
+            bottom_continuous: true,
+            ..Default::default()
+        };
+        let hit = classify_exclusive(pt(5.0, 1278.0), g, 12.0, eff).unwrap();
+        assert_eq!(hit.zone, SwipeZone::Bottom);
+        assert!(hit.continuous);
+    }
+
+    #[test]
+    fn exclusive_session_tracks_multiple_slots_and_ends_overview_on_primary_up() {
+        let mut tracker = EdgeSwipeTracker::default();
+        let start = pt(500.0, 1275.0);
+        assert!(tracker.start_exclusive(slot(0), start, SwipeZone::Bottom, true, None,));
+        assert!(tracker.exclusive_active());
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 1250.0)),
+            Some(EdgeSwipeEvent::OverviewBegin)
+        );
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 1240.0)),
+            Some(EdgeSwipeEvent::OverviewUpdate { delta_y: 10.0 })
+        );
+
+        // A second contact is swallowed and cannot drive or cancel the primary gesture.
+        assert!(tracker.exclusive_touch_down(slot(1)));
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(1), pt(100.0, 100.0)),
+            None
+        );
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 1230.0)),
+            Some(EdgeSwipeEvent::OverviewUpdate { delta_y: 10.0 })
+        );
+
+        // Primary lifts first: Overview ends once, but ownership remains for slot 1.
+        let up = tracker.exclusive_touch_up(slot(0));
+        assert!(up.handled && up.ended_overview && !up.session_ended);
+        assert!(tracker.exclusive_active());
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(1), pt(500.0, 1200.0)),
+            None
+        );
+
+        // Last contact lifts: clean state, ready for the next gesture.
+        let up = tracker.exclusive_touch_up(slot(1));
+        assert!(up.handled && !up.ended_overview && up.session_ended);
+        assert!(!tracker.exclusive_active());
+
+        // A new session can start immediately.
+        assert!(tracker.start_exclusive(slot(0), start, SwipeZone::Bottom, true, None,));
+        let cancel = tracker.exclusive_cancel();
+        assert!(cancel.handled && !cancel.ended_overview);
+        assert!(!tracker.exclusive_active());
+    }
+
+    #[test]
+    fn exclusive_discrete_trigger_latches_once_and_keeps_swallowing() {
+        let mut tracker = EdgeSwipeTracker::default();
+        assert!(tracker.start_exclusive(
+            slot(0),
+            pt(500.0, 5.0),
+            SwipeZone::Top,
+            false,
+            Some(Action::ToggleWindowFloating),
+        ));
+        assert!(tracker.exclusive_touch_down(slot(1)));
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 30.0)),
+            None
+        );
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 60.0)),
+            Some(EdgeSwipeEvent::Trigger(SwipeZone::Top))
+        );
+        // Latched: further motion cannot retrigger.
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 200.0)),
+            None
+        );
+        let up = tracker.exclusive_touch_up(slot(0));
+        assert!(up.handled && !up.ended_overview && !up.session_ended);
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(1), pt(500.0, 200.0)),
+            None
+        );
+        let up = tracker.exclusive_touch_up(slot(1));
+        assert!(up.session_ended);
+        assert!(!tracker.exclusive_active());
+    }
+
+    #[test]
+    fn exclusive_continuous_horizontal_drag_aborts_but_keeps_ownership() {
+        let mut tracker = EdgeSwipeTracker::default();
+        assert!(tracker.start_exclusive(slot(0), pt(500.0, 1275.0), SwipeZone::Bottom, true, None,));
+        // Predominantly horizontal travel aborts the gesture.
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(540.0, 1270.0)),
+            None
+        );
+        // Even a later upward move cannot resurrect it.
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(540.0, 1100.0)),
+            None
+        );
+        assert!(tracker.exclusive_active());
+        let up = tracker.exclusive_touch_up(slot(0));
+        assert!(up.session_ended && !up.ended_overview);
+        assert!(!tracker.exclusive_active());
+    }
+
+    #[test]
+    fn exclusive_abort_gesture_ends_overview_once_but_keeps_slots() {
+        let mut tracker = EdgeSwipeTracker::default();
+        assert!(tracker.start_exclusive(slot(0), pt(500.0, 1275.0), SwipeZone::Bottom, true, None,));
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 1250.0)),
+            Some(EdgeSwipeEvent::OverviewBegin)
+        );
+        assert!(tracker.exclusive_overview_active());
+        assert!(tracker.exclusive_abort_gesture());
+        assert!(!tracker.exclusive_overview_active());
+        assert!(!tracker.exclusive_abort_gesture());
+        assert!(tracker.exclusive_active());
+        assert_eq!(
+            tracker.exclusive_touch_motion(slot(0), pt(500.0, 1200.0)),
+            None
+        );
+        let up = tracker.exclusive_touch_up(slot(0));
+        assert!(up.session_ended && !up.ended_overview);
+        assert!(!tracker.exclusive_active());
     }
 }

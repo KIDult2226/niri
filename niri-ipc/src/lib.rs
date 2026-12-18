@@ -134,6 +134,38 @@ pub enum Request {
         /// Complete replacement for the zones owned by this connection (at most 256).
         zones: Vec<DockEdgeZone>,
     },
+    /// Apply a temporary upward visual translation to one window.
+    ///
+    /// The lift is absolute (never accumulated), visual-only, and bounded by the
+    /// target output's logical height. It is owned by this IPC connection and clears
+    /// on connection close, focus/workspace/output/layout changes, or interactive
+    /// move/resize. `lift = 0` clears only `id` (stale ids are a safe no-op).
+    SetWindowLift {
+        /// Live compositor window ID.
+        id: u64,
+        /// Logical pixels to move the window visually upward; 0 restores it.
+        lift: f64,
+    },
+    /// Mark one layer-shell namespace of this same process as a trusted local input
+    /// surface (for example the on-screen keyboard overlay). Trust is bound to the
+    /// caller's process (peer credentials matched against the Wayland client), the
+    /// exact namespace, and this IPC connection; only non-focusable overlay/top layer
+    /// surfaces on an unlocked desktop qualify. `namespace = None` clears it.
+    SetTrustedInputLayer {
+        /// Exact layer-shell namespace to trust; `None` clears this connection's entry.
+        namespace: Option<String>,
+    },
+    /// Subscribe this dedicated IPC connection to validated text-input-v3 caret geometry
+    /// and confirmed editor-tap points for the focused window.
+    ///
+    /// Requires the same process to have a live trusted input layer registered for
+    /// `namespace`. The reply is [`Response::Handled`] followed by newline-delimited
+    /// [`TextInputGeometryEvent`] values; closing the connection ends the subscription.
+    /// No text content, keys, or general event-stream events are sent.
+    SubscribeTextInputGeometry {
+        /// Exact trusted layer-shell namespace of the caller's input surface.
+        namespace: String,
+    },
 }
 
 /// Reply from niri to client.
@@ -182,6 +214,13 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Applied temporary window lift after `SetWindowLift`.
+    WindowLift {
+        /// Live compositor window ID.
+        id: u64,
+        /// Applied upward translation in logical pixels (0 when cleared or absent).
+        lift: f64,
+    },
 }
 
 /// Extensions supported by this niri fork.
@@ -196,6 +235,45 @@ pub struct Capabilities {
     /// Supported values for `animations { window-minimize-effect "..."; }`.
     #[serde(default)]
     pub window_minimization_effects: Vec<String>,
+    /// [`Request::SetWindowLift`] and [`WindowLayout::lift_y`] are supported.
+    #[serde(default)]
+    pub window_lift: bool,
+    /// [`Request::SetTrustedInputLayer`] input-surface popup-grab handling is supported.
+    #[serde(default)]
+    pub trusted_input_layer: bool,
+    /// [`Request::SubscribeTextInputGeometry`] and trusted caret geometry events are supported.
+    #[serde(default)]
+    pub text_input_geometry: bool,
+}
+
+/// Events on a trusted [`Request::SubscribeTextInputGeometry`] connection.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum TextInputGeometryEvent {
+    /// Validated text-input-v3 cursor rectangle in focused window content-local logical
+    /// coordinates, or a clear/unknown event when both fields are `null`.
+    ///
+    /// The rectangle is `[x, y, width, height]`, normalized out of window-geometry and
+    /// subsurface offsets, and excludes any temporary visual window lift. A zero-width,
+    /// positive-height rectangle is a valid caret. `window_id` is `Some` only when the
+    /// geometry belongs to the currently focused active text-input window.
+    TextInputGeometry {
+        /// Live compositor window ID, or `None` when clearing/unknown.
+        window_id: Option<u64>,
+        /// Content-local `[x, y, width, height]`, or `None` when clearing/unknown.
+        rect: Option<[i32; 4]>,
+    },
+    /// A confirmed short tap or left click on the surface tree holding text-input edit
+    /// focus, in focused window content-local logical coordinates.
+    ///
+    /// Emitted only while no cursor geometry is available; any geometry event or clear
+    /// replaces it.
+    TextInputTap {
+        /// Live compositor window ID.
+        window_id: u64,
+        /// Content-local `[x, y]` point.
+        point: [i32; 2],
+    },
 }
 
 /// Dock edge in the output's logical coordinate system, after output transform.
@@ -1880,6 +1958,16 @@ pub struct WindowLayout {
     /// the distance from the corner of the black backdrop to the corner of the (centered) window
     /// contents.
     pub window_offset_in_tile: (f64, f64),
+    /// Temporary visual upward translation applied by the compositor (e.g. keyboard avoidance).
+    ///
+    /// `tile_pos_in_workspace_view` and `window_offset_in_tile` stay unchanged; subtract this
+    /// from the window's Y position to get its visual output position. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lift_y: f64,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// Output configuration change result.
@@ -2897,10 +2985,49 @@ mod tests {
             window_minimization: true,
             window_minimization_animation: true,
             window_minimization_effects: vec!["scale".into(), "genie".into()],
+            window_lift: false,
+            trusted_input_layer: false,
+            text_input_geometry: false,
         });
         assert_eq!(
             serde_json::to_value(response).unwrap(),
-            serde_json::json!({"Capabilities": {"window_minimization": true, "window_minimization_animation": true, "window_minimization_effects": ["scale", "genie"]}})
+            serde_json::json!({"Capabilities": {"window_minimization": true, "window_minimization_animation": true, "window_minimization_effects": ["scale", "genie"], "window_lift": false, "trusted_input_layer": false, "text_input_geometry": false}})
+        );
+    }
+
+    #[test]
+    fn text_input_geometry_wire_format() {
+        let request = Request::SubscribeTextInputGeometry {
+            namespace: "test-osk".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"SubscribeTextInputGeometry": {"namespace": "test-osk"}})
+        );
+
+        let geometry = TextInputGeometryEvent::TextInputGeometry {
+            window_id: Some(42),
+            rect: Some([10, 20, 0, 16]),
+        };
+        assert_eq!(
+            serde_json::to_value(&geometry).unwrap(),
+            serde_json::json!({"TextInputGeometry": {"window_id": 42, "rect": [10, 20, 0, 16]}})
+        );
+        let clear = TextInputGeometryEvent::TextInputGeometry {
+            window_id: None,
+            rect: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&clear).unwrap(),
+            serde_json::json!({"TextInputGeometry": {"window_id": null, "rect": null}})
+        );
+        let tap = TextInputGeometryEvent::TextInputTap {
+            window_id: 42,
+            point: [7, 9],
+        };
+        assert_eq!(
+            serde_json::to_value(&tap).unwrap(),
+            serde_json::json!({"TextInputTap": {"window_id": 42, "point": [7, 9]}})
         );
     }
 

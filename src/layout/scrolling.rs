@@ -189,6 +189,12 @@ pub struct Column<W: LayoutElement> {
     /// Whether this column is full-width.
     is_full_width: bool,
 
+    /// Whether this column is a full-width tiled column maximized by a window request.
+    ///
+    /// Unlike \`is_pending_maximized\`, this keeps the ordinary tiled-column geometry
+    /// (gaps, struts, rounded corners, border) and advertises the Maximized xdg state.
+    is_column_maximized: bool,
+
     /// Whether this column is going to be fullscreen.
     ///
     /// This is the compositor-side fullscreen state, so it changes immediately upon
@@ -2777,7 +2783,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
                 // Adjust for place-within-column tab indicator.
                 let origin_x = col.tiles_origin().x;
-                let extra_w = if is_tabbed && col.sizing_mode().is_normal() {
+                let extra_w = if is_tabbed && col.sizing_mode().is_normal_or_column_maximized() {
                     col.tab_indicator.extra_size(col.tiles.len(), col.scale).w
                 } else {
                     0.
@@ -2822,7 +2828,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let (tile, tile_off) = col.tiles().nth(col.active_tile_idx).unwrap();
 
-        let window_pos = view_off + tile_off + tile.window_loc();
+        let mut window_pos = view_off + tile_off + tile.window_loc();
+        window_pos.y -= tile.temporary_lift_y();
         let window_size = tile.window_size();
         let window_rect = Rectangle::new(window_pos, window_size);
 
@@ -2840,7 +2847,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                     // window geometry (so they remain visible even if the window scrolls flush with
                     // the left/right edge of the screen), and vertically within the whole parent
                     // working area.
-                    let target = if overflow {
+                    let mut target = if overflow {
                         // For IME popups, this is a bit of an unexpected behavior though; people
                         // are used to them extending to the right. Also, IME popups disappear when
                         // keyboard focus changes, so changing scroll position is not a problem. So,
@@ -2860,6 +2867,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                         target.loc.y -= tile.window_loc().y;
                         target
                     };
+                    // The visual window origin moves up by lift, so the allowed area in
+                    // window-surface coordinates moves down by the same amount.
+                    target.loc.y += tile.temporary_lift_y();
 
                     return Some(target);
                 }
@@ -3169,6 +3179,112 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         true
     }
 
+    /// Handle a titlebar/CSD maximize request for a window.
+    ///
+    /// Ordinary client maximize requests and titlebar buttons use a full-width tiled column
+    /// instead of maximize-to-edges. A request when the column is already at full width
+    /// restores the remembered width (matching toggle-half-full.sh's toggle behavior), while
+    /// a repeated set_maximized request from the client is a no-op.
+    pub(super) fn column_maximize_request(
+        &mut self,
+        window: &W::Id,
+        maximize: bool,
+        from_toggle: bool,
+        force_maximize: bool,
+    ) -> bool {
+        let Some(col_idx) = self.columns.iter().position(|col| col.contains(window)) else {
+            return false;
+        };
+
+        if maximize {
+            if !force_maximize {
+                let col = &self.columns[col_idx];
+                if col.is_column_maximized() {
+                    if from_toggle {
+                        let col = &mut self.columns[col_idx];
+                        col.restore_width_after_maximize();
+                        cancel_resize_for_column(&mut self.interactive_resize, col);
+                        self.refresh_column_data(col_idx);
+                        return true;
+                    }
+                    // Repeated xdg_toplevel.set_maximized(true): do not toggle.
+                    return false;
+                }
+
+                if !col.is_pending_fullscreen()
+                    && (col.is_full_width() || self.column_at_max_width(col))
+                {
+                    if col.is_full_width() {
+                        let col = &mut self.columns[col_idx];
+                        col.restore_width_after_maximize();
+                        cancel_resize_for_column(&mut self.interactive_resize, col);
+                    } else {
+                        self.set_column_half_script(col_idx);
+                        cancel_resize_for_column(
+                            &mut self.interactive_resize,
+                            &mut self.columns[col_idx],
+                        );
+                    }
+                    self.refresh_column_data(col_idx);
+                    return true;
+                }
+            }
+
+            let col = &mut self.columns[col_idx];
+            col.set_column_maximized(true);
+            cancel_resize_for_column(&mut self.interactive_resize, col);
+            self.refresh_column_data(col_idx);
+            return true;
+        }
+
+        let col = &self.columns[col_idx];
+        if col.is_column_maximized() || col.is_full_width() {
+            let col = &mut self.columns[col_idx];
+            col.restore_width_after_maximize();
+            cancel_resize_for_column(&mut self.interactive_resize, col);
+            self.refresh_column_data(col_idx);
+            return true;
+        }
+
+        false
+    }
+
+    fn refresh_column_data(&mut self, col_idx: usize) {
+        let col = &self.columns[col_idx];
+        self.data[col_idx].update(col);
+    }
+
+    pub(super) fn set_column_maximized_direct(&mut self, window: &W::Id, maximize: bool) -> bool {
+        let Some(col_idx) = self.columns.iter().position(|col| col.contains(window)) else {
+            return false;
+        };
+        let col = &mut self.columns[col_idx];
+        if maximize {
+            col.set_column_maximized(true);
+        } else {
+            col.restore_width_after_maximize();
+        }
+        cancel_resize_for_column(&mut self.interactive_resize, col);
+        self.refresh_column_data(col_idx);
+        true
+    }
+
+    fn column_at_max_width(&self, col: &Column<W>) -> bool {
+        let gaps = self.options.layout.gaps;
+        let max_w = self.parent_area.size.w - 2.0 * gaps;
+        col.width() >= max_w - 20.0
+    }
+
+    /// Match toggle-half-full.sh's restore width for an untracked near-full column:
+    /// set-column-width to (output width - 3 * gap) / 2.
+    fn set_column_half_script(&mut self, col_idx: usize) {
+        let out_w = self.parent_area.size.w;
+        let gaps = self.options.layout.gaps;
+        let half_w = ((out_w - 3.0 * gaps) / 2.0).floor().max(1.0) as i32;
+        let col = &mut self.columns[col_idx];
+        col.set_column_width(SizeChange::SetFixed(half_w), None, true);
+    }
+
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
         // Render above the top layer if we're on a fullscreen window and the view is stationary.
         if self.columns.is_empty() {
@@ -3262,7 +3378,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let scale = self.scale;
         for (col, col_pos) in self.columns_with_render_positions() {
             // Hit the tab indicator.
-            if col.display_mode == ColumnDisplay::Tabbed && col.sizing_mode().is_normal() {
+            if col.display_mode == ColumnDisplay::Tabbed
+                && col.sizing_mode().is_normal_or_column_maximized()
+            {
                 let col_pos = col_pos.to_physical_precise_round(scale).to_logical(scale);
 
                 if let Some(idx) = col.tab_indicator.hit(
@@ -4235,6 +4353,7 @@ impl<W: LayoutElement> Column<W> {
             width,
             preset_width_idx,
             is_full_width,
+            is_column_maximized: false,
             is_pending_maximized: false,
             is_pending_fullscreen: false,
             display_mode,
@@ -4257,13 +4376,14 @@ impl<W: LayoutElement> Column<W> {
         match pending_sizing_mode {
             SizingMode::Normal => (),
             SizingMode::Maximized => rv.set_maximized(true),
+            SizingMode::MaximizedColumn => rv.set_column_maximized(true),
             SizingMode::Fullscreen => rv.set_fullscreen(true),
         }
 
         // Animate the tab indicator for new columns.
         if display_mode == ColumnDisplay::Tabbed
             && !rv.options.layout.tab_indicator.hide_when_single_tab
-            && rv.sizing_mode().is_normal()
+            && rv.sizing_mode().is_normal_or_column_maximized()
         {
             // Usually new columns are created together with window movement actions. For new
             // windows, we handle that in start_open_animation().
@@ -4432,7 +4552,8 @@ impl<W: LayoutElement> Column<W> {
         // you don't want that to happen in fullscreen. Also, laying things out correctly when the
         // tab indicator is within the column and the column goes fullscreen, would require too
         // many changes to the code for too little benefit (it's mostly invisible anyway).
-        let enabled = self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal();
+        let enabled = self.display_mode == ColumnDisplay::Tabbed
+            && self.sizing_mode().is_normal_or_column_maximized();
 
         self.tab_indicator.update_render_elements(
             enabled,
@@ -4453,11 +4574,21 @@ impl<W: LayoutElement> Column<W> {
         self.is_pending_maximized
     }
 
+    pub fn is_column_maximized(&self) -> bool {
+        self.is_column_maximized
+    }
+
+    pub fn is_full_width(&self) -> bool {
+        self.is_full_width
+    }
+
     pub fn pending_sizing_mode(&self) -> SizingMode {
         if self.is_pending_fullscreen {
             SizingMode::Fullscreen
         } else if self.is_pending_maximized {
             SizingMode::Maximized
+        } else if self.is_column_maximized {
+            SizingMode::MaximizedColumn
         } else {
             SizingMode::Normal
         }
@@ -4604,10 +4735,12 @@ impl<W: LayoutElement> Column<W> {
         // The logic that satisfies these behaviors is to check if *any* tile is fullscreen.
         let mut any_fullscreen = false;
         let mut any_maximized = false;
+        let mut any_column_maximized = false;
         for tile in &self.tiles {
             match tile.sizing_mode() {
                 SizingMode::Normal => (),
                 SizingMode::Maximized => any_maximized = true,
+                SizingMode::MaximizedColumn => any_column_maximized = true,
                 SizingMode::Fullscreen => any_fullscreen = true,
             }
         }
@@ -4616,6 +4749,8 @@ impl<W: LayoutElement> Column<W> {
             SizingMode::Fullscreen
         } else if any_maximized {
             SizingMode::Maximized
+        } else if any_column_maximized {
+            SizingMode::MaximizedColumn
         } else {
             SizingMode::Normal
         }
@@ -5072,7 +5207,12 @@ impl<W: LayoutElement> Column<W> {
                 Some(transaction.clone())
             };
 
-            tile.request_tile_size(size, animate, transaction);
+            let request_mode = if sizing_mode.is_column_maximized() {
+                SizingMode::MaximizedColumn
+            } else {
+                SizingMode::Normal
+            };
+            tile.request_tile_size_with_mode(size, request_mode, animate, transaction);
         }
     }
 
@@ -5085,7 +5225,9 @@ impl<W: LayoutElement> Column<W> {
             .map(NotNan::into_inner)
             .unwrap();
 
-        if self.display_mode == ColumnDisplay::Tabbed && self.sizing_mode().is_normal() {
+        if self.display_mode == ColumnDisplay::Tabbed
+            && self.sizing_mode().is_normal_or_column_maximized()
+        {
             let extra_size = self.tab_indicator.extra_size(self.tiles.len(), self.scale);
             tiles_width += extra_size.w;
         }
@@ -5220,8 +5362,9 @@ impl<W: LayoutElement> Column<W> {
     }
 
     fn toggle_full_width(&mut self) {
-        if self.is_pending_maximized {
+        if self.is_column_maximized || self.is_pending_maximized {
             // Treat it as unmaximize.
+            self.is_column_maximized = false;
             self.is_pending_maximized = false;
             self.is_full_width = false;
         } else {
@@ -5229,6 +5372,33 @@ impl<W: LayoutElement> Column<W> {
         }
 
         self.update_tile_sizes(true);
+    }
+
+    fn set_column_maximized(&mut self, maximize: bool) {
+        if maximize {
+            if self.is_column_maximized {
+                return;
+            }
+            self.is_pending_maximized = false;
+            self.is_column_maximized = true;
+            self.is_full_width = true;
+        } else {
+            self.restore_width_after_maximize();
+            return;
+        }
+
+        self.update_tile_sizes(true);
+    }
+
+    /// Clears full-width / maximized state while keeping the remembered column width.
+    fn restore_width_after_maximize(&mut self) {
+        let changed = self.is_column_maximized || self.is_full_width || self.is_pending_maximized;
+        self.is_column_maximized = false;
+        self.is_pending_maximized = false;
+        self.is_full_width = false;
+        if changed {
+            self.update_tile_sizes(true);
+        }
     }
 
     fn set_column_width(&mut self, change: SizeChange, tile_idx: Option<usize>, animate: bool) {
@@ -5277,6 +5447,7 @@ impl<W: LayoutElement> Column<W> {
         self.width = width;
         self.preset_width_idx = None;
         self.is_full_width = false;
+        self.is_column_maximized = false;
         self.is_pending_maximized = false;
         self.update_tile_sizes(animate);
     }
@@ -5472,6 +5643,10 @@ impl<W: LayoutElement> Column<W> {
 
         if maximize {
             assert!(self.tiles.len() == 1 || self.display_mode == ColumnDisplay::Tabbed);
+            self.is_column_maximized = false;
+        } else if self.is_column_maximized {
+            self.is_column_maximized = false;
+            self.is_full_width = false;
         }
 
         self.is_pending_maximized = maximize;
@@ -5540,7 +5715,7 @@ impl<W: LayoutElement> Column<W> {
         let mut origin = Point::from((0., 0.));
 
         match self.sizing_mode() {
-            SizingMode::Normal => (),
+            SizingMode::Normal | SizingMode::MaximizedColumn => (),
             SizingMode::Maximized => {
                 origin.y += self.parent_area.loc.y;
                 return origin;
@@ -5708,7 +5883,7 @@ impl<W: LayoutElement> Column<W> {
 
                 // Animate the appearance of the tab indicator.
                 if self.display_mode == ColumnDisplay::Tabbed
-                    && self.sizing_mode().is_normal()
+                    && self.sizing_mode().is_normal_or_column_maximized()
                     && self.tiles.len() == 1
                     && !self.tab_indicator.config().hide_when_single_tab
                 {
@@ -5731,7 +5906,9 @@ impl<W: LayoutElement> Column<W> {
         assert!(self.active_tile_idx < self.tiles.len());
         assert_eq!(self.tiles.len(), self.data.len());
 
-        if !self.pending_sizing_mode().is_normal() {
+        if !self.pending_sizing_mode().is_normal()
+            && !self.pending_sizing_mode().is_column_maximized()
+        {
             assert!(self.tiles.len() == 1 || self.display_mode == ColumnDisplay::Tabbed);
         }
 
@@ -5791,7 +5968,8 @@ impl<W: LayoutElement> Column<W> {
             let min_tile_height = f64::max(1., tile.min_size_nonfullscreen().h);
 
             if !is_tabbed
-                && self.pending_sizing_mode().is_normal()
+                && (self.pending_sizing_mode().is_normal()
+                    || self.pending_sizing_mode().is_column_maximized())
                 && self.scale.round() == self.scale
                 && working_size.h.round() == working_size.h
                 && gaps.round() == gaps
