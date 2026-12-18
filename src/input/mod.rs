@@ -5452,6 +5452,7 @@ impl State {
         // sequences are never overridden.
         if let Some(width) = explicit_width {
             if width.0 > 0
+                && !layer_owns_edge_touch
                 && monitors_were_active
                 && !self.niri.touch_input_suspended
                 && !handle.is_grabbed()
