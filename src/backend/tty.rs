@@ -222,6 +222,40 @@ pub struct Tty {
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
 }
 
+// The Y900 has no panel reset line under Linux. Tearing down its bonded DSI
+// link on logout can leave the panel's DSC decoder out of sync until reboot.
+// Apply the quirk to the outgoing compositor, whether it is greetd or the user.
+fn needs_dsi_handoff(compatible: &[u8], connector: &str) -> bool {
+    connector == "DSI-1" && compatible.split(|&b| b == 0).any(|id| id == b"lenovo,y900")
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let Ok(compatible) = std::fs::read("/sys/firmware/devicetree/base/compatible") else {
+            return;
+        };
+        for device in self.devices.values_mut() {
+            if !device.drm.is_active()
+                || !device.drm.is_atomic()
+                || !device
+                    .surfaces
+                    .values()
+                    .any(|s| needs_dsi_handoff(&compatible, &s.name.connector))
+            {
+                continue;
+            }
+
+            // Remove the outgoing session's buffers, not the mode. Pause before
+            // Smithay drops the surfaces (clear_state) or restores a stale CRTC.
+            if let Err(err) = device.detach_scanout_planes() {
+                warn!("could not detach planes before DSI handoff: {err:#}");
+            }
+            device.drm.pause();
+            info!("DSI handoff: paused DRM without disabling the panel");
+        }
+    }
+}
+
 pub type TtyRenderer<'render> = MultiRenderer<
     'render,
     'render,
@@ -342,6 +376,36 @@ impl OutputDevice {
         info.name.clone()
     }
 
+    fn detach_plane(&self, req: &mut AtomicModeReq, plane: plane::Handle) -> anyhow::Result<()> {
+        let (crtc_id, _, _) = find_drm_property(&self.drm, plane, "CRTC_ID")
+            .context("couldn't find plane CRTC_ID property")?;
+        let (fb_id, _, _) = find_drm_property(&self.drm, plane, "FB_ID")
+            .context("couldn't find plane FB_ID property")?;
+        req.add_property(plane, crtc_id, property::Value::CRTC(None));
+        req.add_property(plane, fb_id, property::Value::Framebuffer(None));
+        Ok(())
+    }
+
+    fn detach_scanout_planes(&self) -> anyhow::Result<()> {
+        let mut req = AtomicModeReq::new();
+        let mut changed = false;
+        for plane in self.drm.plane_handles()? {
+            let Some(crtc) = self.drm.get_plane(plane)?.crtc() else {
+                continue;
+            };
+            if self.surfaces.contains_key(&crtc) {
+                self.detach_plane(&mut req, plane)?;
+                changed = true;
+            }
+        }
+        if changed {
+            // Synchronous, without ALLOW_MODESET. Do not leave the user's last
+            // frame or a hardware cursor on screen while the next seat starts.
+            self.drm.atomic_commit(AtomicCommitFlags::empty(), req)?;
+        }
+        Ok(())
+    }
+
     fn cleanup_mismatching_resources(
         &self,
         should_be_off: &dyn Fn(crtc::Handle, &connector::Info) -> bool,
@@ -446,18 +510,9 @@ impl OutputDevice {
                 continue;
             }
 
-            let Some((crtc_id, _, _)) = find_drm_property(&self.drm, plane, "CRTC_ID") else {
-                debug!("couldn't find plane CRTC_ID property");
-                continue;
-            };
-
-            let Some((fb_id, _, _)) = find_drm_property(&self.drm, plane, "FB_ID") else {
-                debug!("couldn't find plane FB_ID property");
-                continue;
-            };
-
-            req.add_property(plane, crtc_id, property::Value::CRTC(None));
-            req.add_property(plane, fb_id, property::Value::Framebuffer(None));
+            if let Err(err) = self.detach_plane(&mut req, plane) {
+                debug!("{err}");
+            }
         }
 
         // Disable the CRTCs.
@@ -4307,6 +4362,18 @@ mod tests {
         format_carries_hdr, gamma_lut_transition, hdr_supported_on_scanout, scanout_formats,
         sdr_10bit_requested, ten_bit_mode, EdidHdrInfo, GammaLutTransition, TenBitMode,
     };
+
+    #[test]
+    fn exit_handoff_is_restricted_to_the_y900_panel() {
+        use super::needs_dsi_handoff;
+
+        let board = b"lenovo,y900\0qcom,sm8750\0";
+        assert!(needs_dsi_handoff(board, "DSI-1"));
+        assert!(!needs_dsi_handoff(board, "DP-1"));
+        assert!(!needs_dsi_handoff(board, "DSI-10"));
+        assert!(!needs_dsi_handoff(b"lenovo,y9000\0qcom,sm8750\0", "DSI-1"));
+        assert!(!needs_dsi_handoff(b"qcom,sm8750\0", "DSI-1"));
+    }
 
     #[test]
     fn hdr_metadata_luminance_priorities() {

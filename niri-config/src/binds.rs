@@ -329,6 +329,8 @@ pub enum Action {
     FocusColumnRight,
     #[knuffel(skip)]
     FocusColumnRightUnderMouse,
+    ScrollColumnLeft,
+    ScrollColumnRight,
     FocusColumnFirst,
     FocusColumnLast,
     FocusColumnRightOrFirst,
@@ -686,6 +688,8 @@ impl From<niri_ipc::Action> for Action {
             ),
             niri_ipc::Action::FocusColumnLeft {} => Self::FocusColumnLeft,
             niri_ipc::Action::FocusColumnRight {} => Self::FocusColumnRight,
+            niri_ipc::Action::ScrollColumnLeft {} => Self::ScrollColumnLeft,
+            niri_ipc::Action::ScrollColumnRight {} => Self::ScrollColumnRight,
             niri_ipc::Action::FocusColumnFirst {} => Self::FocusColumnFirst,
             niri_ipc::Action::FocusColumnLast {} => Self::FocusColumnLast,
             niri_ipc::Action::FocusColumnRightOrFirst {} => Self::FocusColumnRightOrFirst,

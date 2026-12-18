@@ -522,6 +522,8 @@ fn action_name(action: &Action) -> String {
         Action::RestoreWindow(_, _) => String::from("Restore Minimized Window"),
         Action::FocusColumnLeft => String::from("Focus Column to the Left"),
         Action::FocusColumnRight => String::from("Focus Column to the Right"),
+        Action::ScrollColumnLeft => String::from("Scroll Column to the Left"),
+        Action::ScrollColumnRight => String::from("Scroll Column to the Right"),
         Action::MoveColumnLeft(_) => String::from("Move Column Left"),
         Action::MoveColumnRight(_) => String::from("Move Column Right"),
         Action::FocusWorkspaceDown(_) => String::from("Switch Workspace Down"),

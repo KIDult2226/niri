@@ -2233,6 +2233,20 @@ impl<W: LayoutElement> Layout<W> {
         workspace.focus_column(index);
     }
 
+    pub fn scroll_column_left(&mut self) -> bool {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return false;
+        };
+        workspace.scrolling_mut().scroll_column_left()
+    }
+
+    pub fn scroll_column_right(&mut self) -> bool {
+        let Some(workspace) = self.active_workspace_mut() else {
+            return false;
+        };
+        workspace.scrolling_mut().scroll_column_right()
+    }
+
     pub fn focus_window_up_or_output(&mut self, output: &Output) -> bool {
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.focus_up() {

@@ -715,6 +715,30 @@ mod tests {
     }
 
     #[test]
+    fn gestures_edge_swipe_scroll_column_actions() {
+        use crate::binds::Action;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    left { scroll-column-left; }
+                    right { scroll-column-right; }
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.left,
+            Some(Action::ScrollColumnLeft)
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.right,
+            Some(Action::ScrollColumnRight)
+        );
+    }
+
+    #[test]
     fn gestures_continuous_bottom_overview_defaults_on_and_can_be_disabled() {
         use crate::binds::Action;
 

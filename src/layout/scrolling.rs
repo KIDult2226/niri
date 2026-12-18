@@ -1416,7 +1416,15 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
             // We might need to move the view to ensure the resized window is still visible. But
             // only do it when the view isn't frozen by an interactive resize or a view gesture.
-            if self.interactive_resize.is_none() && !self.view_offset.is_gesture() {
+            //
+            // An ordinary commit with no width or sizing-mode change doesn't need this
+            // correction. Skipping it also preserves a view that was scrolled away from the
+            // focused column by scroll-column-left/right.
+            let adjust_view = offset != 0.
+                || !was_normal
+                || !self.columns[col_idx].sizing_mode().is_normal()
+                || unfullscreen_offset.is_some();
+            if adjust_view && self.interactive_resize.is_none() && !self.view_offset.is_gesture() {
                 // Synchronize the horizontal view movement with the resize so that it looks nice.
                 // This is especially important for always-centered view.
                 let config = if ongoing_resize_anim {
@@ -1680,6 +1688,65 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         }
 
         self.activate_column(index.saturating_sub(1).min(self.columns.len() - 1));
+    }
+
+    /// View-left coordinate at which column `idx` is anchored when scrolled into view.
+    ///
+    /// This mirrors the alignment used by normal focus for a normal column: centered when
+    /// centering is enabled (and the column fits), otherwise left-aligned with padding.
+    fn scroll_column_snap(&self, idx: usize) -> f64 {
+        let width = self.columns[idx].width();
+        let x = self.column_x(idx);
+        let area = self.working_area;
+
+        if self.is_centering_focused_column() && area.size.w > width {
+            return x + width / 2. - area.size.w / 2.;
+        }
+
+        let padding = ((area.size.w - width) / 2.).clamp(0., self.options.layout.gaps);
+        x - padding
+    }
+
+    fn scroll_column(&mut self, direction: ScrollDirection) -> bool {
+        if self.columns.is_empty() {
+            return false;
+        }
+        let active = &self.columns[self.active_column_idx];
+        if !active.sizing_mode().is_normal() || !active.pending_sizing_mode().is_normal() {
+            return false;
+        }
+
+        // Match the target of an ongoing scroll so repeated or reversed actions step from where
+        // the previous one is heading, not from an intermediate animation frame.
+        let view_left = self.target_view_pos() + self.working_area.loc.x;
+        let eps = 0.5 / self.scale;
+
+        let target_idx = match direction {
+            ScrollDirection::Left => (0..self.columns.len())
+                .rev()
+                .find(|&idx| self.scroll_column_snap(idx) < view_left - eps),
+            ScrollDirection::Right => {
+                (0..self.columns.len()).find(|&idx| self.scroll_column_snap(idx) > view_left + eps)
+            }
+        };
+        let Some(target_idx) = target_idx else {
+            return false;
+        };
+
+        let target_view_pos = self.scroll_column_snap(target_idx) - self.working_area.loc.x;
+        let target_offset = target_view_pos - self.column_x(self.active_column_idx);
+        let config = self.options.animations.horizontal_view_movement.0;
+
+        self.animate_view_offset_with_config(self.active_column_idx, target_offset, config);
+        true
+    }
+
+    pub fn scroll_column_left(&mut self) -> bool {
+        self.scroll_column(ScrollDirection::Left)
+    }
+
+    pub fn scroll_column_right(&mut self) -> bool {
+        self.scroll_column(ScrollDirection::Right)
     }
 
     pub fn focus_window_in_column(&mut self, index: u8) {

@@ -5196,6 +5196,149 @@ fn ssd_titlebar_absent_without_rule() {
     assert_eq!(tile.ssd_hit(smithay::utils::Point::from((10., 10.))), None);
 }
 
+fn tile_xs_by_id(layout: &Layout<TestWindow>) -> Vec<(usize, f64)> {
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let mut xs: Vec<_> = ws
+        .tiles_with_render_positions()
+        .map(|(tile, pos, _)| (*tile.window().id(), pos.x))
+        .collect();
+    xs.sort_by_key(|(id, _)| *id);
+    xs
+}
+
+#[track_caller]
+fn assert_tile_xs(layout: &Layout<TestWindow>, expected: [f64; 3]) {
+    let xs = tile_xs_by_id(layout);
+    assert_eq!(xs.len(), expected.len());
+    for ((id, x), expected) in xs.into_iter().zip(expected) {
+        assert!(
+            (x - expected).abs() < 0.01,
+            "window {id} x={x}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn scroll_column_steps_view_without_changing_focus() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::CompleteAnimations,
+        // Widths 300, 500 and 200 with gaps 16: x = 0, 316, 832; snaps -16, 300, 816.
+        Op::FocusColumnFirst,
+        Op::SetColumnWidth(SizeChange::SetFixed(300)),
+        Op::Communicate(1),
+        Op::FocusColumnRight,
+        Op::SetColumnWidth(SizeChange::SetFixed(500)),
+        Op::Communicate(2),
+        Op::FocusColumnRight,
+        Op::SetColumnWidth(SizeChange::SetFixed(200)),
+        Op::Communicate(3),
+        Op::FocusColumnFirst,
+        Op::CompleteAnimations,
+    ]);
+
+    let assert_focus_untouched = |layout: &Layout<TestWindow>| {
+        assert_eq!(*layout.focus().unwrap().id(), 1);
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        assert_eq!(ws.scrolling().active_column_idx(), 0);
+    };
+
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Scroll right to column 2, which was already visible, then to column 3.
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-300., 16., 532.]);
+
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Right end clamps.
+    assert!(!layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // A plain commit of the still-focused column, now off-screen, must not pull the view back.
+    layout.update_window(&1, None);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Scroll back left one column at a time, then clamp at the left end.
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-300., 16., 532.]);
+
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    assert!(!layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Reversing during an animation returns to the original column.
+    assert!(layout.scroll_column_right());
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Rapid repeats while the animation is still running advance once per action.
+    assert!(layout.scroll_column_right());
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Normal focus actions still operate from a scrolled view.
+    check_ops_on_layout(&mut layout, [Op::FocusColumnRight]);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_eq!(*layout.focus().unwrap().id(), 2);
+}
+
+#[test]
+fn scroll_column_is_inert_without_columns_or_when_fullscreen() {
+    let mut empty = check_ops([Op::AddOutput(1)]);
+    assert!(!empty.scroll_column_left());
+    assert!(!empty.scroll_column_right());
+
+    let mut fullscreen = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::FullscreenWindow(2),
+        Op::Communicate(2),
+        Op::CompleteAnimations,
+    ]);
+    let before = tile_xs_by_id(&fullscreen);
+    assert!(!fullscreen.scroll_column_left());
+    assert!(!fullscreen.scroll_column_right());
+    assert_eq!(tile_xs_by_id(&fullscreen), before);
+    assert_eq!(*fullscreen.focus().unwrap().id(), 2);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: if std::env::var_os("RUN_SLOW_TESTS").is_none() {

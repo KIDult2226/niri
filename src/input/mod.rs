@@ -1599,6 +1599,16 @@ impl State {
                 // FIXME: granular
                 self.niri.queue_redraw_all();
             }
+            Action::ScrollColumnLeft => {
+                if self.niri.layout.scroll_column_left() {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            Action::ScrollColumnRight => {
+                if self.niri.layout.scroll_column_right() {
+                    self.niri.queue_redraw_all();
+                }
+            }
             Action::FocusColumnRightUnderMouse => {
                 if let Some((output, ws)) = self.niri.workspace_under_cursor(true) {
                     let ws_id = ws.id();
@@ -7413,6 +7423,7 @@ mod tests {
                 touchscreen-edge-swipe {
                     bottom { toggle-overview; }
                     left { focus-column-left; }
+                    right { scroll-column-right; }
                 }
                 touchscreen-corner-swipe {
                     top-left { focus-column-right; }
@@ -7429,6 +7440,10 @@ mod tests {
         assert_eq!(
             touchscreen_edge_swipe_action(&config, SwipeZone::Left),
             Some(Action::FocusColumnLeft)
+        );
+        assert_eq!(
+            touchscreen_edge_swipe_action(&config, SwipeZone::Right),
+            Some(Action::ScrollColumnRight)
         );
         assert_eq!(
             touchscreen_edge_swipe_action(&config, SwipeZone::TopLeft),

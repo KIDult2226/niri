@@ -523,6 +523,10 @@ pub enum Action {
     FocusColumnLeft {},
     /// Focus the column to the right.
     FocusColumnRight {},
+    /// Scroll the view to the next column on the left without changing focus.
+    ScrollColumnLeft {},
+    /// Scroll the view to the next column on the right without changing focus.
+    ScrollColumnRight {},
     /// Focus the first column.
     FocusColumnFirst {},
     /// Focus the last column.
@@ -2938,6 +2942,40 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["niri", "minimize-window", "--id", "invalid"]).is_err());
         assert!(Cli::try_parse_from(["niri", "restore-window", "--id", "-1"]).is_err());
+    }
+
+    #[test]
+    fn scroll_column_actions_round_trip() {
+        for (action, variant) in [
+            (Action::ScrollColumnLeft {}, "ScrollColumnLeft"),
+            (Action::ScrollColumnRight {}, "ScrollColumnRight"),
+        ] {
+            let json = serde_json::to_value(&action).unwrap();
+            assert!(json.get(variant).is_some(), "got {json}");
+            let back: Action = serde_json::from_value(json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{action:?}"));
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn scroll_column_cli_actions() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: Action,
+        }
+
+        for (name, expected) in [
+            ("scroll-column-left", "ScrollColumnLeft"),
+            ("scroll-column-right", "ScrollColumnRight"),
+        ] {
+            let cli = Cli::try_parse_from(["niri", name]).unwrap();
+            let json = serde_json::to_value(cli.action).unwrap();
+            assert!(json.get(expected).is_some(), "got {json}");
+        }
     }
 
     #[test]
