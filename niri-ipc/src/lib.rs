@@ -1346,6 +1346,21 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Enable or disable niri's native window arrangement for interactive moves.
+    ///
+    /// When disabled, dragging a window still moves it under the pointer and emits
+    /// `InteractiveMove` events, but releasing restores it to its original layout position
+    /// instead of inserting it into columns. A shell-side zone tool (for example Dux Zones)
+    /// can then place the window itself without the two arrangements fighting.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Enable or disable niri's native interactive-move window arrangement")
+    )]
+    SetNativeWindowArrangement {
+        /// Whether native window arrangement is enabled.
+        #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set))]
+        enabled: bool,
+    },
     /// Toggle the opacity of a window.
     #[cfg_attr(
         feature = "clap",
@@ -3230,6 +3245,53 @@ mod tests {
         let all = Action::FinishLaunchPlaceholder { id: None };
         let back: Action = serde_json::from_value(serde_json::to_value(&all).unwrap()).unwrap();
         assert!(matches!(back, Action::FinishLaunchPlaceholder { id: None }));
+    }
+
+    #[test]
+    fn set_native_window_arrangement_action_round_trips() {
+        let action = Action::SetNativeWindowArrangement { enabled: false };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["SetNativeWindowArrangement"]["enabled"], false);
+        let back: Action = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            back,
+            Action::SetNativeWindowArrangement { enabled: false }
+        ));
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn set_native_window_arrangement_cli() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: Action,
+        }
+
+        for (args, enabled) in [
+            (
+                vec![
+                    "niri",
+                    "set-native-window-arrangement",
+                    "--enabled",
+                    "false",
+                ],
+                false,
+            ),
+            (
+                vec!["niri", "set-native-window-arrangement", "--enabled", "true"],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                serde_json::to_value(&cli.action).unwrap(),
+                serde_json::json!({"SetNativeWindowArrangement": {"enabled": enabled}})
+            );
+        }
+        assert!(Cli::try_parse_from(["niri", "set-native-window-arrangement"]).is_err());
     }
 
     #[test]
