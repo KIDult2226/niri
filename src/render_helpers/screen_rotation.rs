@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
-use std::time::Duration;
 
 use smithay::backend::renderer::element::{Element, Kind, RenderElement};
 use smithay::backend::renderer::gles::{
@@ -22,13 +21,9 @@ use crate::animation::Animation;
 /// Match niri's default desktop backdrop so locked rotation keeps the desktop
 /// card motion without flashing the red lock fallback color.
 const LOCKED_ROTATION_BACKDROP: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
-/// The locked transition starts crossfading to the live frame here. If the
-/// lock client has not redrawn for the new size yet, finish the card motion
-/// with the old snapshot and crossfade once the live frame arrives instead of
-/// freezing at the handoff point.
+/// The transition crossfades to the live frame around peak velocity.
 const LIVE_HANDOFF_START: f64 = 0.42;
 const LIVE_HANDOFF_LENGTH: f64 = 0.18;
-const LATE_LIVE_FADE: Duration = Duration::from_millis(140);
 
 #[derive(Debug)]
 pub(crate) struct ScreenRotation {
@@ -41,9 +36,7 @@ pub(crate) struct ScreenRotation {
     pullback: f64,
     previous_uv: [f32; 4],
     locked: bool,
-    live_ready: bool,
-    late_handoff: bool,
-    live_ready_elapsed: Option<Duration>,
+    hold_at_start: bool,
 }
 
 #[derive(Debug)]
@@ -127,9 +120,7 @@ impl ScreenRotation {
             pullback,
             previous_uv,
             locked,
-            live_ready: !locked,
-            late_handoff: false,
-            live_ready_elapsed: None,
+            hold_at_start: locked,
         }
     }
 
@@ -164,27 +155,16 @@ impl ScreenRotation {
 
     pub fn advance(&mut self, live_ready: bool) -> bool {
         self.effect.damage();
-        if !self.locked {
-            return self.animation.is_clamped_done();
-        }
-        if live_ready && !self.live_ready {
-            self.live_ready = true;
-            if self.progress() > LIVE_HANDOFF_START {
-                self.late_handoff = true;
-                self.live_ready_elapsed = Some(self.animation.elapsed());
-            }
-        }
-        if !self.live_ready {
+
+        // Let the lock client finish redrawing in the new orientation first. The
+        // transition then plays exactly like the desktop card animation instead
+        // of stretching the old frame into the new aspect ratio.
+        if self.locked && !live_ready {
+            self.animation = self.animation.restarted(0., 1., 0.);
+            self.hold_at_start = true;
             return false;
         }
-        if self.late_handoff {
-            let elapsed = self.live_ready_elapsed.map_or(Duration::ZERO, |ready| {
-                self.animation.elapsed().saturating_sub(ready)
-            });
-            if elapsed < LATE_LIVE_FADE {
-                return false;
-            }
-        }
+        self.hold_at_start = false;
         self.animation.is_clamped_done()
     }
 
@@ -193,22 +173,15 @@ impl ScreenRotation {
         backdrop: &SolidColorBuffer,
         scale: f64,
     ) -> Option<FramebufferEffectElement> {
-        let p = self.progress();
-        let t = if !self.locked {
-            ((p - LIVE_HANDOFF_START) / LIVE_HANDOFF_LENGTH).clamp(0., 1.)
-        } else if !self.live_ready {
+        let p = if self.hold_at_start {
             0.
-        } else if self.late_handoff {
-            let elapsed = self.live_ready_elapsed.map_or(Duration::ZERO, |ready| {
-                self.animation.elapsed().saturating_sub(ready)
-            });
-            (elapsed.as_secs_f64() / LATE_LIVE_FADE.as_secs_f64()).clamp(0., 1.)
         } else {
-            ((p - LIVE_HANDOFF_START) / LIVE_HANDOFF_LENGTH).clamp(0., 1.)
+            self.progress()
         };
-        if p >= 1. && t >= 1. {
+        if p >= 1. {
             return None;
         }
+        let t = ((p - LIVE_HANDOFF_START) / LIVE_HANDOFF_LENGTH).clamp(0., 1.);
         let mut elem = self.effect.render(
             None,
             RenderParams {

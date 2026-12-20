@@ -601,41 +601,45 @@ fn egl_locked_rotation_waits_for_lock_surface_reconfigure() {
     let before = panel.frame(0);
     panel.turn(Transform::_90);
 
-    // Without a new lock-surface buffer, the old card still finishes its full
-    // desktop motion over the neutral matte instead of freezing at handoff.
-    let moving = panel.frame(100);
-    let mid = panel.frame(200);
-    let settling = panel.frame(300);
-    let finished_old = panel.frame(500);
-    for frame in [&moving, &mid, &settling] {
+    // Without a new lock-surface buffer, the transition stays at frame zero;
+    // no stretched old frame is ever morphed into the new aspect ratio.
+    let waiting = panel.frame(100);
+    let waiting_past_duration = panel.frame(500);
+    for frame in [&waiting, &waiting_past_duration] {
+        assert_eq!(difference(&before, frame), 0);
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
         assert_eq!(green(frame), 0);
-        assert!(rotation_matte(frame) > 0);
+        assert_eq!(rotation_matte(frame), 0);
     }
-    assert_eq!(red(&finished_old), 0);
-    assert_eq!(magenta(&finished_old), 0);
-    assert_eq!(lock_backdrop(&finished_old), 0);
-    assert_eq!(green(&finished_old), 0);
-    assert_eq!(rotation_matte(&finished_old), 0);
-    assert!(difference(&before, &moving) > 1000);
-    assert!(difference(&moving, &mid) > 1000);
-    assert!(difference(&mid, &settling) > 1000);
 
-    // Once the client commits the rotated lock surface, crossfade to it from
-    // the finished old frame.
+    // Once the client commits the rotated lock surface, the desktop card
+    // transition starts from the old frame and hands off to the new frame.
     panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
-    let _ = panel.frame(510);
-    let fading = panel.frame(580);
-    let after = panel.frame(800);
-    for frame in [&fading, &after] {
+    let moving = panel.frame(600);
+    let mid = panel.frame(700);
+    let settling = panel.frame(800);
+    let after = panel.frame(1000);
+    for frame in [&moving, &mid, &settling, &after] {
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
     }
-    assert!(difference(&finished_old, &fading) > 1000);
-    assert!(difference(&fading, &after) > 1000);
+    assert!(difference(&before, &moving) > 1000);
+    assert!(difference(&moving, &mid) > 1000);
+    assert!(difference(&mid, &settling) > 1000);
+    assert!(difference(&settling, &after) > 1000);
+    assert!(blue(&moving) > 2000);
+    assert_eq!(green(&moving), 0);
+    assert!(rotation_matte(&moving) > 1000);
+    assert_eq!(blue(&mid), 0);
+    assert_eq!(green(&mid), 0);
+    assert!(blue_green_mix(&mid) > 1000);
+    assert!(rotation_matte(&mid) > 1000);
+    assert_eq!(blue(&settling), 0);
+    assert!(green(&settling) > 5000);
+    assert!(rotation_matte(&settling) > 0);
     assert_eq!(blue(&after), 0);
     assert!(green(&after) > 5000);
     assert_eq!(rotation_matte(&after), 0);
