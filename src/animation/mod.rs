@@ -364,10 +364,6 @@ impl Animation {
         self.clock.now().saturating_sub(self.start_time)
     }
 
-    pub fn set_elapsed(&mut self, elapsed: Duration) {
-        self.start_time = self.clock.now().saturating_sub(elapsed);
-    }
-
     pub fn end_time(&self) -> Duration {
         self.start_time + self.duration
     }

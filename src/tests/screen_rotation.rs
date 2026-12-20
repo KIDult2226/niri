@@ -601,32 +601,41 @@ fn egl_locked_rotation_waits_for_lock_surface_reconfigure() {
     let before = panel.frame(0);
     panel.turn(Transform::_90);
 
-    // The old card starts moving immediately, then holds at the handoff point
-    // until the lock client commits a new buffer for the rotated output.
+    // Without a new lock-surface buffer, the old card still finishes its full
+    // desktop motion over the neutral matte instead of freezing at handoff.
     let moving = panel.frame(100);
-    let held = panel.frame(170);
-    let held_past_duration = panel.frame(600);
-    for frame in [&moving, &held, &held_past_duration] {
+    let mid = panel.frame(200);
+    let settling = panel.frame(300);
+    let finished_old = panel.frame(500);
+    for frame in [&moving, &mid, &settling] {
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
         assert_eq!(green(frame), 0);
-        assert!(blue(frame) > 1000);
-        assert!(rotation_matte(frame) > 1000);
+        assert!(rotation_matte(frame) > 0);
     }
+    assert_eq!(red(&finished_old), 0);
+    assert_eq!(magenta(&finished_old), 0);
+    assert_eq!(lock_backdrop(&finished_old), 0);
+    assert_eq!(green(&finished_old), 0);
+    assert_eq!(rotation_matte(&finished_old), 0);
     assert!(difference(&before, &moving) > 1000);
-    assert_eq!(difference(&held, &held_past_duration), 0);
+    assert!(difference(&moving, &mid) > 1000);
+    assert!(difference(&mid, &settling) > 1000);
 
+    // Once the client commits the rotated lock surface, crossfade to it from
+    // the finished old frame.
     panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
-    let resuming = panel.frame(650);
-    let settling = panel.frame(700);
-    let after = panel.frame(1000);
-    for frame in [&resuming, &settling, &after] {
+    let _ = panel.frame(510);
+    let fading = panel.frame(580);
+    let after = panel.frame(800);
+    for frame in [&fading, &after] {
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
     }
-    assert!(difference(&held_past_duration, &resuming) > 1000);
+    assert!(difference(&finished_old, &fading) > 1000);
+    assert!(difference(&fading, &after) > 1000);
     assert_eq!(blue(&after), 0);
     assert!(green(&after) > 5000);
     assert_eq!(rotation_matte(&after), 0);
@@ -675,6 +684,7 @@ fn egl_locked_rotation_is_not_captured_and_clears_on_unlock() {
     panel.turn(Transform::_90);
     assert_eq!(difference(&before, &panel.frame(0)), 0);
     panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let _ = panel.frame(100);
     let mid = panel.frame(200);
     assert!(difference(&before, &mid) > 1000);
     assert_eq!(blue(&mid), 0);
