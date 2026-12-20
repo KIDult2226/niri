@@ -412,6 +412,12 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
+    /// Whether niri arranges windows natively when an interactive move ends.
+    ///
+    /// A shell-side zone tool (Dux Zones) disables this while it owns drops: the
+    /// drag still follows the pointer and emits `InteractiveMove`, but releasing
+    /// restores the window to its origin instead of inserting it into the layout.
+    native_window_arrangement: bool,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Clock for driving animations.
@@ -508,6 +514,15 @@ struct InteractiveMoveData<W: LayoutElement> {
     pub(self) output: Output,
     /// Current pointer position within output.
     pub(self) pointer_pos_within_output: Point<f64, Logical>,
+    /// Workspace the window was taken from, for restoring it when native
+    /// arrangement is disabled.
+    pub(self) origin_workspace: WorkspaceId,
+    /// Column the window was in (0-based), or `None` if it was floating.
+    pub(self) origin_column: Option<usize>,
+    /// Row within the column the window was in (0-based).
+    pub(self) origin_tile: Option<usize>,
+    /// Whether the original column still exists after removing this window.
+    pub(self) origin_column_kept: bool,
     /// Window column width.
     pub(self) width: ColumnWidth,
     /// Whether the window column was full-width.
@@ -826,6 +841,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            native_window_arrangement: true,
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -855,6 +871,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            native_window_arrangement: true,
             dnd: None,
             clock,
             update_render_elements_time: Duration::ZERO,
@@ -3037,7 +3054,7 @@ impl<W: LayoutElement> Layout<W> {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             move_.tile.advance_animations();
 
-            if dnd_scroll.is_none() {
+            if dnd_scroll.is_none() && self.native_window_arrangement {
                 dnd_scroll = Some((
                     move_.output.clone(),
                     move_.pointer_pos_within_output,
@@ -3299,6 +3316,12 @@ impl<W: LayoutElement> Layout<W> {
 
         for mon in self.monitors_mut() {
             mon.insert_hint = None;
+        }
+
+        // With native arrangement disabled, the shell's zone overlay owns the
+        // drop; do not draw niri's own insert target under the pointer.
+        if !self.native_window_arrangement {
+            return;
         }
 
         if !matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_))) {
@@ -4708,6 +4731,29 @@ impl<W: LayoutElement> Layout<W> {
                     .workspaces_mut()
                     .find(|ws| ws.has_window(&window_id))
                     .unwrap();
+
+                // Remember where the window came from so a disabled native
+                // arrangement can put it back on release (Dux Zones owns the drop).
+                let origin_workspace = ws.id();
+                let origin_pos = ws
+                    .tiles_with_ipc_layouts()
+                    .find_map(|(tile, layout)| {
+                        (tile.window().id() == window).then_some(layout.pos_in_scrolling_layout)
+                    })
+                    .flatten();
+                let (origin_column, origin_tile) = match origin_pos {
+                    Some((col, row)) => (Some(col.saturating_sub(1)), Some(row.saturating_sub(1))),
+                    None => (None, None),
+                };
+                let origin_column_kept = origin_pos.is_some_and(|(col, _)| {
+                    ws.tiles_with_ipc_layouts().any(|(tile, layout)| {
+                        tile.window().id() != window
+                            && layout
+                                .pos_in_scrolling_layout
+                                .is_some_and(|(other_col, _)| other_col == col)
+                    })
+                });
+
                 ws.set_fullscreen(window, false);
                 ws.set_maximized(window, false);
 
@@ -4754,6 +4800,10 @@ impl<W: LayoutElement> Layout<W> {
                     tile,
                     output,
                     pointer_pos_within_output,
+                    origin_workspace,
+                    origin_column,
+                    origin_tile,
+                    origin_column_kept,
                     width,
                     is_full_width,
                     is_floating,
@@ -4827,6 +4877,134 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         true
+    }
+
+    /// Puts an interactively-moved tile back where it was picked up.
+    ///
+    /// Used when native arrangement is disabled (Dux Zones owns the drop): no
+    /// columns are reordered and nothing is inserted at the pointer. If the
+    /// window crossed to another output during the drag, it is re-entered on the
+    /// origin output and reconfigured with that workspace's options.
+    fn restore_interactive_move(
+        &mut self,
+        mut move_: InteractiveMoveData<W>,
+        allow_to_activate_workspace: bool,
+    ) {
+        move_.tile.stop_move_animations();
+        move_.tile.interactive_move_offset = Point::from((0., 0.));
+
+        match &mut self.monitor_set {
+            MonitorSet::Normal {
+                monitors,
+                active_monitor_idx,
+                ..
+            } => {
+                let found = monitors.iter().enumerate().find_map(|(idx, mon)| {
+                    mon.idx_of_ws(move_.origin_workspace)
+                        .map(|ws_idx| (idx, ws_idx))
+                });
+                let origin_found = found.is_some();
+                let (mon_idx, ws_idx) = found.unwrap_or_else(|| {
+                    let idx = *active_monitor_idx;
+                    (idx, monitors[idx].active_workspace_idx)
+                });
+                let origin_output = monitors[mon_idx].output().clone();
+                let origin_workspace = monitors[mon_idx].workspaces[ws_idx].id();
+
+                if origin_output != move_.output {
+                    move_.tile.window().output_leave(&move_.output);
+                }
+
+                // A column index remembered on the origin workspace may not be
+                // valid after falling back to another workspace; clamp it.
+                let column_count = monitors[mon_idx].workspaces[ws_idx]
+                    .tiles_with_ipc_layouts()
+                    .filter_map(|(_, layout)| {
+                        layout
+                            .pos_in_scrolling_layout
+                            .map(|(column, _)| column)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let restored_column = move_.origin_column.map(|col| col.min(column_count));
+
+                let view_size = output_size(&origin_output);
+                let scale = origin_output.current_scale().fractional_scale();
+                let output_config = monitors[mon_idx].layout_config().cloned();
+                let workspace_config = monitors[mon_idx].workspaces[ws_idx]
+                    .layout_config()
+                    .cloned()
+                    .map(|c| (origin_workspace, c));
+                let options = Options::clone(&self.options)
+                    .with_merged_layout(output_config.as_ref())
+                    .with_merged_layout(workspace_config.as_ref().map(|(_, c)| c))
+                    .adjusted_for_scale(scale);
+                move_.tile.update_config(view_size, scale, Rc::new(options));
+
+                let mon = &mut monitors[mon_idx];
+                if move_.is_floating || move_.origin_column.is_none() {
+                    // Floating tiles keep their original floating_pos; the native
+                    // drop path is the only one that overwrites it.
+                    mon.add_tile(
+                        move_.tile,
+                        MonitorAddWindowTarget::Workspace {
+                            id: origin_workspace,
+                            column_idx: None,
+                        },
+                        ActivateWindow::Yes,
+                        allow_to_activate_workspace,
+                        move_.width,
+                        move_.is_full_width,
+                        true,
+                        None,
+                    );
+                } else if origin_found
+                    && move_.origin_column_kept
+                    && move_.origin_column.unwrap_or(0) < column_count
+                {
+                    mon.add_tile_to_column(
+                        ws_idx,
+                        move_.origin_column.unwrap_or(0),
+                        move_.origin_tile,
+                        move_.tile,
+                        true,
+                        allow_to_activate_workspace,
+                    );
+                } else {
+                    mon.add_tile(
+                        move_.tile,
+                        MonitorAddWindowTarget::Workspace {
+                            id: origin_workspace,
+                            column_idx: if origin_found { restored_column } else { None },
+                        },
+                        ActivateWindow::Yes,
+                        allow_to_activate_workspace,
+                        move_.width,
+                        move_.is_full_width,
+                        false,
+                        None,
+                    );
+                }
+            }
+            MonitorSet::NoOutputs { workspaces } => {
+                if workspaces.is_empty() {
+                    workspaces.push(Workspace::new_no_outputs(
+                        self.clock.clone(),
+                        self.options.clone(),
+                    ));
+                }
+                let ws = &mut workspaces[0];
+                ws.add_tile(
+                    move_.tile,
+                    WorkspaceAddWindowTarget::Auto,
+                    ActivateWindow::Yes,
+                    move_.width,
+                    move_.is_full_width,
+                    move_.is_floating,
+                    None,
+                );
+            }
+        }
     }
 
     /// Ends an interactive move and returns the output/pointer position the move committed to.
@@ -4914,6 +5092,11 @@ impl<W: LayoutElement> Layout<W> {
 
         // Dragging in the overview shouldn't switch the workspace and so on.
         let allow_to_activate_workspace = !self.overview_open;
+
+        if !self.native_window_arrangement {
+            self.restore_interactive_move(move_, allow_to_activate_workspace);
+            return Some(end_placement);
+        }
 
         match &mut self.monitor_set {
             MonitorSet::Normal {
@@ -5110,6 +5293,28 @@ impl<W: LayoutElement> Layout<W> {
             &self.interactive_move,
             Some(InteractiveMoveState::Moving(_))
         )
+    }
+
+    /// Whether niri arranges windows natively when an interactive move ends.
+    pub fn native_window_arrangement_enabled(&self) -> bool {
+        self.native_window_arrangement
+    }
+
+    /// Enable or disable niri's own arrangement on interactive-move release.
+    ///
+    /// When disabled the drag still follows the pointer and emits `InteractiveMove`, but
+    /// releasing restores the window to where it was picked up, without insert hints or
+    /// edge scrolling. Shell-side zone tools (Dux Zones) use this to own the drop.
+    pub fn set_native_window_arrangement(&mut self, enabled: bool) {
+        if self.native_window_arrangement == enabled {
+            return;
+        }
+        self.native_window_arrangement = enabled;
+        if !enabled {
+            for mon in self.monitors_mut() {
+                mon.insert_hint = None;
+            }
+        }
     }
 
     pub fn dnd_update(&mut self, output: Output, pointer_pos_within_output: Point<f64, Logical>) {

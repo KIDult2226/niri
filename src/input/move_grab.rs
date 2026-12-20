@@ -259,8 +259,10 @@ impl MoveGrab {
                     })
                     .unwrap_or(false);
 
-                let is_view_offset =
-                    self.enable_view_offset && !is_floating && c.x.abs() > c.y.abs();
+                let is_view_offset = self.enable_view_offset
+                    && !is_floating
+                    && c.x.abs() > c.y.abs()
+                    && data.niri.layout.native_window_arrangement_enabled();
 
                 let started = if is_view_offset {
                     self.begin_view_offset(data)

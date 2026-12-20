@@ -3460,6 +3460,82 @@ fn add_window_next_to_only_interactively_moved_without_outputs() {
 }
 
 #[test]
+fn disabled_native_arrangement_restores_interactively_moved_window() {
+    fn layouts(layout: &Layout<TestWindow>) -> Vec<(usize, Option<(usize, usize)>)> {
+        let mut out: Vec<_> = layout
+            .workspaces()
+            .flat_map(|(_, _, ws)| {
+                ws.tiles_with_ipc_layouts().map(|(tile, layout)| {
+                    (*tile.window().id(), layout.pos_in_scrolling_layout)
+                })
+            })
+            .collect();
+        out.sort_by_key(|entry| entry.0);
+        out
+    }
+
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::AddWindow {
+            params: TestWindowParams {
+                is_floating: true,
+                ..TestWindowParams::new(4)
+            },
+        },
+    ];
+
+    let mut layout = check_ops(ops.clone());
+    let before = layouts(&layout);
+    let output = layout.outputs().next().unwrap().clone();
+    layout.set_native_window_arrangement(false);
+    assert!(!layout.native_window_arrangement_enabled());
+    assert!(layout.interactive_move_begin(2, &output, Point::from((100., 100.))));
+    assert!(layout.interactive_move_update(
+        &2,
+        Point::from((700., 0.)),
+        output.clone(),
+        Point::from((800., 100.)),
+    ));
+    // The native insert target must not be drawn while the shell owns the drop.
+    layout.update_insert_hint(None);
+    assert!(layout.monitors().all(|mon| mon.insert_hint.is_none()));
+    assert!(layout.interactive_move_end(&2).is_some());
+    assert_eq!(layouts(&layout), before);
+
+    // A floating window also returns to its original position.
+    let before = layouts(&layout);
+    assert!(layout.interactive_move_begin(4, &output, Point::from((200., 200.))));
+    assert!(layout.interactive_move_update(
+        &4,
+        Point::from((300., 200.)),
+        output.clone(),
+        Point::from((500., 400.)),
+    ));
+    assert!(layout.interactive_move_end(&4).is_some());
+    assert_eq!(layouts(&layout), before);
+
+    // Re-enabling restores the native drop behaviour.
+    let mut native = check_ops(ops);
+    let before = layouts(&native);
+    let native_output = native.outputs().next().unwrap().clone();
+    assert!(native.interactive_move_begin(2, &native_output, Point::from((100., 100.))));
+    assert!(native.interactive_move_update(
+        &2,
+        Point::from((700., 0.)),
+        native_output.clone(),
+        Point::from((800., 100.)),
+    ));
+    assert!(native.interactive_move_end(&2).is_some());
+    assert_ne!(layouts(&native), before);
+}
+
+#[test]
 fn interactive_move_toggle_floating_ends_dnd_gesture() {
     let ops = [
         Op::AddOutput(1),

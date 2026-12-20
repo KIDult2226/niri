@@ -548,6 +548,10 @@ pub enum Action {
     FinishLaunchPlaceholder {
         id: Option<u64>,
     },
+    #[knuffel(skip)]
+    SetNativeWindowArrangement {
+        enabled: bool,
+    },
     ToggleWindowRuleOpacity,
     #[knuffel(skip)]
     ToggleWindowRuleOpacityById(u64),
@@ -969,6 +973,9 @@ impl From<niri_ipc::Action> for Action {
             }
             niri_ipc::Action::FinishLaunchPlaceholder { id } => {
                 Self::FinishLaunchPlaceholder { id }
+            }
+            niri_ipc::Action::SetNativeWindowArrangement { enabled } => {
+                Self::SetNativeWindowArrangement { enabled }
             }
             niri_ipc::Action::ToggleWindowRuleOpacity { id: None } => Self::ToggleWindowRuleOpacity,
             niri_ipc::Action::ToggleWindowRuleOpacity { id: Some(id) } => {
@@ -1537,6 +1544,16 @@ mod tests {
             Action::from(niri_ipc::Action::FinishLaunchPlaceholder { id: None }),
             Action::FinishLaunchPlaceholder { id: None }
         );
+    }
+
+    #[test]
+    fn set_native_window_arrangement_maps_from_ipc() {
+        for enabled in [true, false] {
+            assert_eq!(
+                Action::from(niri_ipc::Action::SetNativeWindowArrangement { enabled }),
+                Action::SetNativeWindowArrangement { enabled }
+            );
+        }
     }
 
     #[test]

@@ -1015,6 +1015,16 @@ impl State {
     }
 
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool, time: InputTime) {
+        // Compositor policy for shells that own window drops (Dux Zones): it must
+        // work regardless of lock state and applies immediately, even mid-drag.
+        if let Action::SetNativeWindowArrangement { enabled } = &action {
+            self.niri
+                .layout
+                .set_native_window_arrangement(*enabled);
+            self.niri.queue_redraw_all();
+            return;
+        }
+
         if self.niri.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
             return;
         }
@@ -3106,6 +3116,8 @@ impl State {
             Action::ForceSendFrameCallbacks => {
                 self.niri.force_send_frame_callbacks();
             }
+            // Handled before the lock-state check above.
+            Action::SetNativeWindowArrangement { .. } => {}
             Action::TestAction => {
                 #[cfg(test)]
                 {
