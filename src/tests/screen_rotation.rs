@@ -266,17 +266,31 @@ fn blue_green_mix(frame: &[u8]) -> usize {
         .count()
 }
 
-fn assert_lock_backdrop(frame: &[u8]) {
-    for (i, pixel) in frame.chunks_exact(4).enumerate() {
-        let x = i % 400;
-        let y = i / 400;
-        if x == 0 || x == 399 || y == 0 || y == 239 {
-            assert!(
-                pixel[0] < 190 && pixel[1] < 150 && pixel[2] < 190,
-                "outer lock backdrop leaked at {i}: {pixel:?}"
-            );
-        }
-    }
+fn lock_backdrop(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| {
+            p[0].abs_diff(76) <= 3 && p[1].abs_diff(25) <= 3 && p[2].abs_diff(25) <= 3
+        })
+        .count()
+}
+
+#[test]
+fn egl_lock_surface_reconfigures_with_the_output_transform() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, u32::MAX, 0, u32::MAX));
+    let initial = panel.f.client(panel.client).lock_surface(&lock).configures_received.last().unwrap().1;
+    assert_eq!(initial, (320, 192));
+
+    panel.turn(Transform::_90);
+    panel.f.double_roundtrip(panel.client);
+    let turned = panel.f.client(panel.client).lock_surface(&lock).configures_received.last().unwrap().1;
+    assert_eq!(turned, (192, 320), "lock surface must be reconfigured for portrait");
+
+    panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let after = panel.frame(400);
+    assert_eq!(green(&after), after.len() / 4, "portrait lock surface must cover the output");
 }
 
 #[test]
@@ -445,9 +459,9 @@ fn egl_locked_rotation_animates_the_locked_surface_only() {
     let settling = panel.frame(300);
     let after = panel.frame(400);
 
-    assert!(difference(&before, &moving) > 1000);
     assert!(difference(&moving, &mid) > 1000);
-    assert!(difference(&settling, &after) > 1000);
+    assert!(difference(&mid, &settling) > 1000);
+    assert_eq!(difference(&settling, &after), 0);
     assert_eq!(difference(&after, &panel.frame(401)), 0);
 
     for frame in [&before, &moving, &mid, &settling, &after] {
@@ -461,11 +475,13 @@ fn egl_locked_rotation_animates_the_locked_surface_only() {
             0,
             "unlocked desktop backdrop leaked into locked rotation"
         );
+        assert_eq!(
+            lock_backdrop(frame),
+            0,
+            "locked rotation must stay fullscreen instead of exposing the lock backdrop"
+        );
     }
-    for frame in [&moving, &mid, &settling] {
-        assert_lock_backdrop(frame);
-    }
-    assert!(blue(&moving) > 0);
+    assert!(blue(&moving) > 2000);
     assert_eq!(green(&moving), 0);
     assert_eq!(blue(&mid), 0);
     assert_eq!(green(&mid), 0);
@@ -474,9 +490,118 @@ fn egl_locked_rotation_animates_the_locked_surface_only() {
         "midpoint must show the old-blue to live-green crossfade"
     );
     assert_eq!(blue(&settling), 0);
-    assert!(green(&settling) > 2000);
+    assert!(green(&settling) > 5000);
     assert!(green(&after) > 5000);
     assert_eq!(blue(&after), 0);
+}
+
+#[test]
+fn egl_locked_rotation_keeps_the_surface_fullscreen() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    let shm = panel.f.client(panel.client).state.shm.clone().unwrap();
+    panel.f.double_roundtrip(panel.client);
+    {
+        let client = panel.f.client(panel.client);
+        client.lock_surface(&lock).attach_pattern(
+            &shm,
+            320,
+            192,
+            [
+                (255, 255, 255),
+                (0, 0, 255),
+                (0, 0, 255),
+                (255, 255, 255),
+            ],
+        );
+    }
+    panel.f.double_roundtrip(panel.client);
+    let before = panel.frame(0);
+    assert_eq!(red(&before), 0);
+    assert_eq!(magenta(&before), 0);
+    assert!(blue(&before) > 5000);
+
+    panel.turn(Transform::_90);
+    let start = panel.frame(0);
+    assert_eq!(difference(&before, &start), 0);
+    assert_eq!(lock_backdrop(&start), 0);
+
+    panel.f.double_roundtrip(panel.client);
+    {
+        let client = panel.f.client(panel.client);
+        let lock_surface = client.lock_surface(&lock);
+        assert_eq!(lock_surface.configures_received.last().unwrap().1, (192, 320));
+        lock_surface.ack_last();
+        lock_surface.attach_pattern(
+            &shm,
+            192,
+            320,
+            [
+                (0, 255, 0),
+                (255, 255, 255),
+                (255, 255, 255),
+                (0, 255, 0),
+            ],
+        );
+    }
+    panel.f.double_roundtrip(panel.client);
+    let moving = panel.frame(100);
+    let mid = panel.frame(200);
+    let settling = panel.frame(300);
+    let after = panel.frame(400);
+
+    assert!(difference(&before, &moving) > 1000);
+    assert!(difference(&moving, &mid) > 1000);
+    assert!(difference(&mid, &settling) > 1000);
+    assert_eq!(difference(&settling, &after), 0);
+    assert!(difference(&before, &after) > 1000);
+
+    for frame in [&before, &start, &moving, &mid, &settling, &after] {
+        assert_eq!(red(frame), 0);
+        assert_eq!(magenta(frame), 0);
+        assert_eq!(
+            lock_backdrop(frame),
+            0,
+            "lock backdrop must never appear, even mid-rotation"
+        );
+    }
+    assert!(blue(&moving) > 5000);
+    assert_eq!(green(&moving), 0);
+    assert_eq!(blue(&mid), 0);
+    assert_eq!(green(&mid), 0);
+    assert!(blue_green_mix(&mid) > 1000);
+    assert_eq!(blue(&settling), 0);
+    assert!(green(&settling) > 5000);
+    assert_eq!(blue(&after), 0);
+    assert!(green(&after) > 5000);
+    assert_eq!(difference(&after, &panel.pixels(RenderTarget::ScreenCapture)), 0);
+}
+
+#[test]
+fn egl_locked_rotation_reversal_stays_fullscreen() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    panel.turn(Transform::_90);
+    panel.f.double_roundtrip(panel.client);
+    panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let turning = panel.frame(100);
+
+    panel.turn(Transform::Normal);
+    panel.f.double_roundtrip(panel.client);
+    panel.resize_lock_surface(&lock, (0, 0, u32::MAX, u32::MAX));
+    let reversing = panel.frame(108);
+    let settled = panel.frame(700);
+
+    for frame in [&turning, &reversing, &settled] {
+        assert_eq!(red(frame), 0);
+        assert_eq!(magenta(frame), 0);
+        assert_eq!(lock_backdrop(frame), 0);
+    }
+    assert_eq!(difference(&settled, &panel.frame(701)), 0);
+    assert!(blue(&settled) > 5000);
+    assert_eq!(green(&settled), 0);
 }
 
 #[test]
@@ -527,8 +652,8 @@ fn egl_replacing_a_lock_surface_drops_the_old_locked_transition() {
 
     panel.turn(Transform::_90);
     assert_eq!(difference(&before, &panel.frame(0)), 0);
-    panel.resize_lock_surface(&first, (0, 0, u32::MAX, u32::MAX));
-    let mid = panel.frame(100);
+    panel.resize_lock_surface(&first, (0, 0, u32::MAX, 0));
+    let mid = panel.frame(200);
     assert!(difference(&before, &mid) > 1000);
     assert_eq!(magenta(&mid), 0);
     assert_eq!(red(&mid), 0);

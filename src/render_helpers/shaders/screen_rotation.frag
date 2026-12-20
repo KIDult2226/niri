@@ -10,12 +10,35 @@ uniform vec4 previous_uv;
 uniform vec2 rotation;
 uniform vec4 shape; // physical extent, corner radius, old edge allowance
 uniform vec4 backdrop;
+uniform float fullscreen;
 
 vec4 niri_blend(vec4 color);
 
 void main() {
     vec2 center = niri_size * 0.5;
     vec2 pixel = niri_v_coords * niri_size - center;
+    if (fullscreen > 0.5) {
+        // A lock surface fills the screen, so keep the previous frame covering
+        // the whole output while it turns into the live one. shape.xy is the
+        // previous snapshot's physical size.
+        vec4 color = vec4(0.0);
+        if (niri_alpha < 1.0) {
+            vec2 turned = mat2(rotation.x, -rotation.y, rotation.y, rotation.x) * pixel;
+            float cover = max(
+                (niri_size.x * abs(rotation.x) + niri_size.y * abs(rotation.y)) / shape.x,
+                (niri_size.x * abs(rotation.y) + niri_size.y * abs(rotation.x)) / shape.y
+            );
+            vec2 uv = turned / (cover * shape.xy) + 0.5;
+            color = niri_blend(texture2D(previous, uv));
+        }
+        if (niri_alpha > 0.0) {
+            vec2 uv = (matrix * vec3(niri_v_coords * niri_size, 1.0)).xy * 0.5 + 0.5;
+            vec4 live = texture2D(current, uv);
+            color = mix(color, live, niri_alpha);
+        }
+        gl_FragColor = color;
+        return;
+    }
     vec2 p = mat2(rotation.x, -rotation.y, rotation.y, rotation.x) * pixel;
     vec2 q = abs(p) - shape.xy * 0.5 + shape.z;
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - shape.z;

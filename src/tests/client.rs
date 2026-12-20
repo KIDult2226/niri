@@ -2,6 +2,9 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Write as _;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -49,6 +52,7 @@ use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::client::{
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     self, ZwlrLayerShellV1,
 };
+use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
@@ -64,6 +68,7 @@ use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
 
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::{self, WlSubsurface};
@@ -109,6 +114,7 @@ pub struct State {
     pub lock_surfaces: Vec<LockSurface>,
     pub popups: Vec<Popup>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
+    pub shm: Option<WlShm>,
     pub viewporter: Option<WpViewporter>,
     pub color_manager: Option<WpColorManagerV1>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
@@ -404,6 +410,7 @@ impl Client {
             lock_surfaces: Vec::new(),
             popups: Vec::new(),
             spbm: None,
+            shm: None,
             viewporter: None,
             color_manager: None,
             ksim: None,
@@ -1070,6 +1077,43 @@ impl LockSurface {
         self.surface.attach(Some(&buffer), 0, 0);
     }
 
+    /// Attach four solid quadrants (TL, TR, BL, BR) so rotation and scaling are visible.
+    pub fn attach_pattern(
+        &self,
+        shm: &WlShm,
+        width: u32,
+        height: u32,
+        quadrants: [(u8, u8, u8); 4],
+    ) {
+        let len = width * height * 4;
+        let file = File::from(memfd_create("niri-lock-pattern", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(u64::from(len)).unwrap();
+        let mut data = Vec::with_capacity(len as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let quadrant = usize::from(x >= width / 2) + 2 * usize::from(y >= height / 2);
+                let (r, g, b) = quadrants[quadrant];
+                data.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let mut file = file;
+        file.write_all(&data).unwrap();
+        let pool = shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            (),
+        );
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, width as i32, height as i32);
+        self.viewport.set_destination(width as i32, height as i32);
+        self.surface.commit();
+    }
+
     pub fn fit_last_configure(&self) {
         let (_, (width, height)) = *self.configures_received.last().unwrap();
         self.viewport.set_destination(width as i32, height as i32);
@@ -1121,6 +1165,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WpSinglePixelBufferManagerV1::interface().name {
                     let version = min(version, WpSinglePixelBufferManagerV1::interface().version);
                     state.spbm = Some(registry.bind(name, version, qh, ()));
+                } else if interface == WlShm::interface().name {
+                    let version = min(version, 1);
+                    state.shm = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpViewporter::interface().name {
                     let version = min(version, WpViewporter::interface().version);
                     state.viewporter = Some(registry.bind(name, version, qh, ()));

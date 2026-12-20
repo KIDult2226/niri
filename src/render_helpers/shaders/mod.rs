@@ -268,6 +268,7 @@ impl Shaders {
                 UniformName::new("rotation", UniformType::_2f),
                 UniformName::new("shape", UniformType::_4f),
                 UniformName::new("backdrop", UniformType::_4f),
+                UniformName::new("fullscreen", UniformType::_1f),
             ],
             &["previous", "current"],
         )
