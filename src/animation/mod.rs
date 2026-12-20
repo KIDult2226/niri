@@ -360,10 +360,6 @@ impl Animation {
         self.start_time
     }
 
-    pub fn elapsed(&self) -> Duration {
-        self.clock.now().saturating_sub(self.start_time)
-    }
-
     pub fn end_time(&self) -> Duration {
         self.start_time + self.duration
     }
