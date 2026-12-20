@@ -967,6 +967,27 @@ pub enum LockRenderState {
     Locked,
 }
 
+// A snapshot may only be replayed within the session that produced it. During
+// handoff even a mapped surface may still be showing the previous session.
+fn rotation_backdrop<'a>(
+    lock_state: &LockState,
+    state: &'a OutputState,
+) -> Option<&'a SolidColorBuffer> {
+    match lock_state {
+        LockState::Unlocked => Some(&state.backdrop_buffer),
+        LockState::Locked(lock) => {
+            let surface = state.lock_surface.as_ref()?;
+            (lock.is_alive()
+                && surface.alive()
+                && surface.ext_session_lock() == lock
+                && surface.with_committed_state(|state| state.is_some())
+                && is_mapped(surface.wl_surface()))
+            .then_some(&state.lock_color_buffer)
+        }
+        LockState::WaitingForSurfaces { .. } | LockState::Locking(_) => None,
+    }
+}
+
 // Not related to the one in Smithay.
 //
 // This state keeps track of when a surface last received a frame callback.
@@ -6735,7 +6756,11 @@ impl Niri {
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
 
+        let lock_state = &self.lock_state;
         for state in self.output_state.values_mut() {
+            if state.screen_rotation.is_some() && rotation_backdrop(lock_state, state).is_none() {
+                state.screen_rotation = None;
+            }
             if let Some(rotation) = &mut state.screen_rotation {
                 if rotation.advance() {
                     state.screen_rotation = None;
@@ -6913,14 +6938,12 @@ impl Niri {
             }
         }
 
-        // Captures use the live layout and their own block-out rules. Never export a
-        // presentation snapshot or let it cover the lock or screenshot UI.
-        if ctx.target == RenderTarget::Output
-            && !self.is_locking_or_locked()
-            && !self.screenshot_ui.is_open()
-        {
+        // Captures use the live scene and their own block-out rules.
+        if ctx.target == RenderTarget::Output && !self.screenshot_ui.is_open() {
             if let Some(rotation) = &state.screen_rotation {
-                if let Some(frame) = rotation.render(&state.backdrop_buffer, output_scale.x) {
+                if let Some(frame) = rotation_backdrop(&self.lock_state, state)
+                    .and_then(|backdrop| rotation.render(backdrop, output_scale.x))
+                {
                     push(frame.into());
                 }
             }
@@ -9794,8 +9817,28 @@ impl Niri {
 
         for output_state in self.output_state.values_mut() {
             output_state.lock_surface = None;
+            output_state.screen_rotation = None;
+            output_state.screen_transition = None;
         }
         self.queue_redraw_all();
+    }
+
+    pub fn lock_surface_destroyed(&mut self, surface: &WlSurface) {
+        if !self.is_locking_or_locked() {
+            return;
+        }
+        if let Some((output, state)) = self.output_state.iter_mut().find(|(_, state)| {
+            state
+                .lock_surface
+                .as_ref()
+                .is_some_and(|lock| lock.wl_surface() == surface)
+        }) {
+            state.lock_surface = None;
+            state.screen_rotation = None;
+            state.screen_transition = None;
+            let output = output.clone();
+            self.queue_redraw(&output);
+        }
     }
 
     #[cfg(feature = "dbus")]
@@ -9903,6 +9946,10 @@ impl Niri {
             return;
         };
 
+        if output_state.lock_surface.as_ref() != Some(&surface) {
+            output_state.screen_rotation = None;
+            output_state.screen_transition = None;
+        }
         output_state.lock_surface = Some(surface);
     }
 
@@ -10148,10 +10195,11 @@ impl Niri {
     ) -> Option<ScreenRotation> {
         let config = self.config.borrow().animations.screen_rotation.0;
         let old = output.current_transform();
+        let state = self.output_state.get(output)?;
         if config.off
             || self.clock.should_complete_instantly()
             || !self.monitors_active
-            || self.is_locking_or_locked()
+            || rotation_backdrop(&self.lock_state, state).is_none()
             || self.screenshot_ui.is_open()
             || old.flipped()
             || transform.flipped()
@@ -10201,6 +10249,10 @@ impl Niri {
 
     pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {
         let _span = tracy_client::span!("Niri::do_screen_transition");
+        // A theme change while waiting for the locker must not cache the desktop.
+        if self.is_locking_or_locked() {
+            return;
+        }
 
         self.update_render_elements(None);
 
