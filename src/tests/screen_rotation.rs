@@ -579,6 +579,51 @@ fn egl_locked_rotation_keeps_the_surface_fullscreen() {
 }
 
 #[test]
+fn egl_locked_rotation_waits_for_lock_surface_reconfigure() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    let before = panel.frame(0);
+    panel.turn(Transform::_90);
+
+    // The client has not acked the new lock-surface configure yet. Keep the
+    // fullscreen old frame even past the normal animation duration.
+    let held = panel.frame(100);
+    let held_past_duration = panel.frame(500);
+    for frame in [&held, &held_past_duration] {
+        assert_eq!(difference(&before, frame), 0);
+        assert_eq!(red(frame), 0);
+        assert_eq!(magenta(frame), 0);
+        assert_eq!(lock_backdrop(frame), 0);
+        assert_eq!(green(frame), 0);
+    }
+
+    panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let moving = panel.frame(600);
+    let mid = panel.frame(700);
+    let settling = panel.frame(800);
+    let after = panel.frame(1000);
+    for frame in [&moving, &mid, &settling, &after] {
+        assert_eq!(red(frame), 0);
+        assert_eq!(magenta(frame), 0);
+        assert_eq!(lock_backdrop(frame), 0);
+    }
+    assert!(blue(&moving) > 5000);
+    assert_eq!(green(&moving), 0);
+    assert_eq!(blue(&mid), 0);
+    assert_eq!(green(&mid), 0);
+    assert!(blue_green_mix(&mid) > 1000);
+    assert_eq!(blue(&settling), 0);
+    assert!(green(&settling) > 5000);
+    assert_eq!(blue(&after), 0);
+    assert!(green(&after) > 5000);
+    assert_eq!(
+        difference(&after, &panel.pixels(RenderTarget::ScreenCapture)),
+        0
+    );
+}
+
+#[test]
 fn egl_locked_rotation_reversal_stays_fullscreen() {
     let mut panel =
         Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");

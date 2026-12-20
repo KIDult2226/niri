@@ -29,6 +29,7 @@ pub(crate) struct ScreenRotation {
     pullback: f64,
     previous_uv: [f32; 4],
     locked: bool,
+    locked_waiting: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,7 @@ impl ScreenRotation {
             pullback,
             previous_uv,
             locked,
+            locked_waiting: locked,
         }
     }
 
@@ -149,8 +151,17 @@ impl ScreenRotation {
         }
     }
 
-    pub fn advance(&mut self) -> bool {
+    pub fn advance(&mut self, live_ready: bool) -> bool {
         self.effect.damage();
+        self.locked_waiting = self.locked && !live_ready;
+        if self.locked_waiting {
+            // The lock client redraws for the new output size asynchronously.
+            // Hold the old snapshot fullscreen until that frame can cover the
+            // output, then play the rotation from the start instead of
+            // crossfading into a half-sized lock surface over the lock color.
+            self.animation = self.animation.restarted(0., 1., 0.);
+            return false;
+        }
         self.animation.is_clamped_done()
     }
 
@@ -159,7 +170,11 @@ impl ScreenRotation {
         backdrop: &SolidColorBuffer,
         scale: f64,
     ) -> Option<FramebufferEffectElement> {
-        let p = self.progress();
+        let p = if self.locked_waiting {
+            0.
+        } else {
+            self.progress()
+        };
         if p >= 1. {
             return None;
         }
