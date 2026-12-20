@@ -22,9 +22,13 @@ use crate::animation::Animation;
 /// Match niri's default desktop backdrop so locked rotation keeps the desktop
 /// card motion without flashing the red lock fallback color.
 const LOCKED_ROTATION_BACKDROP: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
-/// The locked transition starts crossfading to the live frame here. Hold the
-/// old card at this point if the lock client has not redrawn for the new size.
+/// The locked transition starts crossfading to the live frame here. If the
+/// lock client has not redrawn for the new size yet, finish the card motion
+/// with the old snapshot and crossfade once the live frame arrives instead of
+/// freezing at the handoff point.
 const LIVE_HANDOFF_START: f64 = 0.42;
+const LIVE_HANDOFF_LENGTH: f64 = 0.18;
+const LATE_LIVE_FADE: Duration = Duration::from_millis(140);
 
 #[derive(Debug)]
 pub(crate) struct ScreenRotation {
@@ -38,7 +42,8 @@ pub(crate) struct ScreenRotation {
     previous_uv: [f32; 4],
     locked: bool,
     live_ready: bool,
-    hold_elapsed: Option<Duration>,
+    late_handoff: bool,
+    live_ready_elapsed: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -123,7 +128,8 @@ impl ScreenRotation {
             previous_uv,
             locked,
             live_ready: !locked,
-            hold_elapsed: None,
+            late_handoff: false,
+            live_ready_elapsed: None,
         }
     }
 
@@ -158,21 +164,25 @@ impl ScreenRotation {
 
     pub fn advance(&mut self, live_ready: bool) -> bool {
         self.effect.damage();
-        if self.locked {
-            self.live_ready = live_ready;
-            if !live_ready {
-                // The lock client redraws for the new output size asynchronously.
-                // Let the old card start turning immediately, but hold it at the
-                // handoff point instead of sampling a half-sized live lock frame.
-                if self.hold_elapsed.is_none() && self.progress() >= LIVE_HANDOFF_START {
-                    self.hold_elapsed = Some(self.animation.elapsed());
-                }
-                if let Some(elapsed) = self.hold_elapsed {
-                    self.animation.set_elapsed(elapsed);
-                    return false;
-                }
-            } else {
-                self.hold_elapsed = None;
+        if !self.locked {
+            return self.animation.is_clamped_done();
+        }
+        if live_ready && !self.live_ready {
+            self.live_ready = true;
+            if self.progress() > LIVE_HANDOFF_START {
+                self.late_handoff = true;
+                self.live_ready_elapsed = Some(self.animation.elapsed());
+            }
+        }
+        if !self.live_ready {
+            return false;
+        }
+        if self.late_handoff {
+            let elapsed = self.live_ready_elapsed.map_or(Duration::ZERO, |ready| {
+                self.animation.elapsed().saturating_sub(ready)
+            });
+            if elapsed < LATE_LIVE_FADE {
+                return false;
             }
         }
         self.animation.is_clamped_done()
@@ -183,11 +193,20 @@ impl ScreenRotation {
         backdrop: &SolidColorBuffer,
         scale: f64,
     ) -> Option<FramebufferEffectElement> {
-        let mut p = self.progress();
-        if self.locked && !self.live_ready {
-            p = p.min(LIVE_HANDOFF_START);
-        }
-        if p >= 1. {
+        let p = self.progress();
+        let t = if !self.locked {
+            ((p - LIVE_HANDOFF_START) / LIVE_HANDOFF_LENGTH).clamp(0., 1.)
+        } else if !self.live_ready {
+            0.
+        } else if self.late_handoff {
+            let elapsed = self.live_ready_elapsed.map_or(Duration::ZERO, |ready| {
+                self.animation.elapsed().saturating_sub(ready)
+            });
+            (elapsed.as_secs_f64() / LATE_LIVE_FADE.as_secs_f64()).clamp(0., 1.)
+        } else {
+            ((p - LIVE_HANDOFF_START) / LIVE_HANDOFF_LENGTH).clamp(0., 1.)
+        };
+        if p >= 1. && t >= 1. {
             return None;
         }
         let mut elem = self.effect.render(
@@ -205,12 +224,7 @@ impl ScreenRotation {
         let pose = self.pose(p);
         let (sin, cos) = pose.angle.sin_cos();
         let radius = (18. * scale).min(pose.width.min(pose.height) * 0.08) * pose.radius;
-        // Cross-fade only around peak velocity, not while text is settling.
-        let t = if self.locked && !self.live_ready {
-            0.
-        } else {
-            ((p - LIVE_HANDOFF_START) / 0.18).clamp(0., 1.)
-        };
+        let handoff = (t * t * (3. - 2. * t)) as f32;
         let backdrop = if self.locked {
             LOCKED_ROTATION_BACKDROP
         } else {
@@ -227,7 +241,7 @@ impl ScreenRotation {
                 // The interrupted image already has an antialiased edge.
                 if self.start.radius > 0. { 1. } else { 0. },
             ],
-            handoff: (t * t * (3. - 2. * t)) as f32,
+            handoff,
             backdrop,
         });
         Some(elem)
