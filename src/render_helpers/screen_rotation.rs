@@ -28,6 +28,7 @@ pub(crate) struct ScreenRotation {
     travel: f64,
     pullback: f64,
     previous_uv: [f32; 4],
+    locked: bool,
 }
 
 #[derive(Debug)]
@@ -46,6 +47,7 @@ pub(super) struct RotationFrame {
     shape: [f32; 4],
     handoff: f32,
     backdrop: [f32; 4],
+    fullscreen: bool,
 }
 
 fn shortest(angle: f64) -> f64 {
@@ -71,6 +73,7 @@ impl ScreenRotation {
         old: Transform,
         new: Transform,
         interrupted: Option<&Self>,
+        locked: bool,
     ) -> Self {
         let delta = shortest((f64::from(new.degrees()) - f64::from(old.degrees())).to_radians());
         let size = previous.size().to_f64();
@@ -97,7 +100,11 @@ impl ScreenRotation {
             (-sin * start.height / size.w) as f32,
             (cos * start.height / size.h) as f32,
         ];
-        let travel = shortest(delta + start.angle);
+        let travel = if locked {
+            delta
+        } else {
+            shortest(delta + start.angle)
+        };
         // Hold a half-turn back through both diagonals instead of zooming twice.
         let pullback = (-travel.cos()).max(0.) * (width.hypot(height) / width.min(height) - 1.);
         Self {
@@ -109,6 +116,7 @@ impl ScreenRotation {
             travel,
             pullback,
             previous_uv,
+            locked,
         }
     }
 
@@ -155,11 +163,6 @@ impl ScreenRotation {
         if p >= 1. {
             return None;
         }
-        let pose = self.pose(p);
-        let (sin, cos) = pose.angle.sin_cos();
-        let radius = (18. * scale).min(pose.width.min(pose.height) * 0.08) * pose.radius;
-        // Cross-fade only around peak velocity, not while text is settling.
-        let t = ((p - 0.42) / 0.18).clamp(0., 1.);
         let mut elem = self.effect.render(
             None,
             RenderParams {
@@ -172,6 +175,30 @@ impl ScreenRotation {
             0.,
             1.,
         );
+        if self.locked {
+            // A lock surface fills the screen. A shrinking card would expose the
+            // compositor's lock color around it, so rotate a fullscreen crop of the
+            // previous lock frame into the live one instead.
+            let angle = self.travel * (1. - p);
+            let (sin, cos) = angle.sin_cos();
+            let previous = self.previous.size().to_f64();
+            let t = ((p - 0.30) / 0.40).clamp(0., 1.);
+            elem.rotation = Some(RotationFrame {
+                previous: self.previous.clone(),
+                previous_uv: [0.; 4],
+                rotation: (cos as f32, sin as f32),
+                shape: [previous.w as f32, previous.h as f32, 0., 0.],
+                handoff: (t * t * (3. - 2. * t)) as f32,
+                backdrop: [0.; 4],
+                fullscreen: true,
+            });
+            return Some(elem);
+        }
+        let pose = self.pose(p);
+        let (sin, cos) = pose.angle.sin_cos();
+        let radius = (18. * scale).min(pose.width.min(pose.height) * 0.08) * pose.radius;
+        // Cross-fade only around peak velocity, not while text is settling.
+        let t = ((p - 0.42) / 0.18).clamp(0., 1.);
         elem.rotation = Some(RotationFrame {
             previous: self.previous.clone(),
             previous_uv: self.previous_uv,
@@ -185,6 +212,7 @@ impl ScreenRotation {
             ],
             handoff: (t * t * (3. - 2. * t)) as f32,
             backdrop: backdrop.color().components(),
+            fullscreen: false,
         });
         Some(elem)
     }
@@ -225,6 +253,7 @@ impl RotationFrame {
                 Uniform::new("rotation", self.rotation),
                 Uniform::new("shape", self.shape),
                 Uniform::new("backdrop", self.backdrop),
+                Uniform::new("fullscreen", if self.fullscreen { 1.0f32 } else { 0.0f32 }),
             ]),
             textures,
             Kind::Unspecified,

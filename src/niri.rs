@@ -10244,6 +10244,7 @@ impl Niri {
             old,
             transform,
             state.screen_rotation.as_ref(),
+            matches!(&self.lock_state, LockState::Locked(_)),
         ))
     }
 
