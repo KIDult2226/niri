@@ -37,6 +37,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup::{self,
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
     ext_session_lock_v1::ExtSessionLockV1,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
@@ -64,9 +65,9 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 
-use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::{self, WlSubsurface};
+use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
@@ -104,6 +105,8 @@ pub struct State {
     pub foreign_toplevels: Vec<ForeignToplevel>,
     pub seat: Option<WlSeat>,
     pub session_lock_manager: Option<ExtSessionLockManagerV1>,
+    pub ext_session_lock: Option<ExtSessionLockV1>,
+    pub lock_surfaces: Vec<LockSurface>,
     pub popups: Vec<Popup>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
@@ -175,6 +178,16 @@ pub struct LayerSurface {
     pub close_requested: bool,
 
     pub configures_looked_at: usize,
+}
+
+pub struct LockSurface {
+    pub qh: QueueHandle<State>,
+    pub spbm: WpSinglePixelBufferManagerV1,
+
+    pub surface: WlSurface,
+    pub lock_surface: ExtSessionLockSurfaceV1,
+    pub viewport: WpViewport,
+    pub configures_received: Vec<(u32, (u32, u32))>,
 }
 
 #[derive(Debug, Default)]
@@ -387,6 +400,8 @@ impl Client {
             foreign_toplevels: Vec::new(),
             seat: None,
             session_lock_manager: None,
+            ext_session_lock: None,
+            lock_surfaces: Vec::new(),
             popups: Vec::new(),
             spbm: None,
             viewporter: None,
@@ -642,6 +657,22 @@ impl Client {
         self.state.layer(surface)
     }
 
+    pub fn request_lock(&mut self) {
+        self.state.request_lock();
+    }
+
+    pub fn create_lock_surface(&mut self, output: &WlOutput) -> &mut LockSurface {
+        self.state.create_lock_surface(output)
+    }
+
+    pub fn lock_surface(&mut self, surface: &WlSurface) -> &mut LockSurface {
+        self.state.lock_surface(surface)
+    }
+
+    pub fn unlock_session(&mut self) {
+        self.state.unlock_session();
+    }
+
     pub fn output(&mut self, name: &str) -> WlOutput {
         self.state
             .outputs
@@ -743,6 +774,54 @@ impl State {
             .iter_mut()
             .find(|w| w.surface == *surface)
             .unwrap()
+    }
+
+    pub fn request_lock(&mut self) {
+        let manager = self.session_lock_manager.as_ref().unwrap();
+        let lock = manager.lock(&self.qh, ());
+        self.ext_session_lock = Some(lock);
+    }
+
+    pub fn create_lock_surface(&mut self, output: &WlOutput) -> &mut LockSurface {
+        if self.ext_session_lock.is_none() {
+            self.request_lock();
+        }
+        let surface = self.create_surface();
+        let lock_surface = self.ext_session_lock.as_ref().unwrap().get_lock_surface(
+            &surface,
+            output,
+            &self.qh,
+            (),
+        );
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .unwrap()
+            .get_viewport(&surface, &self.qh, ());
+
+        self.lock_surfaces.push(LockSurface {
+            qh: self.qh.clone(),
+            spbm: self.spbm.clone().unwrap(),
+
+            surface,
+            lock_surface,
+            viewport,
+            configures_received: Vec::new(),
+        });
+        self.lock_surfaces.last_mut().unwrap()
+    }
+
+    pub fn lock_surface(&mut self, surface: &WlSurface) -> &mut LockSurface {
+        self.lock_surfaces
+            .iter_mut()
+            .find(|lock_surface| lock_surface.surface == *surface)
+            .unwrap()
+    }
+
+    pub fn unlock_session(&mut self) {
+        if let Some(lock) = self.ext_session_lock.as_ref() {
+            lock.unlock_and_destroy();
+        }
     }
 
     pub fn recent_keyboard_events(
@@ -973,6 +1052,27 @@ impl Surface {
             write!(buf, "{event}").unwrap();
         }
         buf
+    }
+}
+
+impl LockSurface {
+    pub fn commit(&self) {
+        self.surface.commit();
+    }
+
+    pub fn ack_last(&self) {
+        let serial = self.configures_received.last().unwrap().0;
+        self.lock_surface.ack_configure(serial);
+    }
+
+    pub fn attach_color(&self, r: u32, g: u32, b: u32, a: u32) {
+        let buffer = self.spbm.create_u32_rgba_buffer(r, g, b, a, &self.qh, ());
+        self.surface.attach(Some(&buffer), 0, 0);
+    }
+
+    pub fn fit_last_configure(&self) {
+        let (_, (width, height)) = *self.configures_received.last().unwrap();
+        self.viewport.set_destination(width as i32, height as i32);
     }
 }
 
@@ -1344,6 +1444,35 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
         _qhandle: &QueueHandle<Self>,
     ) {
         unreachable!()
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtSessionLockSurfaceV1,
+        event: <ExtSessionLockSurfaceV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                let lock_surface = state
+                    .lock_surfaces
+                    .iter_mut()
+                    .find(|lock_surface| lock_surface.lock_surface == *proxy)
+                    .unwrap();
+                lock_surface
+                    .configures_received
+                    .push((serial, (width, height)));
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

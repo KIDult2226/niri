@@ -28,11 +28,17 @@ struct Panel {
 }
 
 impl Panel {
-    fn config(extra: &str) -> Config {
+    fn config_with(extra: &str, desktop_color: Option<&str>) -> Config {
+        let layout_color =
+            desktop_color.map_or_else(String::new, |c| format!("background-color \"{c}\";"));
+        let overview_color = desktop_color.map_or_else(String::new, |c| {
+            format!("overview {{ backdrop-color \"{c}\"; }}")
+        });
         Config::parse_mem(&format!(
             r#"
-            layout {{ gaps 0; border {{ off; }}; focus-ring {{ off; }}; shadow {{ off; }}; }}
+            layout {{ gaps 0; border {{ off; }}; focus-ring {{ off; }}; shadow {{ off; }}; {layout_color} }}
             hotkey-overlay {{ skip-at-startup; }}
+            {overview_color}
             window-rule {{ block-out-from "screen-capture"; }}
             output "headless-1" {{ scale 1.25; }}
             animations {{ window-open {{ off; }}; {extra} }}
@@ -41,8 +47,20 @@ impl Panel {
         .unwrap()
     }
 
+    fn config(extra: &str) -> Config {
+        Self::config_with(extra, None)
+    }
+
     fn new(extra: &str) -> Self {
-        let mut f = Fixture::with_config(Self::config(extra));
+        Self::new_with_config(Self::config(extra))
+    }
+
+    fn new_with_desktop(extra: &str) -> Self {
+        Self::new_with_config(Self::config_with(extra, Some("#ff00ff")))
+    }
+
+    fn new_with_config(config: Config) -> Self {
+        let mut f = Fixture::with_config(config);
         f.niri_state().backend.headless().add_renderer().unwrap();
         f.add_output(1, (400, 240));
         let output = f.niri_output(1);
@@ -100,6 +118,82 @@ impl Panel {
             .apply_transient_output_config("headless-1", OutputAction::Transform { transform });
     }
 
+    fn create_lock_surface(&mut self) -> WlSurface {
+        let output = self.f.client(self.client).output("headless-1");
+        let surface = {
+            let client = self.f.client(self.client);
+            client.create_lock_surface(&output).surface.clone()
+        };
+        self.f.double_roundtrip(self.client);
+        surface
+    }
+
+    fn map_lock_surface(&mut self, color: (u32, u32, u32, u32)) -> WlSurface {
+        let surface = self.create_lock_surface();
+        self.ack_lock_surface(&surface, color);
+        assert!(matches!(
+            self.f.niri().lock_state,
+            crate::niri::LockState::Locked(_)
+        ));
+        surface
+    }
+
+    fn map_lock_surface_until_locking(&mut self, color: (u32, u32, u32, u32)) -> WlSurface {
+        let surface = self.create_lock_surface();
+        {
+            let client = self.f.client(self.client);
+            let lock_surface = client.lock_surface(&surface);
+            lock_surface.ack_last();
+            lock_surface.attach_color(color.0, color.1, color.2, color.3);
+            lock_surface.fit_last_configure();
+            lock_surface.commit();
+            client.connection.flush().unwrap();
+        }
+        let server = &mut self.f.state.server;
+        server
+            .event_loop
+            .dispatch(Duration::ZERO, &mut server.state)
+            .unwrap();
+        assert!(matches!(
+            self.f.niri().lock_state,
+            crate::niri::LockState::Locking(_)
+        ));
+        surface
+    }
+
+    fn ack_lock_surface(&mut self, surface: &WlSurface, color: (u32, u32, u32, u32)) {
+        {
+            let client = self.f.client(self.client);
+            let lock_surface = client.lock_surface(surface);
+            lock_surface.ack_last();
+            lock_surface.attach_color(color.0, color.1, color.2, color.3);
+            lock_surface.fit_last_configure();
+            lock_surface.commit();
+        }
+        self.f.double_roundtrip(self.client);
+    }
+
+    fn resize_lock_surface(&mut self, surface: &WlSurface, color: (u32, u32, u32, u32)) {
+        self.f.double_roundtrip(self.client);
+        self.ack_lock_surface(surface, color);
+    }
+
+    fn destroy_lock_surface_role(&mut self, surface: &WlSurface) {
+        {
+            let client = self.f.client(self.client);
+            client.lock_surface(surface).lock_surface.destroy();
+        }
+        self.f.double_roundtrip(self.client);
+    }
+
+    fn unlock(&mut self) {
+        {
+            let client = self.f.client(self.client);
+            client.unlock_session();
+        }
+        self.f.double_roundtrip(self.client);
+    }
+
     fn frame(&mut self, ms: u64) -> Vec<u8> {
         set_time(self.f.niri(), Duration::from_millis(ms));
         self.f.niri().advance_animations();
@@ -140,8 +234,49 @@ fn difference(a: &[u8], b: &[u8]) -> usize {
 fn red(frame: &[u8]) -> usize {
     frame
         .chunks_exact(4)
-        .filter(|p| p[0] > 190 && p[1] < 60)
+        .filter(|p| p[0] > 190 && p[1] < 60 && p[2] < 60)
         .count()
+}
+
+fn green(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| p[1] > 190 && p[0] < 60 && p[2] < 60)
+        .count()
+}
+
+fn blue(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| p[2] > 190 && p[0] < 60 && p[1] < 60)
+        .count()
+}
+
+fn magenta(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| p[0] > 190 && p[1] < 60 && p[2] > 190)
+        .count()
+}
+
+fn blue_green_mix(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| p[0] < 60 && p[1] > 60 && p[1] < 235 && p[2] > 60 && p[2] < 235)
+        .count()
+}
+
+fn assert_lock_backdrop(frame: &[u8]) {
+    for (i, pixel) in frame.chunks_exact(4).enumerate() {
+        let x = i % 400;
+        let y = i / 400;
+        if x == 0 || x == 399 || y == 0 || y == 239 {
+            assert!(
+                pixel[0] < 190 && pixel[1] < 150 && pixel[2] < 190,
+                "outer lock backdrop leaked at {i}: {pixel:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -289,4 +424,159 @@ fn egl_motion_opt_out_and_no_op_have_no_stale_frame() {
     let before = panel.frame(0);
     panel.turn(Transform::Normal);
     assert_eq!(difference(&before, &panel.frame(110)), 0);
+}
+
+#[test]
+fn egl_locked_rotation_animates_the_locked_surface_only() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    let before = panel.frame(0);
+    assert_eq!(red(&before), 0);
+    assert_eq!(magenta(&before), 0);
+    assert!(blue(&before) > 5000);
+
+    panel.turn(Transform::_90);
+    assert_eq!(difference(&before, &panel.frame(0)), 0);
+
+    panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let moving = panel.frame(100);
+    let mid = panel.frame(200);
+    let settling = panel.frame(300);
+    let after = panel.frame(400);
+
+    assert!(difference(&before, &moving) > 1000);
+    assert!(difference(&moving, &mid) > 1000);
+    assert!(difference(&settling, &after) > 1000);
+    assert_eq!(difference(&after, &panel.frame(401)), 0);
+
+    for frame in [&before, &moving, &mid, &settling, &after] {
+        assert_eq!(
+            red(frame),
+            0,
+            "unlocked desktop window leaked into locked rotation"
+        );
+        assert_eq!(
+            magenta(frame),
+            0,
+            "unlocked desktop backdrop leaked into locked rotation"
+        );
+    }
+    for frame in [&moving, &mid, &settling] {
+        assert_lock_backdrop(frame);
+    }
+    assert!(blue(&moving) > 0);
+    assert_eq!(green(&moving), 0);
+    assert_eq!(blue(&mid), 0);
+    assert_eq!(green(&mid), 0);
+    assert!(
+        blue_green_mix(&mid) > 1000,
+        "midpoint must show the old-blue to live-green crossfade"
+    );
+    assert_eq!(blue(&settling), 0);
+    assert!(green(&settling) > 2000);
+    assert!(green(&after) > 5000);
+    assert_eq!(blue(&after), 0);
+}
+
+#[test]
+fn egl_locked_rotation_is_not_captured_and_clears_on_unlock() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    let before = panel.frame(0);
+    assert_eq!(red(&before), 0);
+    assert_eq!(magenta(&before), 0);
+    assert!(blue(&before) > 5000);
+
+    panel.turn(Transform::_90);
+    assert_eq!(difference(&before, &panel.frame(0)), 0);
+    panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
+    let mid = panel.frame(200);
+    assert!(difference(&before, &mid) > 1000);
+    assert_eq!(blue(&mid), 0);
+    assert_eq!(green(&mid), 0);
+    assert!(blue_green_mix(&mid) > 1000);
+
+    for target in [RenderTarget::ScreenCapture, RenderTarget::Screencast] {
+        let capture = panel.pixels(target);
+        assert_eq!(red(&capture), 0);
+        assert_eq!(magenta(&capture), 0);
+        assert_eq!(blue(&capture), 0);
+        assert!(green(&capture) > 5000);
+        assert!(difference(&mid, &capture) > 1000);
+    }
+
+    panel.unlock();
+    let unlocked = panel.frame(200);
+    assert_eq!(blue(&unlocked), 0);
+    assert!(red(&unlocked) > 2000);
+    assert!(magenta(&unlocked) > 5000);
+    assert!(difference(&mid, &unlocked) > 1000);
+}
+
+#[test]
+fn egl_replacing_a_lock_surface_drops_the_old_locked_transition() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let first = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
+    let before = panel.frame(0);
+    assert_eq!(red(&before), 0);
+    assert_eq!(magenta(&before), 0);
+    assert!(blue(&before) > 5000);
+
+    panel.turn(Transform::_90);
+    assert_eq!(difference(&before, &panel.frame(0)), 0);
+    panel.resize_lock_surface(&first, (0, 0, u32::MAX, u32::MAX));
+    let mid = panel.frame(100);
+    assert!(difference(&before, &mid) > 1000);
+    assert_eq!(magenta(&mid), 0);
+    assert_eq!(red(&mid), 0);
+
+    panel.destroy_lock_surface_role(&first);
+    let second = panel.map_lock_surface((0, u32::MAX, 0, u32::MAX));
+    assert_ne!(first, second);
+
+    let replaced = panel.frame(100);
+    assert_eq!(blue(&replaced), 0);
+    assert_eq!(magenta(&replaced), 0);
+    assert_eq!(red(&replaced), 0);
+    assert!(green(&replaced) > 5000);
+    assert_eq!(difference(&replaced, &panel.frame(500)), 0);
+}
+
+#[test]
+fn egl_screen_rotation_rejects_waiting_and_locking_states() {
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    panel.f.client(panel.client).request_lock();
+    panel.f.double_roundtrip(panel.client);
+    assert!(panel.f.niri().is_locking_or_locked());
+    assert!(!panel.f.niri().is_locked());
+    assert!(matches!(
+        panel.f.niri().lock_state,
+        crate::niri::LockState::WaitingForSurfaces { .. }
+    ));
+    panel.turn(Transform::_90);
+    let waiting = panel.frame(0);
+    assert!(magenta(&waiting) > 5000);
+    assert_eq!(difference(&waiting, &panel.frame(200)), 0);
+
+    let mut panel =
+        Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
+    let _lock = panel.map_lock_surface_until_locking((0, 0, u32::MAX, u32::MAX));
+    assert!(panel.f.niri().is_locking_or_locked());
+    assert!(matches!(
+        panel.f.niri().lock_state,
+        crate::niri::LockState::Locking(_)
+    ));
+    panel.turn(Transform::_90);
+    let locking = panel.frame(0);
+    assert_eq!(red(&locking), 0);
+    assert_eq!(magenta(&locking), 0);
+    assert_eq!(difference(&locking, &panel.frame(200)), 0);
+    assert!(matches!(
+        panel.f.niri().lock_state,
+        crate::niri::LockState::Locking(_)
+    ));
 }
