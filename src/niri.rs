@@ -6756,13 +6756,24 @@ impl Niri {
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
 
+        let locked = self.is_locked();
         let lock_state = &self.lock_state;
-        for state in self.output_state.values_mut() {
+        for (output, state) in self.output_state.iter_mut() {
             if state.screen_rotation.is_some() && rotation_backdrop(lock_state, state).is_none() {
                 state.screen_rotation = None;
             }
             if let Some(rotation) = &mut state.screen_rotation {
-                if rotation.advance() {
+                let live_ready = if locked {
+                    let configured = output_size(output).to_i32_round();
+                    state.lock_surface.as_ref().is_some_and(|surface| {
+                        surface.with_committed_state(|state| {
+                            state.is_some_and(|state| state.size == Some(configured))
+                        })
+                    })
+                } else {
+                    true
+                };
+                if rotation.advance(live_ready) {
                     state.screen_rotation = None;
                 }
             }
