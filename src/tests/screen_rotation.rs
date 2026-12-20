@@ -275,6 +275,13 @@ fn lock_backdrop(frame: &[u8]) -> usize {
         .count()
 }
 
+fn rotation_matte(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(4)
+        .filter(|p| p[0].abs_diff(38) <= 3 && p[1].abs_diff(38) <= 3 && p[2].abs_diff(38) <= 3)
+        .count()
+}
+
 #[test]
 fn egl_lock_surface_reconfigures_with_the_output_transform() {
     let mut panel =
@@ -461,7 +468,7 @@ fn egl_locked_rotation_animates_the_locked_surface_only() {
 
     assert!(difference(&moving, &mid) > 1000);
     assert!(difference(&mid, &settling) > 1000);
-    assert_eq!(difference(&settling, &after), 0);
+    assert!(difference(&settling, &after) > 1000);
     assert_eq!(difference(&after, &panel.frame(401)), 0);
 
     for frame in [&before, &moving, &mid, &settling, &after] {
@@ -478,25 +485,29 @@ fn egl_locked_rotation_animates_the_locked_surface_only() {
         assert_eq!(
             lock_backdrop(frame),
             0,
-            "locked rotation must stay fullscreen instead of exposing the lock backdrop"
+            "locked rotation must not expose the red lock fallback"
         );
     }
     assert!(blue(&moving) > 2000);
     assert_eq!(green(&moving), 0);
+    assert!(rotation_matte(&moving) > 1000);
     assert_eq!(blue(&mid), 0);
     assert_eq!(green(&mid), 0);
     assert!(
         blue_green_mix(&mid) > 1000,
         "midpoint must show the old-blue to live-green crossfade"
     );
+    assert!(rotation_matte(&mid) > 1000);
     assert_eq!(blue(&settling), 0);
     assert!(green(&settling) > 5000);
+    assert!(rotation_matte(&settling) > 0);
     assert!(green(&after) > 5000);
     assert_eq!(blue(&after), 0);
+    assert_eq!(rotation_matte(&after), 0);
 }
 
 #[test]
-fn egl_locked_rotation_keeps_the_surface_fullscreen() {
+fn egl_locked_rotation_moves_like_the_desktop_over_a_neutral_matte() {
     let mut panel =
         Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
     let lock = panel.map_lock_surface((0, 0, u32::MAX, u32::MAX));
@@ -526,6 +537,7 @@ fn egl_locked_rotation_keeps_the_surface_fullscreen() {
     let start = panel.frame(0);
     assert_eq!(difference(&before, &start), 0);
     assert_eq!(lock_backdrop(&start), 0);
+    assert_eq!(rotation_matte(&start), 0);
 
     panel.f.double_roundtrip(panel.client);
     {
@@ -554,7 +566,7 @@ fn egl_locked_rotation_keeps_the_surface_fullscreen() {
     assert!(difference(&before, &moving) > 1000);
     assert!(difference(&moving, &mid) > 1000);
     assert!(difference(&mid, &settling) > 1000);
-    assert_eq!(difference(&settling, &after), 0);
+    assert!(difference(&settling, &after) > 1000);
     assert!(difference(&before, &after) > 1000);
 
     for frame in [&before, &start, &moving, &mid, &settling, &after] {
@@ -563,18 +575,21 @@ fn egl_locked_rotation_keeps_the_surface_fullscreen() {
         assert_eq!(
             lock_backdrop(frame),
             0,
-            "lock backdrop must never appear, even mid-rotation"
+            "the red lock fallback must never appear, even mid-rotation"
         );
     }
     assert!(blue(&moving) > 5000);
     assert_eq!(green(&moving), 0);
+    assert!(rotation_matte(&moving) > 1000);
     assert_eq!(blue(&mid), 0);
     assert_eq!(green(&mid), 0);
-    assert!(blue_green_mix(&mid) > 1000);
+    assert!(rotation_matte(&mid) > 1000);
     assert_eq!(blue(&settling), 0);
     assert!(green(&settling) > 5000);
+    assert!(rotation_matte(&settling) > 0);
     assert_eq!(blue(&after), 0);
     assert!(green(&after) > 5000);
+    assert_eq!(rotation_matte(&after), 0);
     assert_eq!(difference(&after, &panel.pixels(RenderTarget::ScreenCapture)), 0);
 }
 
@@ -586,37 +601,35 @@ fn egl_locked_rotation_waits_for_lock_surface_reconfigure() {
     let before = panel.frame(0);
     panel.turn(Transform::_90);
 
-    // The client has not acked the new lock-surface configure yet. Keep the
-    // fullscreen old frame even past the normal animation duration.
-    let held = panel.frame(100);
-    let held_past_duration = panel.frame(500);
-    for frame in [&held, &held_past_duration] {
-        assert_eq!(difference(&before, frame), 0);
+    // The old card starts moving immediately, then holds at the handoff point
+    // until the lock client commits a new buffer for the rotated output.
+    let moving = panel.frame(100);
+    let held = panel.frame(170);
+    let held_past_duration = panel.frame(600);
+    for frame in [&moving, &held, &held_past_duration] {
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
         assert_eq!(green(frame), 0);
+        assert!(blue(frame) > 1000);
+        assert!(rotation_matte(frame) > 1000);
     }
+    assert!(difference(&before, &moving) > 1000);
+    assert_eq!(difference(&held, &held_past_duration), 0);
 
     panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
-    let moving = panel.frame(600);
-    let mid = panel.frame(700);
-    let settling = panel.frame(800);
+    let resuming = panel.frame(650);
+    let settling = panel.frame(700);
     let after = panel.frame(1000);
-    for frame in [&moving, &mid, &settling, &after] {
+    for frame in [&resuming, &settling, &after] {
         assert_eq!(red(frame), 0);
         assert_eq!(magenta(frame), 0);
         assert_eq!(lock_backdrop(frame), 0);
     }
-    assert!(blue(&moving) > 5000);
-    assert_eq!(green(&moving), 0);
-    assert_eq!(blue(&mid), 0);
-    assert_eq!(green(&mid), 0);
-    assert!(blue_green_mix(&mid) > 1000);
-    assert_eq!(blue(&settling), 0);
-    assert!(green(&settling) > 5000);
+    assert!(difference(&held_past_duration, &resuming) > 1000);
     assert_eq!(blue(&after), 0);
     assert!(green(&after) > 5000);
+    assert_eq!(rotation_matte(&after), 0);
     assert_eq!(
         difference(&after, &panel.pixels(RenderTarget::ScreenCapture)),
         0

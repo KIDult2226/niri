@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
+use std::time::Duration;
 
 use smithay::backend::renderer::element::{Element, Kind, RenderElement};
 use smithay::backend::renderer::gles::{
@@ -18,6 +19,13 @@ use super::shaders::{ProgramType, Shaders};
 use super::solid_color::SolidColorBuffer;
 use crate::animation::Animation;
 
+/// Match niri's default desktop backdrop so locked rotation keeps the desktop
+/// card motion without flashing the red lock fallback color.
+const LOCKED_ROTATION_BACKDROP: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
+/// The locked transition starts crossfading to the live frame here. Hold the
+/// old card at this point if the lock client has not redrawn for the new size.
+const LIVE_HANDOFF_START: f64 = 0.42;
+
 #[derive(Debug)]
 pub(crate) struct ScreenRotation {
     effect: FramebufferEffect,
@@ -29,7 +37,8 @@ pub(crate) struct ScreenRotation {
     pullback: f64,
     previous_uv: [f32; 4],
     locked: bool,
-    locked_waiting: bool,
+    live_ready: bool,
+    hold_elapsed: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -48,7 +57,6 @@ pub(super) struct RotationFrame {
     shape: [f32; 4],
     handoff: f32,
     backdrop: [f32; 4],
-    fullscreen: bool,
 }
 
 fn shortest(angle: f64) -> f64 {
@@ -101,11 +109,7 @@ impl ScreenRotation {
             (-sin * start.height / size.w) as f32,
             (cos * start.height / size.h) as f32,
         ];
-        let travel = if locked {
-            delta
-        } else {
-            shortest(delta + start.angle)
-        };
+        let travel = shortest(delta + start.angle);
         // Hold a half-turn back through both diagonals instead of zooming twice.
         let pullback = (-travel.cos()).max(0.) * (width.hypot(height) / width.min(height) - 1.);
         Self {
@@ -118,7 +122,8 @@ impl ScreenRotation {
             pullback,
             previous_uv,
             locked,
-            locked_waiting: locked,
+            live_ready: !locked,
+            hold_elapsed: None,
         }
     }
 
@@ -153,14 +158,22 @@ impl ScreenRotation {
 
     pub fn advance(&mut self, live_ready: bool) -> bool {
         self.effect.damage();
-        self.locked_waiting = self.locked && !live_ready;
-        if self.locked_waiting {
-            // The lock client redraws for the new output size asynchronously.
-            // Hold the old snapshot fullscreen until that frame can cover the
-            // output, then play the rotation from the start instead of
-            // crossfading into a half-sized lock surface over the lock color.
-            self.animation = self.animation.restarted(0., 1., 0.);
-            return false;
+        if self.locked {
+            self.live_ready = live_ready;
+            if !live_ready {
+                // The lock client redraws for the new output size asynchronously.
+                // Let the old card start turning immediately, but hold it at the
+                // handoff point instead of sampling a half-sized live lock frame.
+                if self.hold_elapsed.is_none() && self.progress() >= LIVE_HANDOFF_START {
+                    self.hold_elapsed = Some(self.animation.elapsed());
+                }
+                if let Some(elapsed) = self.hold_elapsed {
+                    self.animation.set_elapsed(elapsed);
+                    return false;
+                }
+            } else {
+                self.hold_elapsed = None;
+            }
         }
         self.animation.is_clamped_done()
     }
@@ -170,11 +183,10 @@ impl ScreenRotation {
         backdrop: &SolidColorBuffer,
         scale: f64,
     ) -> Option<FramebufferEffectElement> {
-        let p = if self.locked_waiting {
-            0.
-        } else {
-            self.progress()
-        };
+        let mut p = self.progress();
+        if self.locked && !self.live_ready {
+            p = p.min(LIVE_HANDOFF_START);
+        }
         if p >= 1. {
             return None;
         }
@@ -190,30 +202,20 @@ impl ScreenRotation {
             0.,
             1.,
         );
-        if self.locked {
-            // A lock surface fills the screen. A shrinking card would expose the
-            // compositor's lock color around it, so rotate a fullscreen crop of the
-            // previous lock frame into the live one instead.
-            let angle = self.travel * (1. - p);
-            let (sin, cos) = angle.sin_cos();
-            let previous = self.previous.size().to_f64();
-            let t = ((p - 0.30) / 0.40).clamp(0., 1.);
-            elem.rotation = Some(RotationFrame {
-                previous: self.previous.clone(),
-                previous_uv: [0.; 4],
-                rotation: (cos as f32, sin as f32),
-                shape: [previous.w as f32, previous.h as f32, 0., 0.],
-                handoff: (t * t * (3. - 2. * t)) as f32,
-                backdrop: [0.; 4],
-                fullscreen: true,
-            });
-            return Some(elem);
-        }
         let pose = self.pose(p);
         let (sin, cos) = pose.angle.sin_cos();
         let radius = (18. * scale).min(pose.width.min(pose.height) * 0.08) * pose.radius;
         // Cross-fade only around peak velocity, not while text is settling.
-        let t = ((p - 0.42) / 0.18).clamp(0., 1.);
+        let t = if self.locked && !self.live_ready {
+            0.
+        } else {
+            ((p - LIVE_HANDOFF_START) / 0.18).clamp(0., 1.)
+        };
+        let backdrop = if self.locked {
+            LOCKED_ROTATION_BACKDROP
+        } else {
+            backdrop.color().components()
+        };
         elem.rotation = Some(RotationFrame {
             previous: self.previous.clone(),
             previous_uv: self.previous_uv,
@@ -226,8 +228,7 @@ impl ScreenRotation {
                 if self.start.radius > 0. { 1. } else { 0. },
             ],
             handoff: (t * t * (3. - 2. * t)) as f32,
-            backdrop: backdrop.color().components(),
-            fullscreen: false,
+            backdrop,
         });
         Some(elem)
     }
@@ -268,7 +269,6 @@ impl RotationFrame {
                 Uniform::new("rotation", self.rotation),
                 Uniform::new("shape", self.shape),
                 Uniform::new("backdrop", self.backdrop),
-                Uniform::new("fullscreen", if self.fullscreen { 1.0f32 } else { 0.0f32 }),
             ]),
             textures,
             Kind::Unspecified,
