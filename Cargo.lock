@@ -1805,8 +1805,8 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libdisplay-info"
-version = "0.3.0"
-source = "git+https://github.com/PolyMeilex/libdisplay-info-rs?rev=a2890463af474e4ec3f0037d54d53caba2b9f38b#a2890463af474e4ec3f0037d54d53caba2b9f38b"
+version = "0.4.0"
+source = "git+https://github.com/ArthurHeymans/libdisplay-info-rs?rev=3911e0344bb2db5839f2c646d25e8c2a8b5223d9#3911e0344bb2db5839f2c646d25e8c2a8b5223d9"
 dependencies = [
  "bitflags",
  "libc",
@@ -1818,7 +1818,7 @@ dependencies = [
 [[package]]
 name = "libdisplay-info-derive"
 version = "0.1.1"
-source = "git+https://github.com/PolyMeilex/libdisplay-info-rs?rev=a2890463af474e4ec3f0037d54d53caba2b9f38b#a2890463af474e4ec3f0037d54d53caba2b9f38b"
+source = "git+https://github.com/ArthurHeymans/libdisplay-info-rs?rev=3911e0344bb2db5839f2c646d25e8c2a8b5223d9#3911e0344bb2db5839f2c646d25e8c2a8b5223d9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1827,8 +1827,8 @@ dependencies = [
 
 [[package]]
 name = "libdisplay-info-sys"
-version = "0.3.0"
-source = "git+https://github.com/PolyMeilex/libdisplay-info-rs?rev=a2890463af474e4ec3f0037d54d53caba2b9f38b#a2890463af474e4ec3f0037d54d53caba2b9f38b"
+version = "0.4.0"
+source = "git+https://github.com/ArthurHeymans/libdisplay-info-rs?rev=3911e0344bb2db5839f2c646d25e8c2a8b5223d9#3911e0344bb2db5839f2c646d25e8c2a8b5223d9"
 dependencies = [
  "semver",
  "system-deps",
@@ -3264,7 +3264,7 @@ checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/KIDult2226/smithay.git?rev=7089497600c084feb839d13e54f38589a48d2013#7089497600c084feb839d13e54f38589a48d2013"
+source = "git+https://github.com/KIDult2226/smithay.git?rev=9d669a11d4850b741a3a77e7f8e634791b9503b5#9d669a11d4850b741a3a77e7f8e634791b9503b5"
 dependencies = [
  "aliasable",
  "appendlist",
@@ -3342,7 +3342,7 @@ dependencies = [
 [[package]]
 name = "smithay-drm-extras"
 version = "0.1.0"
-source = "git+https://github.com/KIDult2226/smithay.git?rev=7089497600c084feb839d13e54f38589a48d2013#7089497600c084feb839d13e54f38589a48d2013"
+source = "git+https://github.com/KIDult2226/smithay.git?rev=9d669a11d4850b741a3a77e7f8e634791b9503b5#9d669a11d4850b741a3a77e7f8e634791b9503b5"
 dependencies = [
  "drm",
  "libdisplay-info",
@@ -3457,7 +3457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -3664,7 +3664,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab27f167b093214c68413a2e0bcd318f0591af475597405ff68138ba0a433379"
 dependencies = [
  "cc",
- "windows-targets 0.48.5",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -4064,7 +4064,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
