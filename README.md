@@ -1,3 +1,47 @@
+> [!IMPORTANT]
+> **Y900 / 8E (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
+>
+> **通用 / Universal**
+> - Touch gesture suite (edge/corner/bottom gestures, finger-count discretes, hold-swipe resize, touch-stream cancellation/latch); touch + pen + mouse + keyboard parity.
+> - Genie/OpenMorph window open/close/minimize animations, launch placeholders and launch hints, whole-screen rotation, HDR state sync, text-input-v3 retap, half-resolution blur.
+> - Smithay nested-output touch coordinate integration; screenshot/recording isolation; native minimize.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Validated for Y900 3x HiDPI 3840x2560@120 dual-DSI panel; Dux launch-placeholder handoff and Y900 touch/pen gestures; panel HDR/SDR state handling.
+> - Y900 daily package name `niri-dux-touch`; gesture settings and rotation co-designed with Y900 Dux Shell.
+>
+> **Branch**: `integration/desktop` · **Release**: [`y900-20261218`](https://github.com/KIDult2226/niri/releases/tag/y900-20261218) · Current package is `niri-dux-touch-26.04.r3226.g7cc02b16-11-aarch64`.
+
+---
+
+## 总览 / Overview
+
+![Y900 niri 多工作区概览](docs/assets/y900/overview.png)
+
+实机：Lenovo Y900 13"（TB522FU / SM8750）· Arch Linux ARM64 · niri 26.04 (`7cc02b16-max214-edge227`) · 3840×2560 @120Hz 3× HiDPI。
+
+### 一眼看懂有什么改变 / At a glance
+
+| 方面 | 上游原版 | Y900 / 本 fork |
+| --- | --- | --- |
+| 触屏手势 | 无边缘/多指组合手势 | 触摸屏边缘滑动、3 指点击最大化列、4 指点击切换概览、3 指 hold 移动列/工作区，配合 Dux 手势 OSD；配置由 Dux Settings 生成 |
+| 窗口动画/预览 | 基础开关动画 | Genie/OpenMorph 开/关/最小化动画、启动占位/launch hint、Recent Windows 缩略图切换器（Workspace / Output / All 范围） |
+| 旋转/HDR | 手动配置 | 整屏旋转（`niri msg output transform`）与 HDR/SDR 状态同步；3× 平板适配 |
+| 输入 | 基础 touch | 触摸/笔/键盘一致输入、text-input-v3 重触、touch-stream 取消/锁存、拖动取消 |
+| 显示/截图 | 基础 | 半分辨率实时模糊、原生最小化、截图/录屏隔离（block-out-from）、旧帧读取防护 |
+| 设备适配 | — | Y900 3× 3840×2560 @120 双 DSI，包名 `niri-dux-touch` |
+
+### GIF 演示 / Demos
+
+| 功能 | 演示 |
+| --- | --- |
+| 触屏手势（3 指最大化列 / 边缘列左移） | ![Touch gestures](docs/assets/y900/demo-touch-gestures.gif) |
+| 窗口打开/关闭动画 | ![Window animations](docs/assets/y900/demo-window-animations.gif) |
+| Recent Windows 缩略图切换器（切到 Workspace 范围） | ![Recent windows previews](docs/assets/y900/demo-window-previews.gif) |
+| 整屏旋转（0°/90°/180°/270°） | ![Screen rotation](docs/assets/y900/demo-rotation.gif) |
+
+---
+
 <h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
 <p align="center">A scrollable-tiling Wayland compositor.</p>
 <p align="center">
