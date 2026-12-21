@@ -851,6 +851,88 @@ fn maximize_column_action_preserves_floating_fullscreen_and_no_focus() {
         .do_action(niri_config::Action::MaximizeColumn, false, InputTime::now());
 }
 
+fn fractional_output_fixture(extra_config: &str) -> (Fixture, ClientId, WlSurface) {
+    let config = Config::parse_mem(&format!(
+        r#"
+        output "headless-1" {{
+            scale 3.0
+        }}
+        {extra_config}
+        "#
+    ))
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    // 2560 / 3 = 853.333… logical pixels tall.
+    f.add_output(1, (3840, 2560));
+
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(100, 100);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    (f, id, surface)
+}
+
+#[test]
+fn open_fullscreen_rounds_fractional_output_size_up() {
+    let (mut f, id, surface) = fractional_output_fixture(
+        r#"
+        window-rule {
+            open-fullscreen true
+        }
+        "#,
+    );
+
+    let configures = f.client(id).window(&surface).format_recent_configures();
+    assert!(
+        configures.contains("size: 1280 × 854"),
+        "fractional fullscreen height must ceil to cover the output: {configures}"
+    );
+}
+
+#[test]
+fn fullscreen_request_covers_fractional_output() {
+    let (mut f, id, surface) = fractional_output_fixture("");
+    let _ = f.client(id).window(&surface).recent_configures();
+
+    let mapped = f.niri().layout.focus().unwrap();
+    let mapped_id = mapped.id();
+    let window_id = mapped.window.clone();
+    f.niri().layout.set_fullscreen(&window_id, true);
+    f.double_roundtrip(id);
+
+    let configures = f.client(id).window(&surface).format_recent_configures();
+    assert!(
+        configures.contains("size: 1280 × 854"),
+        "fullscreen configure must ceil the fractional height: {configures}"
+    );
+
+    let window = f.client(id).window(&surface);
+    window.set_size(1280, 854);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+
+    let ws = f.niri().layout.active_workspace().unwrap();
+    let (tile, tile_pos, _) = ws
+        .tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().id() == mapped_id)
+        .unwrap();
+
+    // The window starts at the top edge with no centering gap, and its physical height
+    // covers all 2560 output pixels (the overflow is clipped by the compositor).
+    assert_eq!(tile_pos.y, 0.);
+    assert_eq!(tile.window_loc().y, 0.);
+    assert!(tile.window_size().h * 3. >= 2560., "{:?}", tile.window_size());
+}
+
 fn pointer_move(f: &mut Fixture, location: Point<f64, smithay::utils::Logical>, time: u64) {
     let current = f.niri().seat.get_pointer().unwrap().current_location();
     f.niri_state()

@@ -1341,7 +1341,10 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn request_fullscreen(&mut self, animate: bool, transaction: Option<Transaction>) {
-        let size = self.view_size.to_i32_round();
+        // Round up: on fractional scaling the logical output size can be fractional, and
+        // rounding down leaves the client one or more physical pixels short of the screen.
+        // The overflow is clipped, so the fullscreen window always covers every output pixel.
+        let size = self.view_size.to_i32_ceil();
         let rules = self.window.rules();
         let size = rules.apply_max_size(size);
         let size = rules.apply_min_size(size);
