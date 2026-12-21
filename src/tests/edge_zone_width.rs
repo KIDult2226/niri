@@ -497,7 +497,7 @@ fn explicit_width_bound_corner_wins_and_unbound_corner_falls_back_to_edge() {
 }
 
 #[test]
-fn explicit_width_beats_overlay_layer_and_dock_hot_zone_then_layer_gets_normal_touch() {
+fn overlay_layer_owns_edge_touch_over_explicit_zone_and_dock_hot_zone() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, _app_surface) = map_window(&mut f, app);
@@ -510,8 +510,9 @@ fn explicit_width_beats_overlay_layer_and_dock_hot_zone_then_layer_gets_normal_t
     );
     f.niri_complete_animations();
 
-    // A full-width dock hot zone would exclude the legacy edge tracker, but the explicit
-    // exclusive hot zone has priority over Dock/layer surfaces from first down.
+    // A full-width dock hot zone exists, but the layer-shell surface under the finger owns
+    // the touch: layer surfaces (dock peek strip, top bar) take priority over the compositor
+    // edge hot zone so the surface under the finger keeps receiving input.
     let owner = Rc::new(());
     let output_name = f.niri_output(1).name();
     f.niri().set_dock_edge_zones(
@@ -526,19 +527,24 @@ fn explicit_width_beats_overlay_layer_and_dock_hot_zone_then_layer_gets_normal_t
 
     let start = bottom_center();
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
     assert!(client_touch_events(&mut f, app, &_app_surface).is_empty());
-    assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
+    let events = client_touch_events(&mut f, layer_client, &layer_surface);
+    assert!(
+        has_down(&events),
+        "overlay layer must own the edge touch: {events:?}"
+    );
     assert!(focus_is(&mut f, id));
 
     touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 10_000);
-    assert!(f.niri().touch_edge_overview_output.is_some());
-    assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
-    touch_up(&mut f, slot(0), 20_000);
     assert!(f.niri().touch_edge_overview_output.is_none());
-    assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
+    assert!(!f.niri().layout.is_overview_open());
+    touch_up(&mut f, slot(0), 20_000);
+    let events = client_touch_events(&mut f, layer_client, &layer_surface);
+    assert!(has_up(&events), "overlay layer must receive the up: {events:?}");
+    assert!(f.niri().touch_edge_overview_output.is_none());
 
-    // Outside the hot zone the layer is still hit normally and receives touch.
+    // Normal touches elsewhere keep going to the layer as well.
     let normal = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
     touch_down(&mut f, slot(0), normal, 30_000);
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
@@ -549,6 +555,39 @@ fn explicit_width_beats_overlay_layer_and_dock_hot_zone_then_layer_gets_normal_t
     touch_up(&mut f, slot(0), 40_000);
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
     assert!(has_up(&events), "layer must receive normal up: {events:?}");
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn explicit_width_still_owns_bottom_where_no_layer_surface_covers() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let app = f.add_client();
+    let (id, surface) = map_window(&mut f, app);
+    let layer_client = f.add_client();
+    // A layer that stops above the bottom edge does not take the edge touch.
+    let layer_surface = map_layer(
+        &mut f,
+        layer_client,
+        "test-overlay-top",
+        Rectangle::new(
+            Point::from((0, 0)),
+            ((W / 2) as i32, (H / 2) as i32).into(),
+        ),
+    );
+    f.niri_complete_animations();
+
+    let start = bottom_center();
+    touch_down(&mut f, slot(0), start, 0);
+    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
+
+    touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 10_000);
+    assert!(f.niri().touch_edge_overview_output.is_some());
+    assert!(f.niri().layout.is_overview_open());
+    assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
+    touch_up(&mut f, slot(0), 20_000);
+    assert!(f.niri().touch_edge_overview_output.is_none());
     assert!(focus_is(&mut f, id));
 }
 

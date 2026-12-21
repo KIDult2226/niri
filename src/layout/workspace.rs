@@ -1006,7 +1006,8 @@ impl<W: LayoutElement> Workspace<W> {
         });
         toplevel.with_pending_state(|state| {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
-                let size = self.view_size.to_i32_round();
+                // Match request_fullscreen(): ceil so fractional output sizes are fully covered.
+                let size = self.view_size.to_i32_ceil();
 
                 // We ignore the window's requested min/max here, but still apply our own.
                 let size = rules.apply_max_size(size);
