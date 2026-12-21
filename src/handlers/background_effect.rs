@@ -48,19 +48,16 @@ pub fn get_cached_blur_region(states: &SurfaceData) -> Option<Arc<Vec<Rectangle<
 fn recompute_blur_region(states: &SurfaceData, inner: &mut CachedBlurRegionInner) {
     let cached = &states.cached_state;
 
-    let rects = if let Some(arc) = &mut inner.rects {
-        if Arc::strong_count(arc) > 1 {
-            debug!("cloning rects due to non-unique reference");
-        }
-        arc
-    } else {
-        inner.rects.insert(Arc::new(Vec::new()))
-    };
-    let rects = Arc::make_mut(rects);
-
     if cached.has::<BackgroundEffectSurfaceCachedState>() {
         let mut guard = cached.get::<BackgroundEffectSurfaceCachedState>();
         if let Some(region) = &guard.current().blur_region {
+            // A renderer may retain the previous mask. The conversion clears its
+            // destination, so do not clone the contents when storage is shared.
+            let rects = inner.rects.get_or_insert_with(Default::default);
+            if Arc::get_mut(rects).is_none() {
+                *rects = Arc::new(Vec::with_capacity(rects.len()));
+            }
+            let rects = Arc::get_mut(rects).unwrap();
             region_to_non_overlapping_rects(region, rects);
         } else {
             inner.rects = None;
@@ -95,8 +92,6 @@ fn mark_blur_region_pending_dirty(wl_surface: &WlSurface) {
                     if guard.pending_dirty {
                         guard.pending_dirty = false;
                         guard.dirty = true;
-
-                        crate::render_helpers::background_effect::damage_surface(states);
                     }
                 } else {
                     error!("unexpected missing CachedBlurRegionUserData");

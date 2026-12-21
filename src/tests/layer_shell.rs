@@ -5,6 +5,9 @@ use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_lay
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, KeyboardInteractivity,
 };
+use smithay::utils::Point;
+use wayland_client::Proxy as _;
+use wayland_server::Resource as _;
 
 use super::*;
 use crate::tests::client::{LayerConfigureProps, LayerMargin};
@@ -34,6 +37,43 @@ fn simple_top_anchor() {
 
     let layer = f.client(id).layer(&surface);
     assert_snapshot!(layer.format_recent_configures(), @"size: 1920 × 50");
+}
+
+#[test]
+fn contents_under_reports_layer_surface_origin() {
+    let mut f = Fixture::new();
+    f.add_output(1, (800, 600));
+    let id = f.add_client();
+
+    let layer = f.client(id).create_layer(None, Layer::Top, "touch-origin");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Top | Anchor::Left),
+        size: Some((200, 200)),
+        margin: Some(LayerMargin {
+            top: 100,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(id);
+
+    let layer = f.client(id).layer(&surface);
+    layer.attach_new_buffer();
+    layer.set_size(200, 200);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    // The point is 50px into the surface; the origin must be the surface's top-left
+    // (margin 100), never the point itself. Touch/pointer delivery subtracts this origin,
+    // so using the point would shift every event towards the top-left of the surface.
+    let under = f.niri().contents_under(Point::from((50., 150.)));
+    let (found, origin) = under
+        .surface
+        .expect("expected the layer surface under the point");
+    assert_eq!(found.id().protocol_id(), surface.id().protocol_id());
+    assert_eq!(origin, Point::from((0., 100.)));
 }
 
 #[test]

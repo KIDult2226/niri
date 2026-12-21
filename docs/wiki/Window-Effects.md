@@ -64,6 +64,11 @@ You can disable xray with `xray false` background effect window rule.
 This gives you the normal kind of blur where everything below a window is blurred.
 Keep in mind that non-xray blur and other non-xray effects are more expensive as niri has to recompute them any time you move the window, or the contents underneath change.
 
+On high-resolution displays, set `NIRI_HALF_RES_LIVE_BLUR=1` **before starting niri** to reduce the cost of live blur.
+For regions at least 8 × 8 physical pixels, with at least three passes and an offset of at least one, niri uses half-size intermediate images in each dimension and linear filtering for the outermost pass.
+Fine patterns behind translucent surfaces may look slightly different. This does not switch to wallpaper-only blur or reduce the resolution of window contents, xray blur, or rotation snapshots.
+Unset the variable and restart niri for full-resolution intermediates.
+
 > [!WARNING]
 > Non-xray effects are currently experimental because they have some known limitations.
 >

@@ -18,6 +18,11 @@ use smithay::wayland::xdg_activation::XdgActivationToken;
 
 use crate::utils::expand_home;
 
+/// Whether the spawnserver may be started. Only the real `niri` entry point enables it: in
+/// library/test binaries `/proc/self/exe` is libtest, which does not intercept the
+/// `niri-spawnserver` arg0, so re-execing it would run the test harness recursively.
+pub static ENABLE_SPAWNSERVER: AtomicBool = AtomicBool::new(false);
+
 pub static REMOVE_ENV_RUST_BACKTRACE: AtomicBool = AtomicBool::new(false);
 pub static REMOVE_ENV_RUST_LIB_BACKTRACE: AtomicBool = AtomicBool::new(false);
 pub static CHILD_ENV: RwLock<Environment> = RwLock::new(Environment(Vec::new()));
@@ -304,6 +309,11 @@ pub fn run_spawnserver() -> anyhow::Result<()> {
 fn prepare_spawnserver() -> Option<async_process::Child> {
     let _span = tracy_client::span!();
 
+    // Never re-exec /proc/self/exe from tests or any other library entry point.
+    if !ENABLE_SPAWNSERVER.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let mut spawnserver = if std::fs::exists("/proc/self/exe").map_err(|_| ()) == Ok(true) {
         std::process::Command::new("/proc/self/exe")
     } else {
@@ -494,5 +504,16 @@ mod systemd {
             .context("could not start a scope")?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawnserver_disabled_outside_the_real_entry_point() {
+        assert!(!ENABLE_SPAWNSERVER.load(Ordering::Relaxed));
+        assert!(prepare_spawnserver().is_none());
     }
 }

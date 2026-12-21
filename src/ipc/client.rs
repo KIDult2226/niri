@@ -28,9 +28,17 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
             ensure_absolute_path(path).context("error making the path absolute")?;
         }
     }
+    if let Msg::Output {
+        action: niri_ipc::OutputAction::ColorLut { path: Some(path) },
+        ..
+    } = &mut msg
+    {
+        ensure_absolute_path(path).context("error making the path absolute")?;
+    }
 
     let request = match &msg {
         Msg::Version => Request::Version,
+        Msg::Capabilities => Request::Capabilities,
         Msg::Outputs => Request::Outputs,
         Msg::FocusedWindow => Request::FocusedWindow,
         Msg::FocusedOutput => Request::FocusedOutput,
@@ -156,6 +164,34 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
 
             println!("Compositor version: {compositor_version}");
             println!("CLI version:        {cli_version}");
+        }
+        Msg::Capabilities => {
+            let Response::Capabilities(capabilities) = response else {
+                bail!("unexpected response: expected Capabilities, got {response:?}");
+            };
+
+            if json {
+                let capabilities =
+                    serde_json::to_string(&capabilities).context("error formatting response")?;
+                println!("{capabilities}");
+            } else {
+                println!(
+                    "Native window minimization: {}",
+                    if capabilities.window_minimization {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
+                println!(
+                    "Window minimization animation: {}",
+                    if capabilities.window_minimization_animation {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
+            }
         }
         Msg::Outputs => {
             let Response::Outputs(outputs) = response else {
@@ -444,6 +480,40 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                 }
 
                 match event {
+                    Event::InteractiveMove {
+                        window_id,
+                        output,
+                        x,
+                        y,
+                        phase,
+                    } => {
+                        println!(
+                            "Window {window_id} moving on {output}: {phase:?} at ({x:.1}, {y:.1})"
+                        );
+                    }
+                    Event::SsdZonePickerRequested {
+                        window_id,
+                        output,
+                        anchor_x,
+                        anchor_y,
+                        anchor_w,
+                        anchor_h,
+                    } => {
+                        println!(
+                            "Snap picker for window {window_id} on {output}: anchor=({anchor_x:.1}, {anchor_y:.1}, {anchor_w:.1}, {anchor_h:.1})"
+                        );
+                    }
+                    Event::EdgeGestureProgress {
+                        output,
+                        zone,
+                        progress,
+                        velocity,
+                        phase,
+                    } => {
+                        println!(
+                            "Edge gesture on {output} ({zone:?}): {phase:?} progress={progress:.3} velocity={velocity:.3}"
+                        );
+                    }
                     Event::WorkspacesChanged { workspaces } => {
                         println!("Workspaces changed: {workspaces:?}");
                     }
@@ -468,6 +538,18 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     }
                     Event::WindowOpenedOrChanged { window } => {
                         println!("Window opened or changed: {window:?}");
+                    }
+                    Event::WindowPending {
+                        app_id,
+                        workspace_id,
+                        output,
+                        tile_pos,
+                        tile_size,
+                    } => {
+                        println!(
+                            "Window pending: app_id={app_id} workspace={workspace_id} \
+                             output={output} pos={tile_pos:?} size={tile_size:?}"
+                        );
                     }
                     Event::WindowClosed { id } => {
                         println!("Window closed: {id}");
@@ -524,6 +606,12 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     }
                     Event::TouchpadToggled { on } => {
                         println!("Touchpad enabled: {on}");
+                    }
+                    Event::TextInputActiveChanged { active } => {
+                        println!("Text input active: {active}");
+                    }
+                    Event::TextInputRetapped {} => {
+                        println!("Text input retapped");
                     }
                 }
             }
@@ -601,6 +689,13 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         vrr_enabled,
         logical,
         max_bpc,
+        hdr_supported,
+        hdr_active,
+        hdr_mode,
+        reference_luminance,
+        hdr_max_luminance,
+        hdr_min_luminance,
+        hdr_max_fall,
     } = output;
 
     let serial = serial.as_deref().unwrap_or("Unknown");
@@ -688,6 +783,40 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         println!("  Max bits per channel: {max_bpc}");
     }
 
+    if let Some(hdr_supported) = hdr_supported {
+        let state = match hdr_active {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        if hdr_supported {
+            println!("  HDR: supported, {state}");
+        } else {
+            println!("  HDR: not supported");
+        }
+    }
+
+    if let Some(mode) = hdr_mode {
+        let mode = match mode {
+            niri_ipc::HdrMode::Auto => "auto",
+            niri_ipc::HdrMode::On => "on",
+        };
+        println!("  HDR mode: {mode}");
+    }
+
+    if let Some(nits) = reference_luminance {
+        println!("  HDR SDR reference white: {nits} nits");
+    }
+
+    if hdr_max_luminance.is_some() || hdr_min_luminance.is_some() || hdr_max_fall.is_some() {
+        let max = hdr_max_luminance.map_or("unknown".to_string(), |v| format!("{v} nits"));
+        let min = hdr_min_luminance.map_or("unknown".to_string(), |v| {
+            format!("{} nits", v as f64 / 10000.)
+        });
+        let fall = hdr_max_fall.map_or("unknown".to_string(), |v| format!("{v} nits"));
+        println!("  HDR luminance: max {max}, min {min}, max frame-average {fall}");
+    }
+
     println!("  Available modes:");
     for (idx, mode) in modes.into_iter().enumerate() {
         let Mode {
@@ -727,6 +856,10 @@ fn print_window(window: &Window) {
         "  Is floating: {}",
         if window.is_floating { "yes" } else { "no" }
     );
+    println!(
+        "  Is minimized: {}",
+        if window.is_minimized { "yes" } else { "no" }
+    );
 
     if let Some(pid) = window.pid {
         println!("  PID: {pid}");
@@ -746,6 +879,7 @@ fn print_window(window: &Window) {
         window_size,
         tile_pos_in_workspace_view,
         window_offset_in_tile,
+        lift_y,
     } = window.layout;
 
     println!("  Layout:");
@@ -773,6 +907,9 @@ fn print_window(window: &Window) {
         fmt_rounded(window_offset_in_tile.0),
         fmt_rounded(window_offset_in_tile.1)
     );
+    if lift_y != 0.0 {
+        println!("    Temporary lift: {}", fmt_rounded(lift_y));
+    }
 }
 
 fn print_cast(cast: &Cast) {

@@ -1,5 +1,7 @@
 use core::f64;
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
@@ -16,6 +18,8 @@ use super::{
     SizeFrac, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
+use crate::layout::resize_handle::{ResizeHandle, GRIP_RADIUS};
+use crate::layout::ssd_titlebar::{self, SsdButton, SsdHit, SsdTitlebarState};
 use crate::layout::SizingMode;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
@@ -34,6 +38,10 @@ use crate::utils::transaction::Transaction;
 use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
+
+/// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
+/// card reached the window rect, reveal the window instead of keeping it invisible forever.
+const PLACEHOLDER_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Toplevel window with decorations.
 #[derive(Debug)]
@@ -83,6 +91,11 @@ pub struct Tile<W: LayoutElement> {
 
     /// The animation upon opening a window.
     open_animation: Option<OpenAnimation>,
+    /// Launch point captured for the opening animation, in output-local logical
+    /// coordinates. Kept after the animation ends so the close animation can return there.
+    open_origin: Option<Point<f64, Logical>>,
+    /// Logical icon size of the launch source (defaults to 48px).
+    open_icon_size: f64,
 
     /// The animation of the window resizing.
     resize_animation: Option<ResizeAnimation>,
@@ -99,11 +112,35 @@ pub struct Tile<W: LayoutElement> {
     /// Offset during the initial interactive move rubberband.
     pub(super) interactive_move_offset: Point<f64, Logical>,
 
+    /// Temporary upward visual translation in logical pixels (keyboard avoidance).
+    ///
+    /// Owned by `Layout::window_lift`; excluded from layout positions and IPC geometry.
+    temporary_lift_y: f64,
+
     /// Snapshot of the last render for use in the close animation.
     unmap_snapshot: Option<TileRenderSnapshot>,
+    pub(super) minimize_animation_hidden: bool,
+
+    /// While set and unexpired, the tile must contribute zero render elements.
+    ///
+    /// A shell launch card is growing from the app icon to this window's final rect. The real
+    /// window (surface, border, shadow, blur, SSD titlebar, focus ring) must not be visible
+    /// behind the smaller card, so it is hidden until the shell sends
+    /// `FinishLaunchPlaceholder` or the safety timeout expires.
+    placeholder_hidden_until: Cell<Option<Instant>>,
 
     /// Extra damage for clipped surface corner radius changes.
     rounded_corner_damage: RoundedCornerDamage,
+
+    /// Compositor-drawn titlebar, when the window rule opts in.
+    ssd: Option<SsdTitlebarState>,
+
+    /// Corner grip under a finger, drawn highlighted. Owned by the input layer so the tile
+    /// can render through `&self`.
+    resize_handle_press: Cell<Option<super::resize_handle::ResizeHandle>>,
+
+    /// Whether corner grips should be drawn this frame (set by `Layout::update_render_elements`).
+    resize_handles_visible: Cell<bool>,
 
     /// The view size for the tile's workspace.
     ///
@@ -133,6 +170,7 @@ niri_render_elements! {
         Offscreen = OffscreenRenderElement,
         ExtraDamage = ExtraDamage,
         BackgroundEffect = BackgroundEffectElement,
+        SsdTitlebar = crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement,
     }
 }
 
@@ -193,6 +231,24 @@ impl<W: LayoutElement> Tile<W> {
         let sizing_mode = window.sizing_mode();
         let fullscreen_backdrop_color = options.layout.fullscreen_backdrop_color;
 
+        let ssd = if rules.ssd_titlebar == Some(true) {
+            let mut title = String::new();
+            window.with_title(&mut |t| {
+                title.clear();
+                title.push_str(t);
+            });
+            Some(SsdTitlebarState::new(
+                clock.clone(),
+                Rc::new(options.layout.ssd_titlebar.clone()),
+                title,
+                false,
+                window.is_urgent(),
+                sizing_mode.is_maximized_state(),
+            ))
+        } else {
+            None
+        };
+
         Self {
             window,
             border: FocusRing::new(border_config.into()),
@@ -206,13 +262,21 @@ impl<W: LayoutElement> Tile<W> {
             floating_preset_width_idx: None,
             floating_preset_height_idx: None,
             open_animation: None,
+            open_origin: None,
+            open_icon_size: 48.0,
             resize_animation: None,
             move_x_animation: None,
             move_y_animation: None,
             alpha_animation: None,
             interactive_move_offset: Point::from((0., 0.)),
+            temporary_lift_y: 0.,
             unmap_snapshot: None,
+            minimize_animation_hidden: false,
+            placeholder_hidden_until: Cell::new(None),
             rounded_corner_damage: Default::default(),
+            ssd,
+            resize_handle_press: Cell::new(None),
+            resize_handles_visible: Cell::new(false),
             view_size,
             scale,
             clock,
@@ -240,6 +304,26 @@ impl<W: LayoutElement> Tile<W> {
 
         self.fullscreen_backdrop
             .set_color(self.options.layout.fullscreen_backdrop_color);
+
+        let ssd_rule = self.window.rules().ssd_titlebar == Some(true);
+        if ssd_rule {
+            let style = Rc::new(self.options.layout.ssd_titlebar.clone());
+            match &mut self.ssd {
+                Some(ssd) => ssd.update_style(style),
+                None => {
+                    self.ssd = Some(SsdTitlebarState::new(
+                        self.clock.clone(),
+                        style,
+                        String::new(),
+                        self.window.focused(),
+                        self.window.is_urgent(),
+                        self.sizing_mode.is_maximized_state(),
+                    ));
+                }
+            }
+        } else {
+            self.ssd = None;
+        }
 
         let round_max1 = |logical| round_logical_in_physical_max1(self.scale, logical);
 
@@ -290,7 +374,8 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
+                } else if prev_sizing_mode.is_normal_or_column_maximized() && !self.border.is_off()
+                {
                     let width = self.border.width();
                     tile_size.w += width * 2.;
                     tile_size.h += width * 2.;
@@ -311,7 +396,11 @@ impl<W: LayoutElement> Tile<W> {
                 let expanded_from = resize
                     .expanded_progress
                     .map(|anim| anim.clamped_value().clamp(0., 1.))
-                    .unwrap_or(if prev_sizing_mode.is_normal() { 0. } else { 1. });
+                    .unwrap_or(if prev_sizing_mode.is_normal_or_column_maximized() {
+                        0.
+                    } else {
+                        1.
+                    });
 
                 // Also try to reuse the existing offscreen buffer if we have one.
                 (
@@ -329,7 +418,8 @@ impl<W: LayoutElement> Tile<W> {
                 if prev_sizing_mode.is_fullscreen() {
                     tile_size.w = f64::max(tile_size.w, self.view_size.w);
                     tile_size.h = f64::max(tile_size.h, self.view_size.h);
-                } else if prev_sizing_mode.is_normal() && !self.border.is_off() {
+                } else if prev_sizing_mode.is_normal_or_column_maximized() && !self.border.is_off()
+                {
                     let width = self.border.width();
                     tile_size.w += width * 2.;
                     tile_size.h += width * 2.;
@@ -341,7 +431,11 @@ impl<W: LayoutElement> Tile<W> {
                     0.
                 };
 
-                let expanded_from = if prev_sizing_mode.is_normal() { 0. } else { 1. };
+                let expanded_from = if prev_sizing_mode.is_normal_or_column_maximized() {
+                    0.
+                } else {
+                    1.
+                };
 
                 (
                     size,
@@ -372,7 +466,11 @@ impl<W: LayoutElement> Tile<W> {
                 } else {
                     0.
                 };
-                let expanded_to = if self.sizing_mode.is_normal() { 0. } else { 1. };
+                let expanded_to = if self.sizing_mode.is_normal_or_column_maximized() {
+                    0.
+                } else {
+                    1.
+                };
                 let fullscreen_progress = (fullscreen_from != fullscreen_to)
                     .then(|| anim.restarted(fullscreen_from, fullscreen_to, 0.));
                 let expanded_progress = (expanded_from != expanded_to)
@@ -419,6 +517,14 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn advance_animations(&mut self) {
+        if self
+            .placeholder_hidden_until
+            .get()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.placeholder_hidden_until.set(None);
+        }
+
         if let Some(open) = &mut self.open_animation {
             if open.is_done() {
                 self.open_animation = None;
@@ -447,6 +553,19 @@ impl<W: LayoutElement> Tile<W> {
                 self.alpha_animation = None;
             }
         }
+
+        let Self {
+            window,
+            ssd,
+            sizing_mode,
+            ..
+        } = self;
+        if let Some(ssd) = ssd {
+            ssd.set_focused(window.focused());
+            ssd.set_urgent(window.is_urgent());
+            ssd.set_maximized(sizing_mode.is_maximized_state());
+            window.with_title(&mut |title| ssd.set_title(title));
+        }
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
@@ -454,7 +573,8 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
-        self.open_animation.is_some()
+        self.is_placeholder_hidden()
+            || self.open_animation.is_some()
             || self.resize_animation.is_some()
             || self.move_x_animation.is_some()
             || self.move_y_animation.is_some()
@@ -462,6 +582,10 @@ impl<W: LayoutElement> Tile<W> {
                 .alpha_animation
                 .as_ref()
                 .is_some_and(|alpha| !alpha.anim.is_done())
+            || self
+                .ssd
+                .as_ref()
+                .is_some_and(|ssd| ssd.are_animations_ongoing())
     }
 
     pub fn is_moving_between_workspaces(&self) -> bool {
@@ -561,7 +685,7 @@ impl<W: LayoutElement> Tile<W> {
         self.scale
     }
 
-    pub fn render_offset(&self) -> Point<f64, Logical> {
+    fn animation_offset(&self) -> Point<f64, Logical> {
         let mut offset = Point::from((0., 0.));
 
         if let Some(move_) = &self.move_x_animation {
@@ -576,14 +700,100 @@ impl<W: LayoutElement> Tile<W> {
         offset
     }
 
-    pub fn start_open_animation(&mut self) {
-        self.open_animation = Some(OpenAnimation::new(Animation::new(
-            self.clock.clone(),
-            0.,
-            1.,
-            0.,
-            self.options.animations.window_open.anim,
-        )));
+    pub fn render_offset(&self) -> Point<f64, Logical> {
+        let mut offset = self.animation_offset();
+        offset.y -= self.temporary_lift_y;
+        offset
+    }
+
+    pub fn temporary_lift_y(&self) -> f64 {
+        self.temporary_lift_y
+    }
+
+    pub fn set_temporary_lift_y(&mut self, lift_y: f64) {
+        self.temporary_lift_y = if lift_y.is_finite() && lift_y > 0. {
+            lift_y
+        } else {
+            0.
+        };
+    }
+
+    pub fn set_open_icon_size(&mut self, icon_size: f64) {
+        if icon_size.is_finite() && icon_size > 0. {
+            self.open_icon_size = icon_size;
+        }
+    }
+
+    pub fn open_icon_size(&self) -> f64 {
+        self.open_icon_size
+    }
+
+    pub fn start_open_animation(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.open_origin = origin;
+        self.open_animation = Some(OpenAnimation::new_with_icon_size(
+            Animation::new(
+                self.clock.clone(),
+                0.,
+                1.,
+                0.,
+                self.options.animations.window_open.anim,
+            ),
+            origin,
+            self.open_icon_size,
+        ));
+    }
+
+    pub fn open_origin(&self) -> Option<Point<f64, Logical>> {
+        self.open_origin
+    }
+
+    /// Placeholder-managed launch: keep the origin for close symmetry, but let the shell's
+    /// launch card own the entire visual transition.
+    ///
+    /// The window is rendered as zero elements until [`Self::finish_placeholder_launch`] (the
+    /// shell's card has reached the window rect) or the safety timeout expires. This prevents
+    /// the real full-size window from appearing behind the still-small launch card.
+    pub fn start_placeholder_launch(&mut self, origin: Option<Point<f64, Logical>>) {
+        self.start_placeholder_launch_with_timeout(origin, PLACEHOLDER_LAUNCH_TIMEOUT);
+    }
+
+    /// [`Self::start_placeholder_launch`] with an explicit safety timeout (tests use a short
+    /// one).
+    pub fn start_placeholder_launch_with_timeout(
+        &mut self,
+        origin: Option<Point<f64, Logical>>,
+        timeout: Duration,
+    ) {
+        self.open_origin = origin;
+        self.placeholder_hidden_until
+            .set(Some(Instant::now() + timeout));
+    }
+
+    /// Whether the tile currently contributes no render elements because a shell launch card
+    /// is covering its final rect.
+    pub fn is_placeholder_hidden(&self) -> bool {
+        self.placeholder_hidden_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Reveals the window after the shell's launch card reached its final rect.
+    ///
+    /// Returns whether the window was still hidden (or had a pending placeholder state). The
+    /// reveal is a short alpha fade using the configured window-open timing; if the safety
+    /// timeout already elapsed, the window is (or is about to be) visible and no fade is
+    /// restarted.
+    pub fn finish_placeholder_launch(&mut self) -> bool {
+        let Some(until) = self.placeholder_hidden_until.take() else {
+            return false;
+        };
+
+        if Instant::now() < until {
+            let mut config = self.options.animations.window_open.anim;
+            config.off = self.options.animations.off || config.off;
+            self.animate_alpha(0., 1., config);
+        }
+        true
     }
 
     pub fn resize_animation(&self) -> Option<&Animation> {
@@ -632,7 +842,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn animate_move_y_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
-        let current_offset = self.render_offset().y;
+        let current_offset = self.animation_offset().y;
 
         // Preserve the previous config if ongoing.
         let move_ = self.move_y_animation.take();
@@ -739,7 +949,7 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
-        if self.sizing_mode.is_normal() {
+        if self.sizing_mode.is_normal_or_column_maximized() {
             0.
         } else {
             1.
@@ -748,7 +958,7 @@ impl<W: LayoutElement> Tile<W> {
 
     /// Returns `None` if the border is hidden and `Some(width)` if it should be shown.
     pub fn effective_border_width(&self) -> Option<f64> {
-        if !self.sizing_mode.is_normal() {
+        if !self.sizing_mode.is_normal_or_column_maximized() {
             return None;
         }
 
@@ -778,6 +988,99 @@ impl<W: LayoutElement> Tile<W> {
         Some(self.border.width())
     }
 
+    /// Height the compositor-drawn titlebar takes from the top of the tile.
+    ///
+    /// Zero when the rule is off or while the window is fullscreen, which hands the whole
+    /// height back to the client.
+    pub fn ssd_bar_height(&self) -> f64 {
+        if self.sizing_mode.is_fullscreen() {
+            return 0.;
+        }
+        self.ssd.as_ref().map_or(0., |ssd| ssd.bar_height())
+    }
+
+    /// The titlebar's rectangle within this tile.
+    pub fn ssd_bar_rect(&self) -> Option<Rectangle<f64, Logical>> {
+        let ssd = self.ssd.as_ref()?;
+        let height = self.ssd_bar_height();
+        if height <= 0. {
+            return None;
+        }
+        let border = self.effective_border_width().unwrap_or(0.);
+        Some(ssd_titlebar::bar_rect_inset(
+            Size::from((self.tile_size().w, height)),
+            ssd.style(),
+            border,
+        ))
+    }
+
+    pub fn ssd_style(&self) -> Option<&niri_config::SsdTitlebar> {
+        self.ssd.as_ref().map(|ssd| ssd.style())
+    }
+
+    pub fn set_ssd_hover(&self, hover: Option<SsdButton>) -> bool {
+        let Some(ssd) = &self.ssd else {
+            return false;
+        };
+        if ssd.hovered() == hover {
+            return false;
+        }
+        ssd.set_hover(hover);
+        true
+    }
+
+    pub fn set_ssd_pressed(&self, pressed: Option<SsdButton>) -> bool {
+        let Some(ssd) = &self.ssd else {
+            return false;
+        };
+        if ssd.pressed() == pressed {
+            return false;
+        }
+        ssd.set_pressed(pressed);
+        true
+    }
+
+    pub fn ssd_hit(&self, point: Point<f64, Logical>) -> Option<SsdHit> {
+        let ssd = self.ssd.as_ref()?;
+        if self.ssd_bar_height() <= 0. {
+            return None;
+        }
+        let bar = self.ssd_bar_rect()?;
+        ssd_titlebar::hit(bar.size, ssd.style(), point - bar.loc)
+    }
+
+    /// Distance from the tile's top edge to the window content: the border plus any
+    /// compositor-drawn titlebar. Top corner grips start below it.
+    fn resize_handle_top_inset(&self) -> f64 {
+        self.effective_border_width().unwrap_or(0.) + self.ssd_bar_height()
+    }
+
+    /// The touch corner grip under a tile-local point, if this tile can be resized.
+    pub fn resize_handle_hit(&self, point: Point<f64, Logical>) -> Option<ResizeHandle> {
+        if !self.sizing_mode.is_normal() {
+            return None;
+        }
+        ResizeHandle::hit(
+            self.tile_size().to_f64(),
+            self.resize_handle_top_inset(),
+            point,
+        )
+    }
+
+    /// Highlights or clears one corner grip. Returns whether the render state changed.
+    pub fn set_resize_handle_press(&self, pressed: Option<ResizeHandle>) -> bool {
+        if self.resize_handle_press.get() == pressed {
+            return false;
+        }
+        self.resize_handle_press.set(pressed);
+        true
+    }
+
+    /// Whether to draw the corner grips this frame.
+    pub fn set_resize_handles_visible(&self, visible: bool) {
+        self.resize_handles_visible.set(visible);
+    }
+
     /// Returns the location of the window's visual geometry within this Tile.
     pub fn window_loc(&self) -> Point<f64, Logical> {
         let mut loc = Point::from((0., 0.));
@@ -794,7 +1097,14 @@ impl<W: LayoutElement> Tile<W> {
         // - During animations, the window remains centered within the tile; this is important for
         //   the to/from fullscreen animation.
         loc.x += (target_size.w - window_size.w) / 2.;
-        loc.y += (target_size.h - window_size.h) / 2.;
+        let bar = self.ssd_bar_height();
+        if bar > 0. {
+            // The titlebar takes the top of the tile; the border still wraps the client.
+            let border = self.effective_border_width().unwrap_or(0.);
+            loc.y += border + bar;
+        } else {
+            loc.y += (target_size.h - window_size.h) / 2.;
+        }
 
         // Round to physical pixels.
         loc = loc
@@ -820,6 +1130,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -839,6 +1150,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -910,6 +1222,7 @@ impl<W: LayoutElement> Tile<W> {
             window_size: self.window().size().into(),
             tile_pos_in_workspace_view: None,
             window_offset_in_tile: self.window_loc().into(),
+            lift_y: self.temporary_lift_y,
         }
     }
 
@@ -927,6 +1240,10 @@ impl<W: LayoutElement> Tile<W> {
         let offset = self.bob_offset();
         let point = point - offset;
 
+        if let Some(hit) = self.ssd_hit(point) {
+            return Some(HitType::Ssd { hit });
+        }
+
         if self.is_in_input_region(point) {
             let win_pos = self.buf_loc() + offset;
             Some(HitType::Input { win_pos })
@@ -941,7 +1258,17 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn request_tile_size(
         &mut self,
+        size: Size<f64, Logical>,
+        animate: bool,
+        transaction: Option<Transaction>,
+    ) {
+        self.request_tile_size_with_mode(size, SizingMode::Normal, animate, transaction);
+    }
+
+    pub fn request_tile_size_with_mode(
+        &mut self,
         mut size: Size<f64, Logical>,
+        mode: SizingMode,
         animate: bool,
         transaction: Option<Transaction>,
     ) {
@@ -951,16 +1278,13 @@ impl<W: LayoutElement> Tile<W> {
             size.w = f64::max(1., size.w - width * 2.);
             size.h = f64::max(1., size.h - width * 2.);
         }
+        size.h = f64::max(1., size.h - self.ssd_bar_height());
 
         // The size request has to be i32 unfortunately, due to Wayland. We floor here instead of
         // round to avoid situations where proportionally-sized columns don't fit on the screen
         // exactly.
-        self.window.request_size(
-            size.to_i32_floor(),
-            SizingMode::Normal,
-            animate,
-            transaction,
-        );
+        self.window
+            .request_size(size.to_i32_floor(), mode, animate, transaction);
     }
 
     pub fn tile_width_for_window_width(&self, size: f64) -> f64 {
@@ -972,11 +1296,12 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn tile_height_for_window_height(&self, size: f64) -> f64 {
-        if self.border.is_off() {
+        let size = if self.border.is_off() {
             size
         } else {
             size + self.border.width() * 2.
-        }
+        };
+        size + self.ssd_bar_height()
     }
 
     pub fn window_width_for_tile_width(&self, size: f64) -> f64 {
@@ -988,6 +1313,7 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn window_height_for_tile_height(&self, size: f64) -> f64 {
+        let size = size - self.ssd_bar_height();
         if self.border.is_off() {
             size
         } else {
@@ -1001,6 +1327,10 @@ impl<W: LayoutElement> Tile<W> {
         animate: bool,
         transaction: Option<Transaction>,
     ) {
+        let mut size = size;
+        // The titlebar sits at the top of the tile, so the maximized client is that much
+        // shorter.
+        size.h = f64::max(1., size.h - self.ssd_bar_height());
         let size = size.to_i32_round();
         let rules = self.window.rules();
         let size = rules.apply_max_size(size);
@@ -1034,6 +1364,7 @@ impl<W: LayoutElement> Tile<W> {
             size.h += width * 2.;
         }
 
+        size.h += self.ssd_bar_height();
         size
     }
 
@@ -1052,6 +1383,9 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
+        if size.h > 0. {
+            size.h += self.ssd_bar_height();
+        }
         size
     }
 
@@ -1065,6 +1399,99 @@ impl<W: LayoutElement> Tile<W> {
         Point::from((0., y))
     }
 
+    fn render_ssd<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        location: Point<f64, Logical>,
+        scale: Scale<f64>,
+    ) -> Option<crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement> {
+        let ssd = self.ssd.as_ref()?;
+        let height = self.ssd_bar_height();
+        if height <= 0. {
+            return None;
+        }
+
+        let mut bar = self.ssd_bar_rect()?;
+        bar.loc += location;
+
+        // Top corners follow the window's geometry radius unless the style overrides it; the
+        // bottom of the bar meets the client surface squarely.
+        let mut radius = ssd
+            .style()
+            .corner_radius
+            .unwrap_or_else(|| self.window.geometry_corner_radius());
+        radius.bottom_left = 0.;
+        radius.bottom_right = 0.;
+        let radius = radius.fit_to(bar.size.w as f32, bar.size.h as f32);
+
+        ssd.render(renderer.as_gles_renderer(), location, bar, radius, scale.x)
+    }
+
+    /// Draws the four touch corner grips for this window.
+    ///
+    /// The grips are two nested filled rounded rects: a dark rim under a light fill, which
+    /// stays visible on light and dark window content. Pressing one tints the fill with the
+    /// accent color. They only exist in the on-screen render (`ctx.show_resize_handles`),
+    /// so screenshots, screencasts and the overview never show them.
+    fn render_resize_handles<R: NiriRenderer>(
+        &self,
+        ctx: &mut RenderCtx<R>,
+        location: Point<f64, Logical>,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        if ctx.target != RenderTarget::Output {
+            // Screenshots and screencasts never include compositor touch chrome.
+            return;
+        }
+        if !self.resize_handles_visible.get() || !self.options.layout.touch_resize_handles {
+            return;
+        }
+        if !self.sizing_mode.is_normal() {
+            return;
+        }
+        // The grips are rounded; without the border shader there is nothing crisp to draw
+        // them with, so skip them (same fallback as rounded blocked-out windows).
+        if !BorderRenderElement::has_shader(ctx.renderer) {
+            return;
+        }
+
+        let scale = Scale::from(self.scale).x as f32;
+        let size = self.tile_size().to_f64();
+        let top_inset = self.resize_handle_top_inset();
+        let pressed = self.resize_handle_press.get();
+
+        for (handle, rect) in ResizeHandle::grip_rects(size, top_inset) {
+            let active = pressed == Some(handle);
+            let rim = if active {
+                Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x6e)
+            } else {
+                Color::from_rgba8_unpremul(0x00, 0x00, 0x00, 0x46)
+            };
+            let fill = if active {
+                Color::from_rgba8_unpremul(0xd0, 0xbc, 0xff, 0xe6)
+            } else {
+                Color::from_rgba8_unpremul(0xff, 0xff, 0xff, 0x8c)
+            };
+
+            push(filled_rounded_rect(
+                location + rect.loc,
+                rect.size,
+                GRIP_RADIUS + 0.75,
+                rim,
+                scale,
+            ));
+
+            let inset = Point::from((1., 1.));
+            push(filled_rounded_rect(
+                location + rect.loc + inset,
+                Size::from(((rect.size.w - 2.).max(0.), (rect.size.h - 2.).max(0.))),
+                GRIP_RADIUS,
+                fill,
+                scale,
+            ));
+        }
+    }
+
     fn render_inner<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
@@ -1074,6 +1501,10 @@ impl<W: LayoutElement> Tile<W> {
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         let _span = tracy_client::span!("Tile::render_inner");
+
+        if self.is_placeholder_hidden() {
+            return;
+        }
 
         let scale = Scale::from(self.scale);
         let fullscreen_progress = self.fullscreen_progress();
@@ -1105,7 +1536,6 @@ impl<W: LayoutElement> Tile<W> {
         let window_size = self.window_size();
         let animated_window_size = self.animated_window_size();
         let window_render_loc = location + window_loc;
-        let area = Rectangle::new(window_render_loc, animated_window_size);
         xray_pos = xray_pos.offset(window_loc);
 
         let rules = self.window.rules();
@@ -1113,10 +1543,34 @@ impl<W: LayoutElement> Tile<W> {
         // Clip to geometry including during the fullscreen animation to help with buggy clients
         // that submit a full-sized buffer before acking the fullscreen state (Firefox).
         let clip_to_geometry = fullscreen_progress < 1. && rules.clip_to_geometry == Some(true);
-        let radius = self
+        let ssd_bar = self.ssd_bar_height();
+        let mut radius = self
             .window
             .geometry_corner_radius()
             .scaled_by(1. - expanded_progress as f32);
+        // The titlebar covers the top of the frame. Its client-side top corners must be square
+        // so that the bar and the client meet without transparent notches; only the bottom
+        // corners belong to the client.
+        let mut container_radius = radius;
+        if ssd_bar > 0. {
+            radius.top_left = 0.;
+            radius.top_right = 0.;
+            if let Some(ssd_style) = self.ssd_style() {
+                let bar_radius = ssd_style
+                    .corner_radius
+                    .unwrap_or_else(|| self.window.geometry_corner_radius());
+                container_radius.top_left = bar_radius.top_left;
+                container_radius.top_right = bar_radius.top_right;
+            }
+        }
+        let area = Rectangle::new(window_render_loc, animated_window_size);
+        let mut bg_area = area;
+        let mut bg_xray_pos = xray_pos;
+        if ssd_bar > 0. {
+            bg_area.loc.y -= ssd_bar;
+            bg_area.size.h += ssd_bar;
+            bg_xray_pos = xray_pos.offset(Point::from((0., -ssd_bar)));
+        }
 
         // Popups go on top, whether it's resize or not.
         self.window.render_popups(
@@ -1219,13 +1673,20 @@ impl<W: LayoutElement> Tile<W> {
                     // If we should clip to geometry, render a clipped window.
                     if clip_to_geometry {
                         if let Some(shader) = clip_shader.clone() {
-                            if ClippedSurfaceRenderElement::will_clip(&elem, scale, geo, radius) {
+                            if ClippedSurfaceRenderElement::will_clip(
+                                elem.inner(),
+                                scale,
+                                geo,
+                                radius,
+                            ) {
+                                let content = elem.content();
                                 return ClippedSurfaceRenderElement::new(
-                                    elem,
+                                    elem.into_inner(),
                                     scale,
                                     geo,
                                     shader.clone(),
                                     radius,
+                                    content,
                                 )
                                 .into();
                             }
@@ -1281,6 +1742,15 @@ impl<W: LayoutElement> Tile<W> {
                     push(clip(elem))
                 });
         }
+
+        // Compositor-drawn titlebar on top of the client surface. Keep drawing it during
+        // maximize/unmaximize resizes; otherwise the client shader briefly exposes the bare
+        // window background where the bar should be.
+        if let Some(elem) = self.render_ssd(ctx.renderer, location, scale) {
+            push(elem.into());
+        }
+
+        self.render_resize_handles(&mut ctx, location, push);
 
         if fullscreen_progress > 0. {
             let alpha = fullscreen_progress as f32;
@@ -1348,22 +1818,34 @@ impl<W: LayoutElement> Tile<W> {
         let surface_anim_scale = animated_window_size / window_size;
         self.window.render_background_effect(
             ctx.as_gles(),
-            area,
+            bg_area,
             self.scale,
             clip_to_geometry,
             surface_anim_scale,
-            radius,
-            xray_pos,
+            container_radius,
+            bg_xray_pos,
             &mut |elem| push(elem.into()),
         );
     }
 
     pub fn render<R: NiriRenderer>(
         &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_inner_or_animated(ctx, location, xray_pos, focus_ring, true, push);
+    }
+
+    fn render_inner_or_animated<R: NiriRenderer>(
+        &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
         xray_pos: XrayPos,
         focus_ring: bool,
+        apply_open_anim: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         if ctx.target.should_hide(self.window.rules().block_out_from) {
@@ -1371,6 +1853,13 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         let _span = tracy_client::span!("Tile::render");
+        if self.minimize_animation_hidden {
+            return;
+        }
+        if self.is_placeholder_hidden() {
+            // Zero elements: not even the border, shadow, blur or SSD titlebar.
+            return;
+        }
 
         let scale = Scale::from(self.scale);
 
@@ -1382,54 +1871,59 @@ impl<W: LayoutElement> Tile<W> {
         let mut pushed = false;
         self.window().set_offscreen_data(None);
 
-        if let Some(open) = &self.open_animation {
-            let mut ctx = ctx.as_gles();
-            let mut elements = Vec::new();
-            self.render_inner(
-                ctx.r(),
-                Point::new(0., 0.),
-                xray_pos,
-                focus_ring,
-                &mut |elem| elements.push(elem),
-            );
-            match open.render(
-                ctx.renderer,
-                &elements,
-                self.animated_tile_size(),
-                location,
-                scale,
-                tile_alpha,
-            ) {
-                Ok((elem, data)) => {
-                    self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
-                    pushed = true;
-                }
-                Err(err) => {
-                    warn!("error rendering window opening animation: {err:?}");
+        if apply_open_anim {
+            if let Some(open) = &self.open_animation {
+                let mut ctx = ctx.as_gles();
+                let mut elements = Vec::new();
+                self.render_inner(
+                    ctx.r(),
+                    Point::new(0., 0.),
+                    xray_pos,
+                    focus_ring,
+                    &mut |elem| elements.push(elem),
+                );
+                match open.render(
+                    ctx.renderer,
+                    &elements,
+                    self.animated_tile_size(),
+                    location,
+                    scale,
+                    tile_alpha,
+                ) {
+                    Ok((elem, data)) => {
+                        self.window().set_offscreen_data(Some(data));
+                        push(elem.into());
+                        pushed = true;
+                    }
+                    Err(err) => {
+                        warn!("error rendering window opening animation: {err:?}");
+                    }
                 }
             }
-        } else if let Some(alpha) = &self.alpha_animation {
-            let mut ctx = ctx.as_gles();
-            let mut elements = Vec::new();
-            self.render_inner(
-                ctx.r(),
-                Point::new(0., 0.),
-                xray_pos,
-                focus_ring,
-                &mut |elem| elements.push(elem),
-            );
-            match alpha.offscreen.render(ctx.renderer, scale, &elements) {
-                Ok((elem, _sync, data)) => {
-                    let offset = elem.offset();
-                    let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
+        }
+        if !pushed {
+            if let Some(alpha) = &self.alpha_animation {
+                let mut ctx = ctx.as_gles();
+                let mut elements = Vec::new();
+                self.render_inner(
+                    ctx.r(),
+                    Point::new(0., 0.),
+                    xray_pos,
+                    focus_ring,
+                    &mut |elem| elements.push(elem),
+                );
+                match alpha.offscreen.render(ctx.renderer, scale, &elements) {
+                    Ok((elem, _sync, data)) => {
+                        let offset = elem.offset();
+                        let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
 
-                    self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
-                    pushed = true;
-                }
-                Err(err) => {
-                    warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                        self.window().set_offscreen_data(Some(data));
+                        push(elem.into());
+                        pushed = true;
+                    }
+                    Err(err) => {
+                        warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                    }
                 }
             }
         }
@@ -1464,7 +1958,7 @@ impl<W: LayoutElement> Tile<W> {
         let _span = tracy_client::span!("Tile::render_snapshot");
 
         let mut contents = Vec::new();
-        self.render(
+        self.render_inner_or_animated(
             RenderCtx {
                 target: RenderTarget::Output,
                 renderer,
@@ -1472,6 +1966,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| contents.push(elem),
         );
@@ -1515,7 +2010,7 @@ impl<W: LayoutElement> Tile<W> {
                 xray.backdrop[output_idx] = screencast_backdrop.clone().unwrap();
 
                 let mut contents = Vec::new();
-                self.render(
+                self.render_inner_or_animated(
                     RenderCtx {
                         target: RenderTarget::Output,
                         renderer,
@@ -1523,6 +2018,7 @@ impl<W: LayoutElement> Tile<W> {
                     },
                     Point::from((0., 0.)),
                     xray_pos,
+                    false,
                     false,
                     &mut |elem| contents.push(elem),
                 );
@@ -1535,7 +2031,7 @@ impl<W: LayoutElement> Tile<W> {
 
         // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
         let mut blocked_out_contents = Vec::new();
-        self.render(
+        self.render_inner_or_animated(
             RenderCtx {
                 target: RenderTarget::Screencast,
                 renderer,
@@ -1543,6 +2039,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| blocked_out_contents.push(elem),
         );
@@ -1603,4 +2100,32 @@ impl<W: LayoutElement> Tile<W> {
         assert_abs_diff_eq!(size.w, rounded.w, epsilon = 1e-5);
         assert_abs_diff_eq!(size.h, rounded.h, epsilon = 1e-5);
     }
+}
+
+/// A filled rounded rectangle for compositor chrome, drawn with the border shader.
+///
+/// A zero border width fills the whole rounded area (same call shape as the blocked-out
+/// window path above).
+fn filled_rounded_rect<R: NiriRenderer>(
+    location: Point<f64, Logical>,
+    size: Size<f64, Logical>,
+    radius: f32,
+    color: Color,
+    scale: f32,
+) -> TileRenderElement<R> {
+    BorderRenderElement::new(
+        size,
+        Rectangle::from_size(size),
+        GradientInterpolation::default(),
+        color,
+        color,
+        0.,
+        Rectangle::from_size(size),
+        0.,
+        CornerRadius::from(radius),
+        scale,
+        1.,
+    )
+    .with_location(location)
+    .into()
 }

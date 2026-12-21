@@ -12,6 +12,20 @@
 
 <img width="1280" height="720" alt="niri with a few windows open" src="https://github.com/user-attachments/assets/dea5909e-1859-4aaa-9d88-d37f9663e00b" />
 
+The [desktop fork](https://github.com/KIDult2226/desktop-env-forks) pairs touch gestures, rotation and launch animations with Dux Shell. A moving finger keeps the surface chosen at touch-down; drag-and-drop still tracks the target under the finger. Mouse and keyboard remain available alongside touch.
+
+When a compositor gesture takes over a touch sequence, the client now receives cancellation rather than a synthetic release. Sliding up from a Dock icon opens the overview without also launching the application. An ordinary tap still reaches the icon.
+
+Enable `touch-resize-handles` in the `layout` block for corner grips. Drag a grip horizontally to adjust the window width without changing its height. A tap still goes to the application.
+
+With the paired Dux Shell, a launch from the Dock opens the window from the icon and closes it back along the same path. A slow application can claim its own launch origin even when it supplies the app ID with its first frame. Other applications do not consume that hint. Launches inside the window bounds keep the expanding rectangle. A short tap or primary click in an active text-input surface can request the on-screen keyboard again after dismissal; dragging and multi-touch do not request it.
+
+For SDR displays, `max-bpc 10` without `hdr` requests a 10-bit ARGB buffer when the output is created. This does not enable HDR. Unsupported formats fall back to 8-bit. Reloading a configuration alone does not recreate a running output.
+
+HDR is opt-in. Normal HDR output requires PQ display metadata, BT.2020 RGB signalling and a renderable 10-bit or wider scanout format. A rejected HDR transition keeps SDR composition; returning to SDR restores the client gamma ramp after the flip. These checks do not add HDR support to a panel driver.
+
+During login, niri now tests scanout formats on the same output instead of switching the panel off between candidates. This keeps the Y900 display running when switching from the 8-bit greeter to a 10-bit desktop. It does not change system suspend or panel wake-up.
+
 ## About
 
 Windows are arranged in columns on an infinite strip going to the right.
@@ -71,7 +85,7 @@ Here are some points you may have questions about:
 - **Floating windows**: yes, starting from niri 25.01.
 - **Input devices**: niri supports tablets, touchpads, and touchscreens.
 You can map the tablet to a specific monitor, or use [OpenTabletDriver].
-We have touchpad gestures, but no touchscreen gestures yet.
+This fork also handles touchscreen gestures. A wake confirmation on an already active display no longer interrupts a tap or drag. Nested sessions deliver touch presses and releases in separate frames.
 - **Wlr protocols**: yes, we have most of the important ones like layer-shell, gamma-control, screencopy.
 You can check on [wayland.app](https://wayland.app) at the bottom of each protocol's page.
 - **Performance**: while I run niri on beefy machines, I try to stay conscious of performance.

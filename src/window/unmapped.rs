@@ -1,10 +1,24 @@
 use niri_config::PresetSize;
 use smithay::desktop::Window;
 use smithay::output::Output;
+use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::xdg_activation::XdgActivationTokenData;
 
 use super::ResolvedWindowRules;
+
+/// Launch hint from the shell: carries the icon origin/size and whether the
+/// shell is driving its own pre-map placeholder overlay instead of compositor
+/// OpenMorph.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaceholderLaunch {
+    /// Global logical point the launch came from.
+    pub origin: Option<Point<f64, Logical>>,
+    /// Logical size of the launch icon in pixels, if provided by the shell.
+    pub icon_size: Option<f64>,
+    /// True when the shell manages a pre-map placeholder card.
+    pub shell_placeholder: bool,
+}
 
 #[derive(Debug)]
 pub struct Unmapped {
@@ -12,6 +26,21 @@ pub struct Unmapped {
     pub state: InitialConfigureState,
     /// Activation token, if one was used on this unmapped window.
     pub activation_token_data: Option<XdgActivationTokenData>,
+    /// A minimize request received before the first buffer was committed.
+    pub wants_minimized: bool,
+    /// Set when the launcher is showing a placeholder for this window.
+    pub placeholder_launch: Option<PlaceholderLaunch>,
+    /// Client PID whose launch environment this toplevel spent, if any.
+    ///
+    /// The launch environment of the app process is good for one window. If
+    /// this toplevel is destroyed before its first buffer, the pid is released
+    /// again so the app's real window can still use it.
+    pub placeholder_pid: Option<u32>,
+    /// The toplevel had no app_id when its initial configure was sent.
+    ///
+    /// Its launch hint claim is deferred to the first frame, when the app_id
+    /// committed with it is known.
+    pub launch_hint_deferred: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -68,12 +97,14 @@ pub enum InitialConfigureState {
         /// Workspace to open this window on.
         workspace_name: Option<String>,
 
-        /// Whether the window should be maximized.
+        /// Whether the window should be maximized to the screen edges.
         ///
-        /// This corresponds to the window having the Maximized toplevel state. However, if the
-        /// window is also pending fullscreen, then it has the Fullscreen toplevel state, so we
-        /// need to store pending maximized elsewhere, hence this field.
+        /// This corresponds to the window having the Maximized toplevel state, with the
+        /// traditional maximize-to-edges layout.
         is_pending_maximized: bool,
+
+        /// Whether the window should be maximized as a full-width tiled column.
+        is_pending_column_maximized: bool,
     },
 }
 
@@ -87,6 +118,10 @@ impl Unmapped {
                 wants_maximized: false,
             },
             activation_token_data: None,
+            wants_minimized: false,
+            placeholder_launch: None,
+            placeholder_pid: None,
+            launch_hint_deferred: false,
         }
     }
 

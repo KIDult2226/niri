@@ -179,6 +179,35 @@ animations {
 }
 ```
 
+##### `from-pointer`
+
+<sup>Since: local fork</sup>
+
+Anchor the opening animation at the last pointer or touch press on the window's
+output, instead of the window center. Apps launched from a dock, app drawer, or
+desktop icon then grow out of the clicked point.
+
+When the press is beyond one window edge (a dock icon, a desktop icon, a bar
+button), the window unfolds with a macOS-style genie funnel. Presses inside the
+window's final rect (app-drawer tiles, list rows) use a container transform from
+an icon-sized rect at the click to the full window. Both start at the press
+point, so the window visibly comes from the icon that was clicked.
+
+```kdl
+animations {
+    window-open {
+        from-pointer
+    }
+}
+```
+
+The press must be less than two seconds old. For keyboard launches, or when the
+press was on another output, the animation falls back to the window center.
+
+The same origin is exposed to custom shaders as the `niri_open_origin` uniform,
+so a shader can add rounded-corner clipping or a non-uniform container transform
+on top of it. See the [example shader](./examples/open_custom_shader.frag).
+
 ##### `custom-shader`
 
 <sup>Since: 0.1.6</sup>

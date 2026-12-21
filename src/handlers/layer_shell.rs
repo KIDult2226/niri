@@ -46,6 +46,10 @@ impl WlrLayerShellHandler for State {
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         let wl_surface = surface.wl_surface();
+        if self.niri.is_trusted_input_surface(wl_surface) {
+            self.niri.layout.clear_window_lift();
+            self.niri.revoke_text_input_geometry_streams();
+        }
         self.niri.unmapped_layer_surfaces.remove(wl_surface);
 
         let output = if let Some((output, mut map, layer)) =
@@ -106,6 +110,7 @@ impl State {
             return true;
         }
 
+        let trusted_input_surface = self.niri.is_trusted_input_surface(surface);
         let mut map = layer_map_for_output(&output);
 
         // Arrange the layers before sending the initial configure to respect any size the
@@ -195,6 +200,10 @@ impl State {
             }
         } else {
             // The surface is unmapped.
+            if trusted_input_surface {
+                self.niri.layout.clear_window_lift();
+                self.niri.revoke_text_input_geometry_streams();
+            }
             if self.niri.mapped_layer_surfaces.remove(layer).is_some() {
                 // A mapped surface got unmapped via a null commit. Now it needs to do a new
                 // initial commit again.

@@ -23,13 +23,16 @@ use solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
 use self::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use self::texture::{TextureBuffer, TextureRenderElement};
+use crate::render_helpers::blend::{set_sdr_capture_blend, DEFAULT_REFERENCE_LUMINANCE};
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::xray::Xray;
 
 pub mod background_effect;
+pub mod blend;
 pub mod blur;
 pub mod border;
 pub mod clipped_surface;
+pub mod color_lut;
 pub mod damage;
 pub mod debug;
 pub mod effect_buffer;
@@ -42,6 +45,7 @@ pub mod render_elements;
 pub mod renderer;
 pub mod resize;
 pub mod resources;
+pub mod screen_rotation;
 pub mod shader_element;
 pub mod shaders;
 pub mod shadow;
@@ -317,8 +321,10 @@ pub fn render_to_dmabuf(
     mut dmabuf: Dmabuf,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
+    reference_luminance: f64,
 ) -> anyhow::Result<SyncPoint> {
     let _span = tracy_client::span!();
+    set_sdr_capture_blend(renderer, reference_luminance);
     let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
     ensure!(
         dmabuf.width() == size.w as u32 && dmabuf.height() == size.h as u32,
@@ -345,8 +351,10 @@ pub fn render_to_shm(
     buffer: &WlBuffer,
     elements: &[impl RenderElement<GlesRenderer>],
     states: RenderElementStates,
+    reference_luminance: f64,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!();
+    set_sdr_capture_blend(renderer, reference_luminance);
     // The pointer and length are the client's entire pool, which may hold other
     // buffers besides this one... buffer_data is the one we want.
     shm::with_buffer_contents_mut(buffer, |pool, pool_len, buffer_data| {
@@ -491,14 +499,27 @@ impl CaptureBuffer {
     ) -> anyhow::Result<SyncPoint> {
         match self {
             CaptureBuffer::Dma(dmabuf) => {
-                let sync =
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states)
-                        .context("error rendering to screencopy dmabuf")?;
+                let sync = render_to_dmabuf(
+                    renderer,
+                    damage_tracker,
+                    dmabuf.clone(),
+                    elements,
+                    states,
+                    DEFAULT_REFERENCE_LUMINANCE,
+                )
+                .context("error rendering to screencopy dmabuf")?;
                 Ok(sync)
             }
             CaptureBuffer::Shm(wl_buffer) => {
-                render_to_shm(renderer, damage_tracker, wl_buffer, elements, states)
-                    .context("error rendering to screencopy shm buffer")?;
+                render_to_shm(
+                    renderer,
+                    damage_tracker,
+                    wl_buffer,
+                    elements,
+                    states,
+                    DEFAULT_REFERENCE_LUMINANCE,
+                )
+                .context("error rendering to screencopy shm buffer")?;
                 Ok(SyncPoint::signaled())
             }
         }

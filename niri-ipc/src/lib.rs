@@ -67,6 +67,14 @@ pub mod state;
 pub enum Request {
     /// Request the version string for the running niri instance.
     Version,
+    /// Request supported fork extensions without changing compositor state.
+    Capabilities,
+    /// Replace this connection's window animation targets. An empty list clears them.
+    /// Targets expire when this IPC connection closes; coordinates are output-local logical units.
+    SetWindowAnimationTargets {
+        /// Complete replacement for the hints owned by this connection (at most 1024).
+        targets: Vec<WindowAnimationTarget>,
+    },
     /// Request information about connected outputs.
     Outputs,
     /// Request information about workspaces.
@@ -119,6 +127,45 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Replace this connection's dock hot zones. Zones expire when this IPC connection
+    /// closes. Coordinates are output-local logical units, measured after the output
+    /// transform, and name the range of the named edge where the shell owns the touch.
+    SetDockEdgeZones {
+        /// Complete replacement for the zones owned by this connection (at most 256).
+        zones: Vec<DockEdgeZone>,
+    },
+    /// Apply a temporary upward visual translation to one window.
+    ///
+    /// The lift is absolute (never accumulated), visual-only, and bounded by the
+    /// target output's logical height. It is owned by this IPC connection and clears
+    /// on connection close, focus/workspace/output/layout changes, or interactive
+    /// move/resize. `lift = 0` clears only `id` (stale ids are a safe no-op).
+    SetWindowLift {
+        /// Live compositor window ID.
+        id: u64,
+        /// Logical pixels to move the window visually upward; 0 restores it.
+        lift: f64,
+    },
+    /// Mark one layer-shell namespace of this same process as a trusted local input
+    /// surface (for example the on-screen keyboard overlay). Trust is bound to the
+    /// caller's process (peer credentials matched against the Wayland client), the
+    /// exact namespace, and this IPC connection; only non-focusable overlay/top layer
+    /// surfaces on an unlocked desktop qualify. `namespace = None` clears it.
+    SetTrustedInputLayer {
+        /// Exact layer-shell namespace to trust; `None` clears this connection's entry.
+        namespace: Option<String>,
+    },
+    /// Subscribe this dedicated IPC connection to validated text-input-v3 caret geometry
+    /// and confirmed editor-tap points for the focused window.
+    ///
+    /// Requires the same process to have a live trusted input layer registered for
+    /// `namespace`. The reply is [`Response::Handled`] followed by newline-delimited
+    /// [`TextInputGeometryEvent`] values; closing the connection ends the subscription.
+    /// No text content, keys, or general event-stream events are sent.
+    SubscribeTextInputGeometry {
+        /// Exact trusted layer-shell namespace of the caller's input surface.
+        namespace: String,
+    },
 }
 
 /// Reply from niri to client.
@@ -139,6 +186,8 @@ pub enum Response {
     Handled,
     /// The version string for the running niri instance.
     Version(String),
+    /// Supported fork extensions.
+    Capabilities(Capabilities),
     /// Information about connected outputs.
     ///
     /// Map from output name to output info.
@@ -165,6 +214,118 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Applied temporary window lift after `SetWindowLift`.
+    WindowLift {
+        /// Live compositor window ID.
+        id: u64,
+        /// Applied upward translation in logical pixels (0 when cleared or absent).
+        lift: f64,
+    },
+}
+
+/// Extensions supported by this niri fork.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct Capabilities {
+    /// Native window minimization, restoration, and [`Window::is_minimized`].
+    pub window_minimization: bool,
+    /// Shared minimize/restore scale animation and connection-owned target hints.
+    #[serde(default)]
+    pub window_minimization_animation: bool,
+    /// Supported values for `animations { window-minimize-effect "..."; }`.
+    #[serde(default)]
+    pub window_minimization_effects: Vec<String>,
+    /// [`Request::SetWindowLift`] and [`WindowLayout::lift_y`] are supported.
+    #[serde(default)]
+    pub window_lift: bool,
+    /// [`Request::SetTrustedInputLayer`] input-surface popup-grab handling is supported.
+    #[serde(default)]
+    pub trusted_input_layer: bool,
+    /// [`Request::SubscribeTextInputGeometry`] and trusted caret geometry events are supported.
+    #[serde(default)]
+    pub text_input_geometry: bool,
+    /// Per-output `color-lut` config and [`OutputAction::ColorLut`] are supported.
+    #[serde(default)]
+    pub color_lut: bool,
+}
+
+/// Events on a trusted [`Request::SubscribeTextInputGeometry`] connection.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum TextInputGeometryEvent {
+    /// Validated text-input-v3 cursor rectangle in focused window content-local logical
+    /// coordinates, or a clear/unknown event when both fields are `null`.
+    ///
+    /// The rectangle is `[x, y, width, height]`, normalized out of window-geometry and
+    /// subsurface offsets, and excludes any temporary visual window lift. A zero-width,
+    /// positive-height rectangle is a valid caret. `window_id` is `Some` only when the
+    /// geometry belongs to the currently focused active text-input window.
+    TextInputGeometry {
+        /// Live compositor window ID, or `None` when clearing/unknown.
+        window_id: Option<u64>,
+        /// Content-local `[x, y, width, height]`, or `None` when clearing/unknown.
+        rect: Option<[i32; 4]>,
+    },
+    /// A confirmed short tap or left click on the surface tree holding text-input edit
+    /// focus, in focused window content-local logical coordinates.
+    ///
+    /// Emitted only while no cursor geometry is available; any geometry event or clear
+    /// replaces it.
+    TextInputTap {
+        /// Live compositor window ID.
+        window_id: u64,
+        /// Content-local `[x, y]` point.
+        point: [i32; 2],
+    },
+}
+
+/// Dock edge in the output's logical coordinate system, after output transform.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    /// Left edge.
+    Left,
+    /// Right edge.
+    Right,
+    /// Top edge.
+    Top,
+    /// Bottom edge.
+    Bottom,
+}
+
+/// A shell-owned hot zone on one output edge: touches starting here belong to the
+/// shell (for example the hidden dock's peek strip), so the compositor must not treat
+/// them as edge-swipe gestures.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct DockEdgeZone {
+    /// Output connector name.
+    pub output: String,
+    /// Which edge the zone sits on.
+    pub edge: DockEdge,
+    /// Zone start along the edge, in output-local logical units after the transform.
+    pub start: f64,
+    /// Zone end along the edge, in output-local logical units after the transform.
+    pub end: f64,
+}
+
+/// A window's visual representation on one output. Never matched by title or app ID.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct WindowAnimationTarget {
+    /// Live compositor window ID.
+    pub id: u64,
+    /// Output connector name.
+    pub output: String,
+    /// Logical rectangle: x, y, width, height. All values must be finite; sizes must be positive.
+    pub rect: [f64; 4],
+    /// Optional uniquely named layer surface on this output. If present, the rectangle is
+    /// surface-local and niri converts it using the compositor's actual layer placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_namespace: Option<String>,
+    /// Dock edge, used for directional fallbacks.
+    pub edge: DockEdge,
 }
 
 /// Overview information.
@@ -321,6 +482,21 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Minimize a window without closing it.
+    MinimizeWindow {
+        /// Id of the window to minimize; omit to use the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
+    /// Restore and focus a minimized window in the current workspace.
+    RestoreWindow {
+        /// Id of the window to restore; omit to restore the most recently minimized window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+        /// Restore to this output's current workspace instead of the active output.
+        #[cfg_attr(feature = "clap", arg(long))]
+        output: Option<String>,
+    },
     /// Toggle fullscreen on a window.
     #[cfg_attr(
         feature = "clap",
@@ -447,6 +623,10 @@ pub enum Action {
     FocusColumnLeft {},
     /// Focus the column to the right.
     FocusColumnRight {},
+    /// Scroll the view to the next column on the left without changing focus.
+    ScrollColumnLeft {},
+    /// Scroll the view to the next column on the right without changing focus.
+    ScrollColumnRight {},
     /// Focus the first column.
     FocusColumnFirst {},
     /// Focus the last column.
@@ -1151,6 +1331,21 @@ pub enum Action {
         )]
         y: PositionChange,
     },
+    /// Reveal a window hidden behind a shell-drawn launch placeholder card.
+    ///
+    /// The shell sends this once its card has expanded to cover the window's final rect,
+    /// so the real window can be shown without leaking it behind the smaller card.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Reveal a window hidden behind a shell launch placeholder")
+    )]
+    FinishLaunchPlaceholder {
+        /// Id of the window to reveal.
+        ///
+        /// If `None`, reveals every hidden window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Toggle the opacity of a window.
     #[cfg_attr(
         feature = "clap",
@@ -1399,6 +1594,12 @@ pub enum OutputAction {
         #[cfg_attr(feature = "clap", arg())]
         max_bpc: MaxBpc,
     },
+    /// Set or clear the SDR panel color calibration 3D LUT.
+    ColorLut {
+        /// Path to a `.cube` 3D LUT file. Omit to clear the LUT.
+        #[cfg_attr(feature = "clap", arg())]
+        path: Option<String>,
+    },
 }
 
 /// Output mode to set.
@@ -1533,6 +1734,40 @@ pub struct Output {
     pub logical: Option<LogicalOutput>,
     /// Maximum bits per channel (bit depth), if known.
     pub max_bpc: Option<u8>,
+    /// Whether the driver and the sink can do HDR on this output, if known.
+    ///
+    /// `None` when the backend can't report it (headless, winit).
+    #[serde(default)]
+    pub hdr_supported: Option<bool>,
+    /// Whether the output is currently signalling HDR (BT.2020 + PQ metadata).
+    #[serde(default)]
+    pub hdr_active: Option<bool>,
+    /// Configured HDR mode (`auto` or `on`), if the output has an `hdr` block configured.
+    #[serde(default)]
+    pub hdr_mode: Option<HdrMode>,
+    /// Configured SDR reference white luminance in cd/m², if configured.
+    #[serde(default)]
+    pub reference_luminance: Option<f64>,
+    /// Sink's desired content max luminance from EDID, in cd/m².
+    #[serde(default)]
+    pub hdr_max_luminance: Option<u32>,
+    /// Sink's desired content min luminance from EDID, in 0.0001 cd/m² units.
+    #[serde(default)]
+    pub hdr_min_luminance: Option<u32>,
+    /// Sink's desired content max frame-average luminance from EDID, in cd/m².
+    #[serde(default)]
+    pub hdr_max_fall: Option<u32>,
+}
+
+/// Configured HDR mode of an output.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum HdrMode {
+    /// HDR is signalled only while fullscreen HDR content is shown.
+    Auto,
+    /// The output stays in HDR at all times.
+    On,
 }
 
 /// Output mode.
@@ -1677,6 +1912,12 @@ pub struct Window {
     ///
     /// If the window isn't floating then it is in the tiling layout.
     pub is_floating: bool,
+    /// Whether this window is minimized and absent from the visible layout.
+    ///
+    /// Minimized windows remain open and retain their id. They have no workspace or layout
+    /// position and are never focused.
+    #[serde(default)]
+    pub is_minimized: bool,
     /// Whether this window requests your attention.
     pub is_urgent: bool,
     /// Position- and size-related properties of the window.
@@ -1745,6 +1986,16 @@ pub struct WindowLayout {
     /// the distance from the corner of the black backdrop to the corner of the (centered) window
     /// contents.
     pub window_offset_in_tile: (f64, f64),
+    /// Temporary visual upward translation applied by the compositor (e.g. keyboard avoidance).
+    ///
+    /// `tile_pos_in_workspace_view` and `window_offset_in_tile` stay unchanged; subtract this
+    /// from the window's Y position to get its visual output position. Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lift_y: f64,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// Output configuration change result.
@@ -1938,6 +2189,38 @@ pub enum CastTarget {
     },
 }
 
+/// Phase of an interactive window move reported through [`Event::InteractiveMove`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum InteractiveMovePhase {
+    /// The move started; the pointer grabbed the window.
+    Begin,
+    /// The pointer moved the window.
+    Update,
+    /// The move ended; the window is where it was dropped.
+    End,
+    /// The touch sequence was cancelled (not a drop).
+    ///
+    /// The compositor clears the interactive-move state and publishes the layout, but the
+    /// window was not intentionally dropped. Shells must not apply a snap-zone drop for this
+    /// terminal phase and should just discard their move UI.
+    Cancel,
+}
+
+/// Phase of a continuous edge gesture reported through [`Event::EdgeGestureProgress`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeGesturePhase {
+    /// The gesture was recognized and started driving its target.
+    Begin,
+    /// The gesture moved.
+    Update,
+    /// The gesture ended; the progress is the committed result.
+    End,
+}
+
 /// A compositor event.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -1991,6 +2274,22 @@ pub enum Event {
         ///
         /// If the window is focused, all other windows are no longer focused.
         window: Window,
+    },
+    /// A toplevel window is being initially configured, before its first buffer.
+    ///
+    /// The tile position and size are a prediction for the window's eventual tile
+    /// on the target workspace, so a shell can start a launch placeholder early.
+    WindowPending {
+        /// The toplevel's app ID.
+        app_id: String,
+        /// ID of the target workspace.
+        workspace_id: u64,
+        /// Name of the target output.
+        output: String,
+        /// Predicted tile position in the workspace view.
+        tile_pos: [f64; 2],
+        /// Predicted tile size.
+        tile_size: [f64; 2],
     },
     /// A toplevel window was closed.
     WindowClosed {
@@ -2078,6 +2377,54 @@ pub enum Event {
         /// Stream ID of the stopped screencast.
         stream_id: u64,
     },
+    /// Live progress of an edge gesture the compositor is driving, so shells can animate
+    /// along with it. Sent for every update of the output's edge gesture.
+    EdgeGestureProgress {
+        /// Output connector name.
+        output: String,
+        /// Edge the gesture started on.
+        zone: DockEdge,
+        /// Normalized progress from 0.0 (not started) to 1.0 (fully committed).
+        progress: f64,
+        /// Current gesture velocity in progress units per second, signed.
+        velocity: f64,
+        /// `begin` on the first event, `update` for the rest, `end` on the final one.
+        phase: EdgeGesturePhase,
+    },
+    /// The window is being moved interactively, in output-local logical coordinates.
+    ///
+    /// Shells use this to highlight the drop zone under the pointer without reading the input
+    /// devices themselves.
+    InteractiveMove {
+        /// Id of the window being moved.
+        window_id: u64,
+        /// Output connector name the window is over.
+        output: String,
+        /// Pointer position inside the output.
+        x: f64,
+        /// Pointer position inside the output.
+        y: f64,
+        /// `begin`, `update`, or `end`.
+        phase: InteractiveMovePhase,
+    },
+    /// The user clicked the snap button of a compositor-drawn titlebar.
+    ///
+    /// The shell is expected to show its snap-zone picker anchored to the given rectangle (the
+    /// button's rectangle in output-local logical coordinates).
+    SsdZonePickerRequested {
+        /// Id of the window whose titlebar was clicked.
+        window_id: u64,
+        /// Output connector name.
+        output: String,
+        /// Anchor rectangle x, inside the output.
+        anchor_x: f64,
+        /// Anchor rectangle y, inside the output.
+        anchor_y: f64,
+        /// Anchor rectangle width.
+        anchor_w: f64,
+        /// Anchor rectangle height.
+        anchor_h: f64,
+    },
     /// Touchpad toggled on/off via [`Action::ToggleTouchpad`].
     TouchpadToggled {
         /// Whether the touchpad is now enabled.
@@ -2086,6 +2433,23 @@ pub enum Event {
         /// disabled in hardware, or via `input { touchpad { off; } }`—this is not reflected here.
         on: bool,
     },
+    /// A text-input-v3 client gained or lost edit focus.
+    ///
+    /// One-shot event: it is not part of the replicated event-stream state. The only field is
+    /// `active`; no text, application, window, or coordinate information is included.
+    TextInputActiveChanged {
+        /// Whether a text-input client currently holds edit focus.
+        active: bool,
+    },
+    /// The user tapped the focused text-input editor again.
+    ///
+    /// One-shot event: it is not part of the replicated event-stream state, it is only sent for
+    /// a real short tap or left click on the surface tree that currently holds edit focus, and it
+    /// carries no text, application, window, or coordinate information. Unlike
+    /// [`Event::TextInputActiveChanged`], it is not deduplicated: a shell may hide its on-screen
+    /// keyboard without the client re-requesting text input, so every fresh tap must be
+    /// observable.
+    TextInputRetapped {},
 }
 
 impl From<Duration> for Timestamp {
@@ -2458,6 +2822,318 @@ fn default_position_change() -> PositionChange {
 mod tests {
     use super::*;
 
+    fn window_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": 42,
+            "title": "Document",
+            "app_id": "editor",
+            "pid": 1234,
+            "workspace_id": 7,
+            "is_focused": true,
+            "is_floating": false,
+            "is_urgent": false,
+            "layout": {
+                "pos_in_scrolling_layout": [1, 1],
+                "tile_size": [800.0, 600.0],
+                "window_size": [800, 600],
+                "tile_pos_in_workspace_view": [0.0, 0.0],
+                "window_offset_in_tile": [0.0, 0.0]
+            },
+            "focus_timestamp": null
+        })
+    }
+
+    #[test]
+    fn text_input_active_changed_has_exact_json() {
+        for (active, wire) in [
+            (true, r#"{"TextInputActiveChanged":{"active":true}}"#),
+            (false, r#"{"TextInputActiveChanged":{"active":false}}"#),
+        ] {
+            let event = Event::TextInputActiveChanged { active };
+            assert_eq!(serde_json::to_string(&event).unwrap(), wire);
+            let back: Event = serde_json::from_str(wire).unwrap();
+            assert!(matches!(
+                back,
+                Event::TextInputActiveChanged { active: decoded } if decoded == active
+            ));
+        }
+    }
+
+    #[test]
+    fn text_input_retapped_has_exact_json() {
+        let event = Event::TextInputRetapped {};
+        let wire = r#"{"TextInputRetapped":{}}"#;
+        assert_eq!(serde_json::to_string(&event).unwrap(), wire);
+        let back: Event = serde_json::from_str(wire).unwrap();
+        assert!(matches!(back, Event::TextInputRetapped {}));
+
+        // The event must be a struct variant with an object payload, not a unit variant string.
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json["TextInputRetapped"].is_object());
+        assert!(serde_json::from_str::<Event>(r#""TextInputRetapped""#).is_err());
+    }
+
+    #[test]
+    fn interactive_move_and_zone_picker_events_round_trip() {
+        let event = Event::InteractiveMove {
+            window_id: 42,
+            output: "eDP-1".to_owned(),
+            x: 120.5,
+            y: 340.25,
+            phase: InteractiveMovePhase::Update,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["InteractiveMove"]["phase"], "update");
+        let back: Event = serde_json::from_value(json).unwrap();
+        let Event::InteractiveMove {
+            window_id,
+            output,
+            x,
+            y,
+            phase,
+        } = back
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(
+            (window_id, output.as_str(), x, y),
+            (42, "eDP-1", 120.5, 340.25)
+        );
+        assert_eq!(phase, InteractiveMovePhase::Update);
+
+        for (phase, wire) in [
+            (InteractiveMovePhase::Begin, "begin"),
+            (InteractiveMovePhase::Update, "update"),
+            (InteractiveMovePhase::End, "end"),
+            (InteractiveMovePhase::Cancel, "cancel"),
+        ] {
+            let event = Event::InteractiveMove {
+                window_id: 42,
+                output: "eDP-1".to_owned(),
+                x: 1.,
+                y: 2.,
+                phase,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["InteractiveMove"]["phase"], wire);
+            let back: Event = serde_json::from_value(json).unwrap();
+            let Event::InteractiveMove { phase: back, .. } = back else {
+                panic!("wrong variant");
+            };
+            assert_eq!(back, phase);
+        }
+
+        let event = Event::SsdZonePickerRequested {
+            window_id: 7,
+            output: "eDP-1".to_owned(),
+            anchor_x: 10.,
+            anchor_y: 20.,
+            anchor_w: 24.,
+            anchor_h: 24.,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["SsdZonePickerRequested"]["anchor_w"], 24.0);
+        let back: Event = serde_json::from_value(json).unwrap();
+        matches!(back, Event::SsdZonePickerRequested { .. });
+    }
+
+    #[test]
+    fn old_window_snapshot_defaults_to_not_minimized() {
+        let window: Window = serde_json::from_value(window_json()).unwrap();
+        assert!(!window.is_minimized);
+        assert_eq!(serde_json::to_value(window).unwrap()["is_minimized"], false);
+    }
+
+    #[test]
+    fn minimization_events_and_reconnected_snapshot_agree() {
+        use crate::state::{EventStreamStatePart, WindowsState};
+
+        let visible: Window = serde_json::from_value(window_json()).unwrap();
+        let mut minimized = visible.clone();
+        minimized.is_minimized = true;
+        minimized.is_focused = false;
+        minimized.workspace_id = None;
+        minimized.layout.pos_in_scrolling_layout = None;
+        minimized.layout.tile_pos_in_workspace_view = None;
+
+        let mut live = WindowsState::default();
+        live.apply(Event::WindowsChanged {
+            windows: vec![visible.clone()],
+        });
+        for window in [minimized.clone(), minimized, visible] {
+            // Cross the JSON wire so the test also covers event serialization.
+            let event = Event::WindowOpenedOrChanged {
+                window: window.clone(),
+            };
+            let wire = serde_json::to_vec(&event).unwrap();
+            live.apply(serde_json::from_slice(&wire).unwrap());
+            assert_eq!(live.windows.len(), 1);
+            assert_eq!(
+                serde_json::to_value(&live.windows[&42]).unwrap(),
+                serde_json::to_value(&window).unwrap()
+            );
+
+            let mut reconnected = WindowsState::default();
+            for event in live.replicate() {
+                reconnected.apply(event);
+            }
+            assert_eq!(
+                serde_json::to_value(&live.windows).unwrap(),
+                serde_json::to_value(&reconnected.windows).unwrap()
+            );
+        }
+        live.apply(Event::WindowClosed { id: 42 });
+        assert!(live.windows.is_empty());
+    }
+
+    #[test]
+    fn minimization_request_wire_format() {
+        let legacy: Capabilities =
+            serde_json::from_value(serde_json::json!({"window_minimization": true})).unwrap();
+        assert!(!legacy.window_minimization_animation);
+        for (request, wire) in [
+            (Request::Capabilities, serde_json::json!("Capabilities")),
+            (
+                Request::Action(Action::MinimizeWindow { id: None }),
+                serde_json::json!({"Action": {"MinimizeWindow": {"id": null}}}),
+            ),
+            (
+                Request::Action(Action::RestoreWindow {
+                    id: Some(42),
+                    output: Some("DP-1".into()),
+                }),
+                serde_json::json!({"Action": {"RestoreWindow": {"id": 42, "output": "DP-1"}}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        let response = Response::Capabilities(Capabilities {
+            window_minimization: true,
+            window_minimization_animation: true,
+            window_minimization_effects: vec!["scale".into(), "genie".into()],
+            window_lift: false,
+            trusted_input_layer: false,
+            text_input_geometry: false,
+            color_lut: false,
+        });
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"Capabilities": {"window_minimization": true, "window_minimization_animation": true, "window_minimization_effects": ["scale", "genie"], "window_lift": false, "trusted_input_layer": false, "text_input_geometry": false, "color_lut": false}})
+        );
+    }
+
+    #[test]
+    fn text_input_geometry_wire_format() {
+        let request = Request::SubscribeTextInputGeometry {
+            namespace: "test-osk".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"SubscribeTextInputGeometry": {"namespace": "test-osk"}})
+        );
+
+        let geometry = TextInputGeometryEvent::TextInputGeometry {
+            window_id: Some(42),
+            rect: Some([10, 20, 0, 16]),
+        };
+        assert_eq!(
+            serde_json::to_value(&geometry).unwrap(),
+            serde_json::json!({"TextInputGeometry": {"window_id": 42, "rect": [10, 20, 0, 16]}})
+        );
+        let clear = TextInputGeometryEvent::TextInputGeometry {
+            window_id: None,
+            rect: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&clear).unwrap(),
+            serde_json::json!({"TextInputGeometry": {"window_id": null, "rect": null}})
+        );
+        let tap = TextInputGeometryEvent::TextInputTap {
+            window_id: 42,
+            point: [7, 9],
+        };
+        assert_eq!(
+            serde_json::to_value(&tap).unwrap(),
+            serde_json::json!({"TextInputTap": {"window_id": 42, "point": [7, 9]}})
+        );
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn minimization_cli_arguments() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: Action,
+        }
+
+        for (args, expected) in [
+            (
+                vec!["niri", "minimize-window"],
+                serde_json::json!({"MinimizeWindow": {"id": null}}),
+            ),
+            (
+                vec!["niri", "minimize-window", "--id", "42"],
+                serde_json::json!({"MinimizeWindow": {"id": 42}}),
+            ),
+            (
+                vec!["niri", "restore-window"],
+                serde_json::json!({"RestoreWindow": {"id": null, "output": null}}),
+            ),
+            (
+                vec!["niri", "restore-window", "--id", "42", "--output", "DP-1"],
+                serde_json::json!({"RestoreWindow": {"id": 42, "output": "DP-1"}}),
+            ),
+            (
+                vec!["niri", "restore-window", "--output", "DP-1"],
+                serde_json::json!({"RestoreWindow": {"id": null, "output": "DP-1"}}),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(serde_json::to_value(cli.action).unwrap(), expected);
+        }
+        assert!(Cli::try_parse_from(["niri", "minimize-window", "--id", "invalid"]).is_err());
+        assert!(Cli::try_parse_from(["niri", "restore-window", "--id", "-1"]).is_err());
+    }
+
+    #[test]
+    fn scroll_column_actions_round_trip() {
+        for (action, variant) in [
+            (Action::ScrollColumnLeft {}, "ScrollColumnLeft"),
+            (Action::ScrollColumnRight {}, "ScrollColumnRight"),
+        ] {
+            let json = serde_json::to_value(&action).unwrap();
+            assert!(json.get(variant).is_some(), "got {json}");
+            let back: Action = serde_json::from_value(json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{action:?}"));
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn scroll_column_cli_actions() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: Action,
+        }
+
+        for (name, expected) in [
+            ("scroll-column-left", "ScrollColumnLeft"),
+            ("scroll-column-right", "ScrollColumnRight"),
+        ] {
+            let cli = Cli::try_parse_from(["niri", name]).unwrap();
+            let json = serde_json::to_value(cli.action).unwrap();
+            assert!(json.get(expected).is_some(), "got {json}");
+        }
+    }
+
     #[test]
     fn parse_size_change() {
         assert_eq!(
@@ -2487,6 +3163,105 @@ mod tests {
 
         assert!("-".parse::<SizeChange>().is_err());
         assert!("10% ".parse::<SizeChange>().is_err());
+    }
+
+    fn output_json(hdr_supported: Option<bool>, hdr_active: Option<bool>) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "name": "DP-2",
+            "make": "AU Optronics",
+            "model": "0x97A2",
+            "serial": null,
+            "physical_size": [380, 210],
+            "modes": [{"width": 1920, "height": 1080, "refresh_rate": 60000, "is_preferred": true}],
+            "current_mode": 0,
+            "is_custom_mode": false,
+            "vrr_supported": true,
+            "vrr_enabled": false,
+            "logical": null,
+            "max_bpc": 10
+        });
+        if let Some(supported) = hdr_supported {
+            json["hdr_supported"] = serde_json::json!(supported);
+        }
+        if let Some(active) = hdr_active {
+            json["hdr_active"] = serde_json::json!(active);
+        }
+        json
+    }
+
+    #[test]
+    fn output_hdr_fields_round_trip_and_default_to_none() {
+        // Outputs from an older compositor don't have the fields at all.
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert_eq!(legacy.hdr_supported, None);
+        assert_eq!(legacy.hdr_active, None);
+        // Serializing keeps them explicit so clients can rely on the key existing.
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(wire["hdr_supported"], serde_json::Value::Null);
+        assert_eq!(wire["hdr_active"], serde_json::Value::Null);
+
+        let hdr: Output = serde_json::from_value(output_json(Some(true), Some(true))).unwrap();
+        assert_eq!(hdr.hdr_supported, Some(true));
+        assert_eq!(hdr.hdr_active, Some(true));
+        let round_tripped: Output =
+            serde_json::from_value(serde_json::to_value(&hdr).unwrap()).unwrap();
+        assert_eq!(round_tripped.hdr_supported, Some(true));
+        assert_eq!(round_tripped.hdr_active, Some(true));
+
+        let capable_but_off: Output =
+            serde_json::from_value(output_json(Some(true), Some(false))).unwrap();
+        assert_eq!(capable_but_off.hdr_active, Some(false));
+        let not_capable: Output =
+            serde_json::from_value(output_json(Some(false), Some(false))).unwrap();
+        assert_eq!(not_capable.hdr_supported, Some(false));
+    }
+
+    #[test]
+    fn finish_launch_placeholder_action_round_trips() {
+        let action = Action::FinishLaunchPlaceholder { id: Some(42) };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["FinishLaunchPlaceholder"]["id"], 42);
+        let back: Action = serde_json::from_value(json).unwrap();
+        assert!(
+            matches!(back, Action::FinishLaunchPlaceholder { id: Some(42) }),
+            "got {back:?}"
+        );
+
+        let all = Action::FinishLaunchPlaceholder { id: None };
+        let back: Action = serde_json::from_value(serde_json::to_value(&all).unwrap()).unwrap();
+        assert!(matches!(back, Action::FinishLaunchPlaceholder { id: None }));
+    }
+
+    #[test]
+    fn output_hdr_capability_fields_round_trip_and_default_to_none() {
+        // Older compositors omit every capability field.
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert_eq!(legacy.hdr_mode, None);
+        assert_eq!(legacy.reference_luminance, None);
+        assert_eq!(legacy.hdr_max_luminance, None);
+        assert_eq!(legacy.hdr_min_luminance, None);
+        assert_eq!(legacy.hdr_max_fall, None);
+
+        let mut json = output_json(Some(true), Some(true));
+        json["hdr_mode"] = serde_json::json!("on");
+        json["reference_luminance"] = serde_json::json!(203.0);
+        json["hdr_max_luminance"] = serde_json::json!(1000);
+        json["hdr_min_luminance"] = serde_json::json!(5);
+        json["hdr_max_fall"] = serde_json::json!(600);
+
+        let output: Output = serde_json::from_value(json).unwrap();
+        assert_eq!(output.hdr_mode, Some(HdrMode::On));
+        assert_eq!(output.reference_luminance, Some(203.0));
+        assert_eq!(output.hdr_max_luminance, Some(1000));
+        assert_eq!(output.hdr_min_luminance, Some(5));
+        assert_eq!(output.hdr_max_fall, Some(600));
+
+        let wire = serde_json::to_value(&output).unwrap();
+        assert_eq!(wire["hdr_mode"], serde_json::json!("on"));
+        assert_eq!(wire["reference_luminance"], serde_json::json!(203.0));
+        assert_eq!(wire["hdr_max_luminance"], serde_json::json!(1000));
+        assert_eq!(wire["hdr_min_luminance"], serde_json::json!(5));
+        assert_eq!(wire["hdr_max_fall"], serde_json::json!(600));
     }
 
     #[test]

@@ -858,10 +858,18 @@ window-rule {
     // If the window ended up maximized, unmaximize it and output the configure.
     let mut post_unmaximize = String::new();
     let mapped = f.niri().layout.windows().next().unwrap().1;
-    let is_maximized = mapped.sizing_mode().is_maximized();
+    let sizing_mode = mapped.sizing_mode();
+    let is_maximized = sizing_mode.is_maximized() || sizing_mode.is_column_maximized();
+    let is_column_maximized = sizing_mode.is_column_maximized();
     let win = mapped.window.clone();
     if is_maximized {
-        f.niri().layout.set_maximized(&win, false);
+        if is_column_maximized {
+            f.niri()
+                .layout
+                .set_column_maximized_request(&win, false, false);
+        } else {
+            f.niri().layout.set_maximized(&win, false);
+        }
         f.double_roundtrip(id);
 
         let window = f.client(id).window(&surface);

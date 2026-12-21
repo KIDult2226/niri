@@ -368,7 +368,7 @@ impl Thumbnail {
         let bob_offset = Point::new(0., bob_y);
 
         // Clip thumbnails to their geometry.
-        let radius = if mapped.sizing_mode().is_normal() {
+        let radius = if mapped.sizing_mode().is_normal_or_column_maximized() {
             mapped.geometry_corner_radius()
         } else {
             CornerRadius::default()
@@ -381,9 +381,16 @@ impl Thumbnail {
         let clip = move |elem| match elem {
             LayoutElementRenderElement::Wayland(elem) => {
                 if let Some(shader) = clip_shader.clone() {
-                    if ClippedSurfaceRenderElement::will_clip(&elem, s, geo, radius) {
-                        let elem =
-                            ClippedSurfaceRenderElement::new(elem, s, geo, shader.clone(), radius);
+                    if ClippedSurfaceRenderElement::will_clip(elem.inner(), s, geo, radius) {
+                        let content = elem.content();
+                        let elem = ClippedSurfaceRenderElement::new(
+                            elem.into_inner(),
+                            s,
+                            geo,
+                            shader.clone(),
+                            radius,
+                            content,
+                        );
                         return ThumbnailRenderElement::ClippedSurface(elem);
                     }
                 }

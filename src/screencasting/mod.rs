@@ -238,12 +238,14 @@ impl State {
                 let cursor_data =
                     CursorData::compute(&elements, main_start, pointer_location, scale);
 
+                let reference_luminance = self.niri.output_capture_reference_luminance(output);
                 if cast.dequeue_buffer_and_render(
                     renderer,
                     &elements,
                     &cursor_data,
                     bbox.size,
                     scale,
+                    reference_luminance,
                 ) {
                     cast.record_frame_time(get_monotonic_time());
                 }
@@ -410,7 +412,9 @@ impl State {
                         };
 
                         let (size, refresh) = cast_params_for_output(output);
-                        (CastTarget::output(output), size, refresh, false)
+                        // Offer BGRA alongside BGRx so portal consumers that only accept
+                        // alpha-capable formats (e.g. Tencent Meeting) can negotiate a stream.
+                        (CastTarget::output(output), size, refresh, true)
                     }
                     StreamTargetId::Window { id }
                         if id == self.niri.casting.dynamic_cast_id_for_portal.get() =>
@@ -491,6 +495,8 @@ impl Niri {
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(output.clone());
+                    // Restored windows have no cached output, but may still have a live cast.
+                    output_changed.push((mapped.id(), output.clone()));
                 }
             }
         });
@@ -579,6 +585,13 @@ impl Niri {
                             elements.push(elem.into())
                         });
                     }
+                } else if matches!(
+                    self.pointer_visibility,
+                    crate::niri::PointerVisibility::Disabled
+                ) {
+                    self.render_touch_dnd_icon(renderer, output, &mut |elem| {
+                        elements.push(elem.into())
+                    });
                 }
 
                 let main_start = elements.len();
@@ -598,7 +611,15 @@ impl Niri {
             }
             let cursor_data = cursor_data.as_ref().unwrap();
 
-            if cast.dequeue_buffer_and_render(renderer, &elements, cursor_data, size, scale) {
+            let reference_luminance = self.output_capture_reference_luminance(output);
+            if cast.dequeue_buffer_and_render(
+                renderer,
+                &elements,
+                cursor_data,
+                size,
+                scale,
+                reference_luminance,
+            ) {
                 cast.record_frame_time(target_presentation_time);
             }
         }
@@ -685,7 +706,15 @@ impl Niri {
 
             let cursor_data = CursorData::compute(&elements, main_start, pointer_location, scale);
 
-            if cast.dequeue_buffer_and_render(renderer, &elements, &cursor_data, bbox.size, scale) {
+            let reference_luminance = self.output_capture_reference_luminance(output);
+            if cast.dequeue_buffer_and_render(
+                renderer,
+                &elements,
+                &cursor_data,
+                bbox.size,
+                scale,
+                reference_luminance,
+            ) {
                 cast.record_frame_time(target_presentation_time);
             }
         }

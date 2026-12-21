@@ -144,6 +144,12 @@ impl<T: Texture> TextureRenderElement<T> {
     pub fn buffer(&self) -> &TextureBuffer<T> {
         &self.buffer
     }
+
+    /// Reuse the same texture while placing it at a new logical location.
+    pub fn with_location(mut self, location: impl Into<Point<f64, Logical>>) -> Self {
+        self.location = location.into();
+        self
+    }
 }
 
 impl<T: Texture> TextureRenderElement<T> {

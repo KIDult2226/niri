@@ -36,14 +36,14 @@ tracy-client = { version = "0.18.5", default-features = false }
 
 [workspace.dependencies.smithay]
 # version = "0.4.1"
-git = "https://github.com/Smithay/smithay.git"
-rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12"
+git = "https://github.com/KIDult2226/smithay.git"
+rev = "54dd5a2903beda379909663c7bed5db22e11ba13"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 # version = "0.1.0"
-git = "https://github.com/Smithay/smithay.git"
-rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12"
+git = "https://github.com/KIDult2226/smithay.git"
+rev = "54dd5a2903beda379909663c7bed5db22e11ba13"
 # path = "../smithay/smithay-drm-extras"
 
 [package]
@@ -202,3 +202,4 @@ assets = [
     ["resources/niri.png", "usr/share/icons/hicolor/256x256/apps/niri.png", "644"],
     ["resources/niri.svg", "usr/share/icons/hicolor/scalable/apps/niri.svg", "644"],
 ]
+
