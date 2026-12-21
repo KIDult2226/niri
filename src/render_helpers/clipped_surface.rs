@@ -10,6 +10,7 @@ use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions}
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
+use super::blend::{ContentColor, FrameBlendState};
 use super::damage::ExtraDamage;
 use super::renderer::{AsGlesFrame as _, NiriRenderer};
 use super::shaders::{mat3_uniform, Shaders};
@@ -22,6 +23,8 @@ pub struct ClippedSurfaceRenderElement<R: NiriRenderer> {
     corner_radius: CornerRadius,
     geometry: Rectangle<f64, Logical>,
     scale: f32,
+    /// How the content relates to the output blend space (from its image description).
+    content: ContentColor,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -37,6 +40,7 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
         geometry: Rectangle<f64, Logical>,
         program: GlesTexProgram,
         corner_radius: CornerRadius,
+        content: ContentColor,
     ) -> Self {
         Self {
             inner: elem,
@@ -44,6 +48,7 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
             corner_radius,
             geometry,
             scale: scale.x as f32,
+            content,
         }
     }
 
@@ -101,6 +106,32 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
 
     pub fn shader(renderer: &mut R) -> Option<&GlesTexProgram> {
         Shaders::get(renderer).clipped_surface.as_ref()
+    }
+
+    /// The program and uniforms for one draw of this element.
+    ///
+    /// Where `niri_blend` is the numeric identity for this content in this frame, the
+    /// specialization without that stage is used, skipping a measured per-fragment cost; the
+    /// stored full program remains the fallback if the specialization failed to compile.
+    fn draw_program(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+    ) -> (GlesTexProgram, Vec<Uniform<'static>>) {
+        let hdr_frame = FrameBlendState::is_hdr_frame(frame);
+        let identity = if self.content.blend_is_identity(hdr_frame) {
+            Shaders::get_from_frame(frame)
+                .clipped_surface_identity
+                .clone()
+        } else {
+            None
+        };
+
+        let mut uniforms = self.compute_uniforms();
+        let Some(program) = identity else {
+            uniforms.extend(FrameBlendState::uniforms_for_content(frame, self.content));
+            return (self.program.clone(), uniforms);
+        };
+        (program, uniforms)
     }
 
     pub fn will_clip(
@@ -238,8 +269,10 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
-        frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
-        RenderElement::<GlesRenderer>::draw(
+        let (program, uniforms) = self.draw_program(frame);
+        let saved = frame.take_tex_program_override();
+        frame.override_default_tex_program(program, uniforms);
+        let res = RenderElement::<GlesRenderer>::draw(
             &self.inner,
             frame,
             src,
@@ -247,9 +280,9 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceRenderElement<GlesRenderer> {
             damage,
             opaque_regions,
             cache,
-        )?;
-        frame.clear_tex_program_override();
-        Ok(())
+        );
+        frame.set_tex_program_override(saved);
+        res
     }
 
     fn underlying_storage(&self, _renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
@@ -271,12 +304,13 @@ impl<'render> RenderElement<TtyRenderer<'render>>
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), TtyRendererError<'render>> {
-        frame
-            .as_gles_frame()
-            .override_default_tex_program(self.program.clone(), self.compute_uniforms());
-        RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache)?;
-        frame.as_gles_frame().clear_tex_program_override();
-        Ok(())
+        let gles_frame = frame.as_gles_frame();
+        let (program, uniforms) = self.draw_program(gles_frame);
+        let saved = gles_frame.take_tex_program_override();
+        gles_frame.override_default_tex_program(program, uniforms);
+        let res = RenderElement::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
+        frame.as_gles_frame().set_tex_program_override(saved);
+        res
     }
 
     fn underlying_storage(

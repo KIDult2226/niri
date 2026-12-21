@@ -29,6 +29,8 @@ uniform mat3 input_to_geo;
 float niri_rounding_alpha(vec2 coords, vec2 size, vec4 corner_radius);
 vec4 postprocess(vec4 color);
 
+vec4 niri_blend(vec4 color);
+
 void main() {
     vec3 coords_geo = input_to_geo * vec3(v_coords, 1.0);
 
@@ -44,8 +46,17 @@ void main() {
         // Clip outside geometry.
         color = vec4(0.0);
     } else {
-        // Apply corner rounding inside geometry.
-        color = color * niri_rounding_alpha(coords_geo.xy * geo_size, geo_size, corner_radius);
+        // Apply corner rounding inside geometry, but only where it can actually be below
+        // 1.0. Most fragments of a window are nowhere near a corner: a corner test only
+        // passes within that corner's radius of two edges, and no radius exceeds the
+        // largest one, so outside that band the rounding function returns 1.0 anyway.
+        vec2 corner_coords = coords_geo.xy * geo_size;
+        vec2 corner_edge = min(corner_coords, geo_size - corner_coords);
+        if (min(corner_edge.x, corner_edge.y) <
+            max(max(corner_radius.x, corner_radius.y), max(corner_radius.z, corner_radius.w)))
+        {
+            color = color * niri_rounding_alpha(corner_coords, geo_size, corner_radius);
+        }
     }
 
     // Apply final alpha and tint.
@@ -56,5 +67,5 @@ void main() {
         color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
 #endif
 
-    gl_FragColor = color;
+    gl_FragColor = niri_blend(color);
 }

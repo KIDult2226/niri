@@ -365,7 +365,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .tiles_with_offsets()
             .find(|(tile, _)| tile.window().id() == active_id)?;
 
-        let window_pos = offset + tile.window_loc();
+        let mut window_pos = offset + tile.window_loc();
+        window_pos.y -= tile.temporary_lift_y();
         let window_size = tile.window_size();
         let window_rect = Rectangle::new(window_pos, window_size);
 
@@ -379,6 +380,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
                 let mut target = self.working_area;
                 target.loc -= pos;
                 target.loc -= tile.window_loc();
+                target.loc.y += tile.temporary_lift_y();
 
                 return Some(target);
             }
@@ -562,13 +564,23 @@ impl<W: LayoutElement> FloatingSpace<W> {
             .find(|(tile, _)| tile.window().id() == id)
             .unwrap();
 
+        let open_origin = tile.open_origin();
+        let open_icon_size = tile.open_icon_size();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
 
         let tile_size = tile.tile_size();
 
-        self.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.start_close_animation_for_tile(
+            renderer,
+            snapshot,
+            tile_size,
+            tile_pos,
+            blocker,
+            open_origin,
+            open_icon_size,
+        );
     }
 
     pub fn activate_window_without_raising(&mut self, id: &W::Id) -> bool {
@@ -608,6 +620,8 @@ impl<W: LayoutElement> FloatingSpace<W> {
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
+        open_origin: Option<Point<f64, Logical>>,
+        open_icon_size: f64,
     ) {
         let anim = Animation::new(
             self.clock.clone(),
@@ -625,16 +639,37 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
         let scale = Scale::from(self.scale);
         let res = ClosingWindow::new(
-            renderer, snapshot, scale, tile_size, tile_pos, blocker, anim,
+            renderer,
+            snapshot,
+            scale,
+            tile_size,
+            tile_pos,
+            blocker,
+            anim,
+            open_origin,
         );
         match res {
-            Ok(closing) => {
+            Ok(mut closing) => {
+                closing.set_icon_size(open_icon_size);
                 self.closing_windows.push(closing);
             }
             Err(err) => {
                 warn!("error creating a closing window animation: {err:?}");
             }
         }
+    }
+
+    pub fn preview_new_tile_rect(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> Option<Rectangle<f64, Logical>> {
+        if width <= 0. || height <= 0. {
+            return None;
+        }
+        let size = Size::from((width, height));
+        let pos = center_preferring_top_left_in_area(self.working_area, size);
+        Some(Rectangle::new(pos, size))
     }
 
     pub fn toggle_window_width(&mut self, id: Option<&W::Id>, forwards: bool) {
@@ -689,12 +724,49 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.interactive_resize_end(Some(&id));
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
+    pub fn set_open_icon_size(&mut self, id: &W::Id, icon_size: f64) -> bool {
+        let Some(idx) = self.idx_of(id) else {
+            return false;
+        };
+        self.tiles[idx].set_open_icon_size(icon_size);
+        true
+    }
+
+    pub fn start_placeholder_launch(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        let Some(idx) = self.idx_of(id) else {
+            return false;
+        };
+        self.tiles[idx].start_placeholder_launch(origin);
+        true
+    }
+
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    ///
+    /// `id: None` reveals every hidden floating window.
+    pub fn finish_launch_placeholder(&mut self, id: Option<&W::Id>) -> bool {
+        let mut revealed = false;
+        for tile in &mut self.tiles {
+            if id.is_none_or(|id| tile.window().id() == id) {
+                revealed |= tile.finish_placeholder_launch();
+            }
+        }
+        revealed
+    }
+
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
         let Some(idx) = self.idx_of(id) else {
             return false;
         };
 
-        self.tiles[idx].start_open_animation();
+        self.tiles[idx].start_open_animation(origin);
         true
     }
 

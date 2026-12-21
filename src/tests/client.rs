@@ -10,14 +10,41 @@ use std::time::Duration;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_output_v1::{self, WpColorManagementOutputV1};
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1};
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
+    Primaries, RenderIntent, TransferFunction, WpColorManagerV1,
+};
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1;
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{self, WpImageDescriptionInfoV1};
+use smithay::reexports::wayland_protocols::wp::color_management::v1::client::wp_image_description_v1::{self, WpImageDescriptionV1};
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
-use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+    zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_v1::ExtSessionLockV1,
+};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     self, ZwlrLayerShellV1,
 };
@@ -36,7 +63,11 @@ use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+
 use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::{self, WlSubsurface};
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 
 use crate::protocols::raw::xx_hotkey::v1::client::xx_hotkey_manager_v1::{
@@ -63,17 +94,40 @@ pub struct State {
     pub seats: HashMap<WlSeat, Seat>,
 
     pub compositor: Option<WlCompositor>,
+    pub subcompositor: Option<WlSubcompositor>,
+    pub idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     pub xdg_wm_base: Option<XdgWmBase>,
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
     pub virtual_pointer: Option<ZwlrVirtualPointerV1>,
+    pub foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
+    pub foreign_toplevels: Vec<ForeignToplevel>,
+    pub seat: Option<WlSeat>,
+    pub session_lock_manager: Option<ExtSessionLockManagerV1>,
+    pub popups: Vec<Popup>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub color_manager: Option<WpColorManagerV1>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     pub hotkey_manager: Option<XxHotkeyManagerV1>,
 
     pub hotkey_events: Vec<HotkeyEvent>,
     pub hotkey_events_looked_at: usize,
+    pub text_input_manager: Option<ZwpTextInputManagerV3>,
+    pub input_method_manager: Option<ZwpInputMethodManagerV2>,
+    /// Feedback objects kept alive so preferred_changed events can arrive.
+    pub surface_feedbacks: Vec<WpColorManagementSurfaceFeedbackV1>,
+    /// Identities received in preferred_changed events, in order.
+    pub preferred_changed: Vec<u32>,
+    /// Identities received in wp_image_description_v1.ready events, in order.
+    pub ready_identities: Vec<u32>,
+    /// Named transfer function / primaries from the latest image description info exchange.
+    pub info_tf: Option<TransferFunction>,
+    pub info_primaries: Option<Primaries>,
+    /// Last received luminances info event as (min ×10000, max, reference white).
+    pub info_luminances: Option<(u32, u32, u32)>,
+    /// Last received target_luminance info event as (min ×10000, max).
+    pub info_target_luminance: Option<(u32, u32)>,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -90,8 +144,24 @@ pub struct Window {
     pub pending_configure: Configure,
     pub configures_received: Vec<(u32, Configure)>,
     pub close_requested: bool,
+    pub wm_capabilities: Vec<xdg_toplevel::WmCapabilities>,
 
     pub configures_looked_at: usize,
+}
+
+pub struct Popup {
+    pub surface: WlSurface,
+    pub xdg_surface: XdgSurface,
+    pub popup: XdgPopup,
+    pub done: bool,
+}
+
+pub struct ForeignToplevel {
+    pub handle: ZwlrForeignToplevelHandleV1,
+    pub title: String,
+    pub app_id: String,
+    pub states: Vec<zwlr_foreign_toplevel_handle_v1::State>,
+    pub closed: bool,
 }
 
 pub struct LayerSurface {
@@ -110,18 +180,36 @@ pub struct LayerSurface {
 #[derive(Debug, Default)]
 pub struct Seat {
     pub keyboard: Option<Keyboard>,
+    pub touch: Option<Touch>,
 }
 
 #[derive(Debug)]
 pub struct Surface {
     pub keyboard_events_received: Vec<KeyboardEvent>,
     pub keyboard_events_looked_at: usize,
+    pub touch_events_received: Vec<TouchEvent>,
+    pub touch_events_looked_at: usize,
 }
 
 #[derive(Debug)]
 pub struct Keyboard {
     pub proxy: WlKeyboard,
     pub surface: Option<WlSurface>,
+}
+
+#[derive(Debug)]
+pub struct Touch {
+    pub proxy: WlTouch,
+    pub surface: Option<WlSurface>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TouchEvent {
+    Down { id: i32, position: (f64, f64) },
+    Motion { id: i32, position: (f64, f64) },
+    Up { id: i32 },
+    Cancel,
+    Frame,
 }
 
 #[derive(Debug)]
@@ -289,16 +377,33 @@ impl Client {
             surfaces: HashMap::new(),
             seats: HashMap::new(),
             compositor: None,
+            subcompositor: None,
+            idle_inhibit_manager: None,
             xdg_wm_base: None,
             layer_shell: None,
             virtual_pointer_manager: None,
             virtual_pointer: None,
+            foreign_toplevel_manager: None,
+            foreign_toplevels: Vec::new(),
+            seat: None,
+            session_lock_manager: None,
+            popups: Vec::new(),
             spbm: None,
             viewporter: None,
+            color_manager: None,
             ksim: None,
             hotkey_manager: None,
             hotkey_events: Vec::new(),
             hotkey_events_looked_at: 0,
+            text_input_manager: None,
+            input_method_manager: None,
+            surface_feedbacks: Vec::new(),
+            preferred_changed: Vec::new(),
+            ready_identities: Vec::new(),
+            info_tf: None,
+            info_primaries: None,
+            info_luminances: None,
+            info_target_luminance: None,
             windows: Vec::new(),
             layers: Vec::new(),
         };
@@ -330,12 +435,198 @@ impl Client {
         data
     }
 
+    pub fn create_input_method(&mut self) -> ZwpInputMethodV2 {
+        let manager = self
+            .state
+            .input_method_manager
+            .clone()
+            .expect("input method manager not bound");
+        let seat = self.state.seat.clone().expect("seat not bound");
+        manager.get_input_method(&seat, &self.qh, ())
+    }
+
+    pub fn create_text_input(&mut self) -> ZwpTextInputV3 {
+        let manager = self
+            .state
+            .text_input_manager
+            .clone()
+            .expect("text input manager not bound");
+        let seat = self.state.seat.clone().expect("seat not bound");
+        manager.get_text_input(&seat, &self.qh, ())
+    }
+
     pub fn create_window(&mut self) -> &mut Window {
         self.state.create_window()
     }
 
     pub fn window(&mut self, surface: &WlSurface) -> &mut Window {
         self.state.window(surface)
+    }
+
+    /// Drives the color-management requests `wayland-info` sends: bind an output's image
+    /// description and query its information.
+    pub fn probe_output_color_management(&mut self) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+        let output = self.state.outputs.keys().next().expect("no output").clone();
+
+        let output_cm = manager.get_output(&output, &self.qh, ());
+        let image = output_cm.get_image_description(&self.qh, ());
+        let _info = image.get_information(&self.qh, ());
+        self.connection.flush().unwrap();
+    }
+
+    /// Creates a subsurface of `parent` with a buffer attached and committed, like winewayland does
+    /// for Vulkan swapchain presentation. Returns the subsurface's wl_surface.
+    pub fn create_committed_subsurface(&mut self, parent: &WlSurface) -> WlSurface {
+        self.create_positioned_subsurface(parent, 0, 0)
+    }
+
+    /// Creates a committed subsurface of `parent` at a parent-surface-relative position.
+    pub fn create_positioned_subsurface(
+        &mut self,
+        parent: &WlSurface,
+        x: i32,
+        y: i32,
+    ) -> WlSurface {
+        let compositor = self.state.compositor.as_ref().unwrap();
+        let subcompositor = self
+            .state
+            .subcompositor
+            .as_ref()
+            .expect("no wl_subcompositor");
+        let spbm = self.state.spbm.as_ref().unwrap();
+
+        let surface = compositor.create_surface(&self.qh, ());
+        let subsurface = subcompositor.get_subsurface(&surface, parent, &self.qh, ());
+        subsurface.set_position(x, y);
+        let buffer = spbm.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &self.qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        parent.commit();
+        self.connection.flush().unwrap();
+        surface
+    }
+
+    /// Drives the color-management requests an HDR-aware client (SDL3) sends at startup: create a
+    /// surface feedback object and query the preferred image description and its information. The
+    /// feedback object is kept alive so later preferred_changed events arrive.
+    pub fn probe_surface_preferred(&mut self, surface: &WlSurface) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+        let feedback = manager.get_surface_feedback(surface, &self.qh, ());
+        let image = feedback.get_preferred(&self.qh, ());
+        let _info = image.get_information(&self.qh, ());
+        self.state.surface_feedbacks.push(feedback);
+        self.connection.flush().unwrap();
+    }
+
+    /// Re-queries the preferred description (without creating a new feedback object) and its info.
+    pub fn requery_preferred(&mut self) {
+        let feedback = self
+            .state
+            .surface_feedbacks
+            .last()
+            .expect("no feedback object");
+        let image = feedback.get_preferred(&self.qh, ());
+        let _info = image.get_information(&self.qh, ());
+        self.connection.flush().unwrap();
+    }
+
+    /// Drives the color-management requests an HDR client (mpv gpu-next) sends: build a parametric
+    /// image description and attach it to a surface.
+    pub fn create_and_attach_hdr_description(
+        &mut self,
+        surface: &WlSurface,
+        tf: TransferFunction,
+        primaries: Primaries,
+        intent: RenderIntent,
+    ) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+
+        let creator = manager.create_parametric_creator(&self.qh, ());
+        creator.set_tf_named(tf);
+        creator.set_primaries_named(primaries);
+        // min L = 0.005 cd/m² (×10000), max L = 1000 cd/m².
+        creator.set_mastering_luminance(50, 1000);
+        creator.set_max_cll(1000);
+        creator.set_max_fall(400);
+        let image = creator.create(&self.qh, ());
+
+        let cm_surface = manager.get_surface(surface, &self.qh, ());
+        cm_surface.set_image_description(&image, intent);
+        self.connection.flush().unwrap();
+    }
+
+    /// Like [`create_and_attach_hdr_description`](Self::create_and_attach_hdr_description), but
+    /// additionally sets BT.2020 mastering display primaries — a target color volume that
+    /// requires the `extended_target_volume` feature whenever it exceeds the container
+    /// primaries.
+    pub fn create_and_attach_hdr_description_with_target_volume(
+        &mut self,
+        surface: &WlSurface,
+        tf: TransferFunction,
+        primaries: Primaries,
+        intent: RenderIntent,
+    ) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+
+        let creator = manager.create_parametric_creator(&self.qh, ());
+        creator.set_tf_named(tf);
+        creator.set_primaries_named(primaries);
+        // BT.2020 primaries and D65 white point, in protocol wire units (xy * 1e6).
+        creator.set_mastering_display_primaries(
+            708_000, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000,
+        );
+        creator.set_mastering_luminance(50, 1000);
+        let image = creator.create(&self.qh, ());
+
+        let cm_surface = manager.get_surface(surface, &self.qh, ());
+        cm_surface.set_image_description(&image, intent);
+        self.connection.flush().unwrap();
+    }
+
+    /// Builds a parametric image description using raw chromaticity coordinates
+    /// (`set_primaries`) instead of a named set, and attaches it to a surface.
+    pub fn create_and_attach_custom_primaries_description(
+        &mut self,
+        surface: &WlSurface,
+        tf: TransferFunction,
+        primaries: [(i32, i32); 4],
+        intent: RenderIntent,
+    ) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+
+        let creator = manager.create_parametric_creator(&self.qh, ());
+        creator.set_tf_named(tf);
+        let [r, g, b, w] = primaries;
+        creator.set_primaries(r.0, r.1, g.0, g.1, b.0, b.1, w.0, w.1);
+        let image = creator.create(&self.qh, ());
+
+        let cm_surface = manager.get_surface(surface, &self.qh, ());
+        cm_surface.set_image_description(&image, intent);
+        self.connection.flush().unwrap();
+    }
+
+    /// Drives the requests a Windows-scRGB client (winewayland in scRGB mode) sends: create the
+    /// pre-defined scRGB image description and attach it to a surface.
+    pub fn create_and_attach_scrgb_description(&mut self, surface: &WlSurface) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+
+        let image = manager.create_windows_scrgb(&self.qh, ());
+        let cm_surface = manager.get_surface(surface, &self.qh, ());
+        cm_surface.set_image_description(&image, RenderIntent::Perceptual);
+        self.connection.flush().unwrap();
+    }
+
+    /// Drives the requests winewayland sends for HDR10 (VK_COLOR_SPACE_HDR10_ST2084_EXT)
+    /// swapchains: create the pre-defined Windows-BT.2100 image description (v3) and attach it
+    /// to a surface.
+    pub fn create_and_attach_bt2100_description(&mut self, surface: &WlSurface) {
+        let manager = self.state.color_manager.clone().expect("manager not bound");
+
+        let image = manager.create_windows_bt2100(&self.qh, ());
+        let cm_surface = manager.get_surface(surface, &self.qh, ());
+        cm_surface.set_image_description(&image, RenderIntent::Perceptual);
+        self.connection.flush().unwrap();
     }
 
     pub fn create_layer(
@@ -371,6 +662,8 @@ impl State {
             Surface {
                 keyboard_events_received: Vec::new(),
                 keyboard_events_looked_at: 0,
+                touch_events_received: Vec::new(),
+                touch_events_looked_at: 0,
             },
         );
         surface
@@ -397,6 +690,7 @@ impl State {
             pending_configure: Configure::default(),
             configures_received: Vec::new(),
             close_requested: false,
+            wm_capabilities: Vec::new(),
 
             configures_looked_at: 0,
         };
@@ -716,30 +1010,49 @@ impl Dispatch<WlRegistry, ()> for State {
                 if interface == WlCompositor::interface().name {
                     let version = min(version, WlCompositor::interface().version);
                     state.compositor = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpIdleInhibitManagerV1::interface().name {
+                    state.idle_inhibit_manager = Some(registry.bind(name, 1, qh, ()));
                 } else if interface == XdgWmBase::interface().name {
                     let version = min(version, XdgWmBase::interface().version);
                     state.xdg_wm_base = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ZwlrLayerShellV1::interface().name {
                     let version = min(version, ZwlrLayerShellV1::interface().version);
                     state.layer_shell = Some(registry.bind(name, version, qh, ()));
-                } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
-                    let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
-                    state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpSinglePixelBufferManagerV1::interface().name {
                     let version = min(version, WpSinglePixelBufferManagerV1::interface().version);
                     state.spbm = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpViewporter::interface().name {
                     let version = min(version, WpViewporter::interface().version);
                     state.viewporter = Some(registry.bind(name, version, qh, ()));
+                } else if interface == WlSubcompositor::interface().name {
+                    let version = min(version, WlSubcompositor::interface().version);
+                    state.subcompositor = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwlrForeignToplevelManagerV1::interface().name {
+                    state.foreign_toplevel_manager =
+                        Some(registry.bind(name, min(version, 3), qh, ()));
+                } else if interface == ExtSessionLockManagerV1::interface().name {
+                    state.session_lock_manager = Some(registry.bind(name, 1, qh, ()));
+                } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
+                    let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
+                    state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == WpColorManagerV1::interface().name {
+                    let version = min(version, WpColorManagerV1::interface().version);
+                    state.color_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WlOutput::interface().name {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
                     state.outputs.insert(output, String::new());
                 } else if interface == WlSeat::interface().name {
                     let version = min(version, WlSeat::interface().version);
-                    state
-                        .seats
-                        .insert(registry.bind(name, version, qh, ()), Seat::default());
+                    let seat: WlSeat = registry.bind(name, version, qh, ());
+                    state.seat = Some(seat.clone());
+                    state.seats.insert(seat, Seat::default());
+                } else if interface == ZwpInputMethodManagerV2::interface().name {
+                    let version = min(version, ZwpInputMethodManagerV2::interface().version);
+                    state.input_method_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpTextInputManagerV3::interface().name {
+                    let version = min(version, ZwpTextInputManagerV3::interface().version);
+                    state.text_input_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == ZwpKeyboardShortcutsInhibitManagerV1::interface().name {
                     let version = min(
                         version,
@@ -812,6 +1125,20 @@ impl Dispatch<WlSeat, ()> for State {
                 } else {
                     if let Some(keyboard) = data.keyboard.take() {
                         keyboard.proxy.release();
+                    }
+                }
+
+                if capabilities.contains(wl_seat::Capability::Touch) {
+                    if data.touch.is_none() {
+                        let touch = Touch {
+                            proxy: seat.get_touch(qh, seat.clone()),
+                            surface: None,
+                        };
+                        data.touch = Some(touch);
+                    }
+                } else {
+                    if let Some(touch) = data.touch.take() {
+                        touch.proxy.release();
                     }
                 }
             }
@@ -892,11 +1219,95 @@ impl Dispatch<WlKeyboard, WlSeat> for State {
     }
 }
 
+impl Dispatch<WlTouch, WlSeat> for State {
+    fn event(
+        state: &mut Self,
+        _touch: &WlTouch,
+        event: <WlTouch as wayland_client::Proxy>::Event,
+        seat: &WlSeat,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let seat = state.seats.get_mut(seat).unwrap();
+        let touch = seat.touch.as_mut().unwrap();
+
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                touch.surface = Some(surface.clone());
+                let event = TouchEvent::Down {
+                    id,
+                    position: (x, y),
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(event);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let surface = touch.surface.clone().unwrap();
+                let event = TouchEvent::Motion {
+                    id,
+                    position: (x, y),
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(event);
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let surface = touch.surface.clone().unwrap();
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Up { id });
+            }
+            wl_touch::Event::Cancel => {
+                // wl_touch.cancel applies to every active point and ends the
+                // sequence for this client, so it does not name a surface.
+                let surface = touch.surface.take().unwrap();
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Cancel);
+            }
+            wl_touch::Event::Frame => {
+                let Some(surface) = touch.surface.clone() else {
+                    return;
+                };
+                let surface = state.surfaces.get_mut(&surface).unwrap();
+                surface.touch_events_received.push(TouchEvent::Frame);
+            }
+            wl_touch::Event::Shape { .. } | wl_touch::Event::Orientation { .. } => (),
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Dispatch<WlCompositor, ()> for State {
     fn event(
         _state: &mut Self,
         _proxy: &WlCompositor,
         _event: <WlCompositor as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<WlSubcompositor, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubcompositor,
+        _event: <WlSubcompositor as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<WlSubsurface, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubsurface,
+        _event: wl_subsurface::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
@@ -936,6 +1347,11 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
     }
 }
 
+wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(State: ZwpIdleInhibitManagerV1);
+wayland_client::delegate_noop!(State: ZwpIdleInhibitorV1);
+wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
+wayland_client::delegate_noop!(State: XdgPositioner);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
 
@@ -969,6 +1385,14 @@ impl Dispatch<XdgSurface, ()> for State {
     ) {
         match event {
             xdg_surface::Event::Configure { serial } => {
+                if state
+                    .popups
+                    .iter()
+                    .any(|popup| popup.xdg_surface == *xdg_surface)
+                {
+                    xdg_surface.ack_configure(serial);
+                    return;
+                }
                 let window = state
                     .windows
                     .iter_mut()
@@ -1019,7 +1443,13 @@ impl Dispatch<XdgToplevel, ()> for State {
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 window.pending_configure.bounds = Some((width, height));
             }
-            xdg_toplevel::Event::WmCapabilities { .. } => (),
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                window.wm_capabilities = capabilities
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                    .filter_map(|value| xdg_toplevel::WmCapabilities::try_from(value).ok())
+                    .collect();
+            }
             _ => unreachable!(),
         }
     }
@@ -1112,6 +1542,189 @@ impl Dispatch<WpViewport, ()> for State {
     }
 }
 
+impl Dispatch<ZwpInputMethodManagerV2, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpInputMethodManagerV2,
+        _event: <ZwpInputMethodManagerV2 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpInputMethodV2, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpInputMethodV2,
+        _event: <ZwpInputMethodV2 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: <ZwpTextInputManagerV3 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        _event: <ZwpTextInputV3 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpColorManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpColorManagerV1,
+        _event: <WpColorManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // supported_intent / supported_feature / supported_tf_named / supported_primaries_named /
+        // done — all ignored; binding alone exercises the server's bind handler.
+    }
+}
+
+impl Dispatch<WpColorManagementOutputV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpColorManagementOutputV1,
+        _event: wp_color_management_output_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpImageDescriptionV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpImageDescriptionV1,
+        event: wp_image_description_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            // v1 event; sent to clients binding wp_color_manager_v1 version 1.
+            wp_image_description_v1::Event::Ready { identity } => {
+                state.ready_identities.push(identity);
+            }
+            // v2+ replacement with a 64-bit identity.
+            wp_image_description_v1::Event::Ready2 {
+                identity_hi,
+                identity_lo,
+            } => {
+                assert_eq!(identity_hi, 0, "niri's identities fit in 32 bits");
+                state.ready_identities.push(identity_lo);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpColorManagementSurfaceFeedbackV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpColorManagementSurfaceFeedbackV1,
+        event: wp_color_management_surface_feedback_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_color_management_surface_feedback_v1::Event::PreferredChanged { identity } => {
+                state.preferred_changed.push(identity);
+            }
+            wp_color_management_surface_feedback_v1::Event::PreferredChanged2 {
+                identity_hi,
+                identity_lo,
+            } => {
+                assert_eq!(identity_hi, 0, "niri's identities fit in 32 bits");
+                state.preferred_changed.push(identity_lo);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpImageDescriptionInfoV1,
+        event: wp_image_description_info_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_image_description_info_v1::Event::TfNamed { tf } => {
+                state.info_tf = tf.into_result().ok();
+            }
+            wp_image_description_info_v1::Event::PrimariesNamed { primaries } => {
+                state.info_primaries = primaries.into_result().ok();
+            }
+            wp_image_description_info_v1::Event::Luminances {
+                min_lum,
+                max_lum,
+                reference_lum,
+            } => {
+                state.info_luminances = Some((min_lum, max_lum, reference_lum));
+            }
+            wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
+                state.info_target_luminance = Some((min_lum, max_lum));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionCreatorParamsV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpImageDescriptionCreatorParamsV1,
+        _event: <WpImageDescriptionCreatorParamsV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // No events.
+    }
+}
+
+impl Dispatch<WpColorManagementSurfaceV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpColorManagementSurfaceV1,
+        _event: <WpColorManagementSurfaceV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        // No events.
+    }
+}
+
 impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
     fn event(
         _state: &mut Self,
@@ -1172,5 +1785,115 @@ impl Dispatch<XxHotkeyV1, ()> for State {
             xx_hotkey_v1::Event::Released { .. } => HotkeyEvent::Released,
         };
         state.hotkey_events.push(event);
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            state.foreign_toplevels.push(ForeignToplevel {
+                handle: toplevel,
+                title: String::new(),
+                app_id: String::new(),
+                states: Vec::new(),
+                closed: false,
+            });
+        }
+    }
+
+    wayland_client::event_created_child!(State, ZwlrForeignToplevelManagerV1, [
+        0 => (ZwlrForeignToplevelHandleV1, ())
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let window = state
+            .foreign_toplevels
+            .iter_mut()
+            .find(|w| w.handle == *proxy)
+            .unwrap();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => window.title = title,
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => window.app_id = app_id,
+            zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
+                window.states = state
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                    .filter_map(|value| {
+                        zwlr_foreign_toplevel_handle_v1::State::try_from(value).ok()
+                    })
+                    .collect();
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => window.closed = true,
+            _ => (),
+        }
+    }
+}
+
+impl Client {
+    pub fn create_popup(&mut self, parent: &WlSurface) -> &mut Popup {
+        let parent = self.window(parent).xdg_surface.clone();
+        let state = &mut self.state;
+        let surface = state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&state.qh, ());
+        let wm_base = state.xdg_wm_base.as_ref().unwrap();
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &state.qh, ());
+        let positioner = wm_base.create_positioner(&state.qh, ());
+        positioner.set_size(10, 10);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        let popup = xdg_surface.get_popup(Some(&parent), &positioner, &state.qh, ());
+        positioner.destroy();
+        state.popups.push(Popup {
+            surface,
+            xdg_surface,
+            popup,
+            done: false,
+        });
+        state.popups.last_mut().unwrap()
+    }
+
+    pub fn create_grabbed_popup(&mut self, parent: &WlSurface, serial: u32) -> &mut Popup {
+        let seat = self.state.seat.clone().expect("seat not bound");
+        let popup = self.create_popup(parent);
+        popup.popup.grab(&seat, serial);
+        popup
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            state
+                .popups
+                .iter_mut()
+                .find(|popup| popup.popup == *proxy)
+                .unwrap()
+                .done = true;
+        }
     }
 }

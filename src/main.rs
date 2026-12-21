@@ -23,7 +23,7 @@ use niri::ipc::client::handle_msg;
 use niri::niri::State;
 use niri::utils::spawning::{
     run_spawnserver, set_cloexec, store_and_increase_nofile_rlimit, CHILD_DISPLAY, CHILD_ENV,
-    REMOVE_ENV_RUST_BACKTRACE, REMOVE_ENV_RUST_LIB_BACKTRACE,
+    ENABLE_SPAWNSERVER, REMOVE_ENV_RUST_BACKTRACE, REMOVE_ENV_RUST_LIB_BACKTRACE,
 };
 use niri::utils::{cause_panic, version, watcher, xwayland, IS_SYSTEMD_SERVICE};
 use niri_config::{Config, ConfigPath};
@@ -52,6 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return run_spawnserver().map_err(Into::into);
     }
+
+    // Only the real binary may re-exec itself as the spawnserver; library/test entry points
+    // must not (libtest would treat the spawnserver arguments as test filters).
+    ENABLE_SPAWNSERVER.store(true, Ordering::Relaxed);
 
     // Set backtrace defaults if not set.
     if env::var_os("RUST_BACKTRACE").is_none() {

@@ -1086,7 +1086,7 @@ fn unmaximize_to_same_size_floating() {
     // The maximize configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Maximized]"
+        @"size: 1888 × 1048, bounds: 1888 × 1048, states: [Activated, Maximized]"
     );
 
     // Unmaximize into floating.
@@ -1168,7 +1168,7 @@ fn unmaximize_to_same_size_windowed_fullscreen_floating() {
     // The maximize configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Maximized]"
+        @"size: 1888 × 1048, bounds: 1888 × 1048, states: [Activated, Maximized]"
     );
 
     // Enable windowed-fullscreen.
@@ -1178,7 +1178,7 @@ fn unmaximize_to_same_size_windowed_fullscreen_floating() {
     // The windowed-fullscreen configure.
     assert_snapshot!(
         f.client(id).window(&surface).format_recent_configures(),
-        @"size: 1920 × 1080, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
+        @"size: 1888 × 1048, bounds: 1888 × 1048, states: [Activated, Fullscreen]"
     );
 
     // Go back to windowed-fullscreen floating.

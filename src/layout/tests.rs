@@ -17,6 +17,7 @@ use super::*;
 
 mod animations;
 mod fullscreen;
+mod minimized;
 
 impl<W: LayoutElement> Default for Layout<W> {
     fn default() -> Self {
@@ -43,6 +44,7 @@ struct TestWindowInner {
     animate_next_configure: Cell<bool>,
     animation_snapshot: RefCell<Option<LayoutElementRenderSnapshot>>,
     rules: ResolvedWindowRules,
+    in_input_region: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ struct TestWindowParams {
     #[proptest(strategy = "arbitrary_parent_id()")]
     parent_id: Option<usize>,
     is_floating: bool,
+    /// Whether the test window reports points inside it as client input.
+    in_input_region: bool,
     #[proptest(strategy = "arbitrary_bbox()")]
     bbox: Rectangle<i32, Logical>,
     #[proptest(strategy = "arbitrary_min_max_size()")]
@@ -69,6 +73,7 @@ impl TestWindowParams {
             id,
             parent_id: None,
             is_floating: false,
+            in_input_region: false,
             bbox: Rectangle::from_size(Size::from((100, 200))),
             min_max_size: Default::default(),
             rules: None,
@@ -95,6 +100,7 @@ impl TestWindow {
             animate_next_configure: Cell::new(false),
             animation_snapshot: RefCell::new(None),
             rules: params.rules.unwrap_or_default(),
+            in_input_region: params.in_input_region,
         }))
     }
 
@@ -166,8 +172,11 @@ impl LayoutElement for TestWindow {
         (0, 0).into()
     }
 
-    fn is_in_input_region(&self, _point: Point<f64, Logical>) -> bool {
-        false
+    fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool {
+        self.0.in_input_region
+            && Rectangle::from_size(self.0.bbox.get().size)
+                .to_f64()
+                .contains(point)
     }
 
     fn request_size(
@@ -463,6 +472,14 @@ enum Op {
         ws_name: usize,
     },
     CloseWindow(#[proptest(strategy = "1..=5usize")] usize),
+    MinimizeWindow(#[proptest(strategy = "prop::option::of(1..=5usize)")] Option<usize>),
+    RestoreWindow {
+        #[proptest(strategy = "prop::option::of(1..=5usize)")]
+        id: Option<usize>,
+        #[proptest(strategy = "prop::option::of(1..=5usize)")]
+        output: Option<usize>,
+        activate: bool,
+    },
     FullscreenWindow(#[proptest(strategy = "1..=5usize")] usize),
     SetFullscreenWindow {
         #[proptest(strategy = "1..=5usize")]
@@ -955,7 +972,7 @@ impl Op {
                 layout.unset_workspace_name(ws_ref);
             }
             Op::AddWindow { mut params } => {
-                if layout.has_window(&params.id) {
+                if layout.has_managed_window(&params.id) {
                     return;
                 }
                 if let Some(parent_id) = params.parent_id {
@@ -984,6 +1001,9 @@ impl Op {
                 mut params,
                 next_to_id,
             } => {
+                if layout.has_managed_window(&params.id) {
+                    return;
+                }
                 let mut found_next_to = false;
 
                 if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
@@ -1059,6 +1079,9 @@ impl Op {
                 mut params,
                 ws_name,
             } => {
+                if layout.has_managed_window(&params.id) {
+                    return;
+                }
                 let ws_name = format!("ws{ws_name}");
                 let mut ws_id = None;
 
@@ -1136,6 +1159,36 @@ impl Op {
             }
             Op::CloseWindow(id) => {
                 layout.remove_window(&id, Transaction::new());
+            }
+            Op::MinimizeWindow(id) => {
+                let id = id.or_else(|| layout.focus().map(|window| *window.id()));
+                if let Some(id) = id {
+                    layout.minimize_window(&id);
+                }
+            }
+            Op::RestoreWindow {
+                id,
+                output,
+                activate,
+            } => {
+                let output = if let Some(id) = output {
+                    let Some(output) = layout
+                        .outputs()
+                        .find(|output| output.name() == format!("output{id}"))
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    Some(output)
+                } else {
+                    None
+                };
+                let activate = if activate {
+                    ActivateWindow::Yes
+                } else {
+                    ActivateWindow::No
+                };
+                layout.restore_window(id.as_ref(), output.as_ref(), activate);
             }
             Op::FullscreenWindow(id) => {
                 if !layout.has_window(&id) {
@@ -1533,53 +1586,11 @@ impl Op {
                 }
             }
             Op::Communicate(id) => {
-                let mut update = false;
-
-                if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
-                    if move_.tile.window().0.id == id {
-                        if move_.tile.window().communicate() {
-                            update = true;
-                        }
-
-                        if update {
-                            // FIXME: serial.
-                            layout.update_window(&id, None);
-                        }
-                        return;
-                    }
-                }
-
-                match &mut layout.monitor_set {
-                    MonitorSet::Normal { monitors, .. } => {
-                        'outer: for mon in monitors {
-                            for ws in &mut mon.workspaces {
-                                for win in ws.windows() {
-                                    if win.0.id == id {
-                                        if win.communicate() {
-                                            update = true;
-                                        }
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    MonitorSet::NoOutputs { workspaces, .. } => {
-                        'outer: for ws in workspaces {
-                            for win in ws.windows() {
-                                if win.0.id == id {
-                                    if win.communicate() {
-                                        update = true;
-                                    }
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if update {
-                    // FIXME: serial.
+                let window = layout
+                    .managed_windows()
+                    .find(|(_, window)| *window.id() == id)
+                    .map(|(_, window)| window.clone());
+                if window.is_some_and(|window| window.communicate()) {
                     layout.update_window(&id, None);
                 }
             }
@@ -1929,6 +1940,18 @@ fn operations_dont_panic() {
         Op::CloseWindow(0),
         Op::CloseWindow(1),
         Op::CloseWindow(2),
+        Op::MinimizeWindow(None),
+        Op::MinimizeWindow(Some(1)),
+        Op::RestoreWindow {
+            id: None,
+            output: None,
+            activate: true,
+        },
+        Op::RestoreWindow {
+            id: Some(1),
+            output: Some(2),
+            activate: false,
+        },
         Op::FullscreenWindow(1),
         Op::FullscreenWindow(2),
         Op::FullscreenWindow(3),
@@ -2117,6 +2140,18 @@ fn operations_from_starting_state_dont_panic() {
         Op::CloseWindow(0),
         Op::CloseWindow(1),
         Op::CloseWindow(2),
+        Op::MinimizeWindow(None),
+        Op::MinimizeWindow(Some(1)),
+        Op::RestoreWindow {
+            id: None,
+            output: None,
+            activate: true,
+        },
+        Op::RestoreWindow {
+            id: Some(1),
+            output: Some(2),
+            activate: false,
+        },
         Op::FullscreenWindow(1),
         Op::FullscreenWindow(2),
         Op::FullscreenWindow(3),
@@ -4738,7 +4773,7 @@ fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: 
     }
 
     'outer: loop {
-        for (_, win) in layout.windows() {
+        for (_, win) in layout.managed_windows() {
             if win.0.id == parent_id {
                 match win.0.parent_id.get() {
                     Some(new_parent_id) => {
@@ -4902,6 +4937,406 @@ prop_compose! {
             ..Default::default()
         }
     }
+}
+
+fn ssd_window(id: usize) -> TestWindowParams {
+    let mut params = TestWindowParams::new(id);
+    params.rules = Some(ResolvedWindowRules {
+        ssd_titlebar: Some(true),
+        ..Default::default()
+    });
+    params
+}
+
+#[test]
+fn ssd_titlebar_takes_top_of_tile_and_returns_it_fullscreen() {
+    use crate::layout::ssd_titlebar::SsdHit;
+    use crate::layout::HitType;
+
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: ssd_window(1),
+        },
+    ]);
+
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    let bar = tile.ssd_bar_height();
+    assert_eq!(bar, 32.);
+    assert_eq!(tile.window_size().h + bar, tile.tile_size().h);
+
+    // The bottom arrow of the tile still belongs to the client.
+    let size = tile.tile_size();
+    assert_eq!(
+        tile.ssd_hit(smithay::utils::Point::from((10., 10.))),
+        Some(SsdHit::Title)
+    );
+    assert!(tile
+        .ssd_hit(smithay::utils::Point::from((10., size.h - 5.)))
+        .is_none());
+    assert!(matches!(
+        tile.hit(smithay::utils::Point::from((10., 10.))),
+        Some(HitType::Ssd { .. })
+    ));
+    // Below the bar the tile is no longer the titlebar: the hit belongs to the client.
+    assert!(!matches!(
+        tile.hit(smithay::utils::Point::from((10., size.h - 5.))),
+        Some(HitType::Ssd { .. })
+    ));
+
+    // Converting a tile height back to a client height subtracts exactly the bar.
+    assert_eq!(
+        tile.window_height_for_tile_height(tile.tile_size().h),
+        tile.window_size().h
+    );
+
+    // Fullscreen gives the whole height back.
+    check_ops_on_layout(&mut layout, [Op::FullscreenWindow(1), Op::Communicate(1)]);
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    assert_eq!(tile.ssd_bar_height(), 0.);
+}
+
+#[test]
+fn placeholder_launch_hides_window_until_finished() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+
+    layout.start_placeholder_launch_for_window(&1, None);
+    {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        let tile = ws.tiles().next().unwrap();
+        assert!(tile.is_placeholder_hidden());
+        assert!(tile.are_transitions_ongoing());
+    }
+
+    assert!(layout.finish_launch_placeholder(Some(&1)));
+    let ws = layout.workspaces_mut().next().unwrap();
+    let tile = ws.tiles_mut().next().unwrap();
+    assert!(!tile.is_placeholder_hidden());
+    assert!(!tile.finish_placeholder_launch());
+}
+
+#[test]
+fn placeholder_launch_timeout_reveals_window() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+
+    {
+        let ws = layout.workspaces_mut().next().unwrap();
+        let tile = ws.tiles_mut().next().unwrap();
+        tile.start_placeholder_launch_with_timeout(None, Duration::from_millis(5));
+        assert!(tile.is_placeholder_hidden());
+
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!tile.is_placeholder_hidden());
+        tile.advance_animations();
+        // The expired state was cleared, so finish is a no-op.
+        assert!(!tile.finish_placeholder_launch());
+    }
+}
+
+#[test]
+fn ssd_floating_hit_origin_matches_client_surface() {
+    use crate::layout::HitType;
+
+    let mut params = ssd_window(1);
+    params.in_input_region = true;
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow { params },
+        Op::ToggleWindowFloating { id: None },
+    ]);
+
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let (tile, tile_pos, _) = ws
+        .tiles_with_render_positions()
+        .find(|(tile, _, _)| *tile.window().id() == 1)
+        .unwrap();
+
+    let bar = tile.ssd_bar_height();
+    assert!(bar > 0., "expected an SSD titlebar");
+    let loc = tile.window_loc();
+    assert!(loc.y >= bar, "titlebar offset missing from window_loc");
+
+    // A touch inside the client area, below the SSD titlebar.
+    let point = tile_pos + loc + Point::from((10., 10.));
+    let (_, hit) = ws.window_under(point).unwrap();
+    let HitType::Input { win_pos } = hit else {
+        panic!("expected a client input hit, got {hit:?}");
+    };
+
+    // This is exactly the origin `ContentsUnder` passes to wl_touch: the client surface
+    // position, not the touch point and not the tile origin.
+    assert_eq!(win_pos, tile_pos + tile.buf_loc());
+}
+
+#[test]
+fn ipc_zone_actions_reorder_columns() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::FocusWindow(3),
+        Op::MoveColumnToFirst { focus: true },
+    ]);
+
+    let order = |layout: &Layout<TestWindow>| -> Vec<usize> {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.scrolling()
+            .tiles()
+            .map(|tile| *tile.window().id())
+            .collect()
+    };
+    assert_eq!(order(&layout), [3, 1, 2]);
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::MoveColumnToIndex {
+            index: 3,
+            focus: true,
+        }],
+    );
+    assert_eq!(order(&layout), [1, 2, 3]);
+}
+
+#[test]
+fn ipc_zone_actions_consume_into_column() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::FocusWindow(1),
+        Op::ConsumeWindowIntoColumn,
+    ]);
+
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    assert_eq!(ws.scrolling().columns().count(), 1);
+    let order: Vec<usize> = ws
+        .scrolling()
+        .tiles()
+        .map(|tile| *tile.window().id())
+        .collect();
+    assert_eq!(order, [1, 2]);
+}
+
+#[test]
+fn ipc_zone_actions_move_floating_absolute_and_back_to_tiling() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams {
+                is_floating: true,
+                ..TestWindowParams::new(1)
+            },
+        },
+        Op::MoveFloatingWindow {
+            id: Some(1),
+            x: PositionChange::SetFixed(300.),
+            y: PositionChange::SetFixed(200.),
+            animate: false,
+        },
+    ]);
+
+    {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        let (_, pos, _) = ws
+            .tiles_with_render_positions()
+            .find(|(tile, _, _)| *tile.window().id() == 1)
+            .unwrap();
+        assert!((pos.x - 300.).abs() < 1., "x={}", pos.x);
+        assert!((pos.y - 200.).abs() < 1., "y={}", pos.y);
+        assert!(ws.is_floating(&1));
+    }
+
+    // `move-window-to-tiling` maps to set_window_floating(false).
+    check_ops_on_layout(
+        &mut layout,
+        [Op::SetWindowFloating {
+            id: Some(1),
+            floating: false,
+        }],
+    );
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    assert!(!ws.is_floating(&1));
+    assert_eq!(ws.scrolling().tiles().count(), 1);
+}
+
+#[test]
+fn ssd_titlebar_absent_without_rule() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let tile = ws.tiles().next().unwrap();
+    assert_eq!(tile.ssd_bar_height(), 0.);
+    assert_eq!(tile.ssd_hit(smithay::utils::Point::from((10., 10.))), None);
+}
+
+fn tile_xs_by_id(layout: &Layout<TestWindow>) -> Vec<(usize, f64)> {
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    let mut xs: Vec<_> = ws
+        .tiles_with_render_positions()
+        .map(|(tile, pos, _)| (*tile.window().id(), pos.x))
+        .collect();
+    xs.sort_by_key(|(id, _)| *id);
+    xs
+}
+
+#[track_caller]
+fn assert_tile_xs(layout: &Layout<TestWindow>, expected: [f64; 3]) {
+    let xs = tile_xs_by_id(layout);
+    assert_eq!(xs.len(), expected.len());
+    for ((id, x), expected) in xs.into_iter().zip(expected) {
+        assert!(
+            (x - expected).abs() < 0.01,
+            "window {id} x={x}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn scroll_column_steps_view_without_changing_focus() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::CompleteAnimations,
+        // Widths 300, 500 and 200 with gaps 16: x = 0, 316, 832; snaps -16, 300, 816.
+        Op::FocusColumnFirst,
+        Op::SetColumnWidth(SizeChange::SetFixed(300)),
+        Op::Communicate(1),
+        Op::FocusColumnRight,
+        Op::SetColumnWidth(SizeChange::SetFixed(500)),
+        Op::Communicate(2),
+        Op::FocusColumnRight,
+        Op::SetColumnWidth(SizeChange::SetFixed(200)),
+        Op::Communicate(3),
+        Op::FocusColumnFirst,
+        Op::CompleteAnimations,
+    ]);
+
+    let assert_focus_untouched = |layout: &Layout<TestWindow>| {
+        assert_eq!(*layout.focus().unwrap().id(), 1);
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        assert_eq!(ws.scrolling().active_column_idx(), 0);
+    };
+
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Scroll right to column 2, which was already visible, then to column 3.
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-300., 16., 532.]);
+
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Right end clamps.
+    assert!(!layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // A plain commit of the still-focused column, now off-screen, must not pull the view back.
+    layout.update_window(&1, None);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Scroll back left one column at a time, then clamp at the left end.
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-300., 16., 532.]);
+
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    assert!(!layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Reversing during an animation returns to the original column.
+    assert!(layout.scroll_column_right());
+    assert!(layout.scroll_column_left());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [16., 332., 848.]);
+
+    // Rapid repeats while the animation is still running advance once per action.
+    assert!(layout.scroll_column_right());
+    assert!(layout.scroll_column_right());
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_focus_untouched(&layout);
+    assert_tile_xs(&layout, [-816., -500., 16.]);
+
+    // Normal focus actions still operate from a scrolled view.
+    check_ops_on_layout(&mut layout, [Op::FocusColumnRight]);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_eq!(*layout.focus().unwrap().id(), 2);
+}
+
+#[test]
+fn scroll_column_is_inert_without_columns_or_when_fullscreen() {
+    let mut empty = check_ops([Op::AddOutput(1)]);
+    assert!(!empty.scroll_column_left());
+    assert!(!empty.scroll_column_right());
+
+    let mut fullscreen = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::FullscreenWindow(2),
+        Op::Communicate(2),
+        Op::CompleteAnimations,
+    ]);
+    let before = tile_xs_by_id(&fullscreen);
+    assert!(!fullscreen.scroll_column_left());
+    assert!(!fullscreen.scroll_column_right());
+    assert_eq!(tile_xs_by_id(&fullscreen), before);
+    assert_eq!(*fullscreen.focus().unwrap().id(), 2);
 }
 
 proptest! {

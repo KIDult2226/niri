@@ -35,6 +35,11 @@ pub struct MoveGrab {
     new_location: Point<f64, Logical>,
     event_timestamp: Option<Duration>,
     relative_delta: Option<Point<f64, Logical>>,
+
+    /// The touch sequence was cancelled rather than released normally.
+    cancelled: bool,
+    /// A terminal IPC phase (end or cancel) was already emitted for this grab.
+    terminal_sent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +73,13 @@ impl MoveGrab {
             new_location: location,
             event_timestamp: None,
             relative_delta: None,
+            cancelled: false,
+            terminal_sent: false,
         })
+    }
+
+    pub fn window(&self) -> &Window {
+        &self.window
     }
 
     pub fn is_move(&self) -> bool {
@@ -83,6 +94,11 @@ impl MoveGrab {
         let layout = &mut data.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
+                // A cancelled touch is not a click/release: don't activate or focus anything.
+                if self.cancelled {
+                    return;
+                }
+
                 // Activate the window on release. This is most prominent in the overview where
                 // windows are not activated on click. In the overview, we also try to do a nice
                 // synchronized workspace animation.
@@ -100,7 +116,33 @@ impl MoveGrab {
 
                 layout.activate_window(&self.window);
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            GestureState::Move => {
+                let end_placement = layout.interactive_move_end(&self.window);
+
+                // Publish the committed window/workspace/layout state to the same IPC stream
+                // before the end event, so a shell reading the layout on `end` never sees the
+                // pre-drop positions. This is a single refresh at the end of the move, not a
+                // per-frame one.
+                data.ipc_refresh_layout();
+
+                // Exactly one terminal phase per grab: a second unset/cancel must not emit a
+                // duplicate end or cancel for the same touch sequence.
+                if !self.terminal_sent {
+                    self.terminal_sent = true;
+
+                    if let Some(id) = self.window_id(data) {
+                        let (output, pos) = end_placement.unwrap_or_else(|| {
+                            (self.start_output.clone(), self.start_pos_within_output)
+                        });
+                        let phase = if self.cancelled {
+                            niri_ipc::InteractiveMovePhase::Cancel
+                        } else {
+                            niri_ipc::InteractiveMovePhase::End
+                        };
+                        data.send_interactive_move_at(id, &output, pos, phase);
+                    }
+                }
+            }
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
@@ -116,6 +158,14 @@ impl MoveGrab {
         data.niri.queue_redraw_all();
     }
 
+    fn window_id(&self, data: &State) -> Option<u64> {
+        let surface = self.window.toplevel()?.wl_surface().clone();
+        data.niri
+            .layout
+            .find_window_and_output(&surface)
+            .map(|(mapped, _)| mapped.id().get())
+    }
+
     fn begin_move(&mut self, data: &mut State) -> bool {
         if !data.niri.layout.interactive_move_begin(
             self.window.clone(),
@@ -127,6 +177,15 @@ impl MoveGrab {
         }
 
         self.gesture = GestureState::Move;
+
+        if let Some(id) = self.window_id(data) {
+            data.send_interactive_move_at(
+                id,
+                &self.start_output,
+                self.start_pos_within_output,
+                niri_ipc::InteractiveMovePhase::Begin,
+            );
+        }
 
         if !self.start_data.is_touch() {
             data.niri
@@ -232,10 +291,19 @@ impl MoveGrab {
                 let ongoing = data.niri.layout.interactive_move_update(
                     &self.window,
                     delta,
-                    output,
+                    output.clone(),
                     pos_within_output,
                 );
                 if ongoing {
+                    if let Some(id) = self.window_id(data) {
+                        data.send_interactive_move_at(
+                            id,
+                            &output,
+                            pos_within_output,
+                            niri_ipc::InteractiveMovePhase::Update,
+                        );
+                    }
+
                     // FIXME: only redraw the previous and the new output.
                     data.niri.queue_redraw_all();
                     return true;
@@ -523,6 +591,9 @@ impl TouchGrab<State> for MoveGrab {
     }
 
     fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        // Mark before unsetting: on_ungrab must report a cancel terminal phase instead of a
+        // normal drop, so shells do not apply a snap zone.
+        self.cancelled = true;
         handle.cancel(data);
         handle.unset_grab(self, data);
     }

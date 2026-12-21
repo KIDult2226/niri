@@ -18,11 +18,12 @@ use smithay::wayland::shell::xdg::ToplevelCachedState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 
 use super::xdg_shell::add_mapped_toplevel_pre_commit_hook;
+use crate::handlers::xdg_shell::normalize_launch_app_id;
 use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::utils::{is_mapped, send_scale_transform};
+use crate::utils::{is_mapped, send_scale_transform, with_toplevel_role};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
@@ -84,11 +85,42 @@ impl CompositorHandler for State {
                         window,
                         state,
                         activation_token_data,
+                        wants_minimized,
+                        placeholder_launch,
+                        placeholder_pid: _,
+                        launch_hint_deferred,
                     } = entry.remove();
 
                     window.on_commit();
 
                     let toplevel = window.toplevel().expect("no X11 support");
+
+                    // The app_id may only arrive in the commit that maps the
+                    // window. Claim the hint again with it — origin only, exact
+                    // app — so a slow launch still folds out of its icon. A
+                    // window that already had its app_id at the initial
+                    // configure keeps that answer, so a hint of a later launch
+                    // of the same app is never stolen.
+                    let placeholder_launch = if launch_hint_deferred {
+                        placeholder_launch.or_else(|| {
+                            let app_id = with_toplevel_role(toplevel, |role| {
+                                normalize_launch_app_id(role.app_id.as_deref().unwrap_or(""))
+                            });
+                            self.take_launch_hint(&app_id, true)
+                        })
+                    } else {
+                        placeholder_launch
+                    };
+
+                    // A dialog created by a hidden parent must not appear on its own or steal
+                    // focus. It remains independently restorable through the normal window ID.
+                    let wants_minimized = wants_minimized
+                        || toplevel.parent().is_some_and(|parent| {
+                            self.niri
+                                .layout
+                                .find_managed_window_and_output(&parent)
+                                .is_some_and(|(parent, _)| parent.is_minimized())
+                        });
 
                     let (
                         rules,
@@ -98,6 +130,7 @@ impl CompositorHandler for State {
                         output,
                         workspace_id,
                         is_pending_maximized,
+                        is_pending_column_maximized,
                     ) = if let InitialConfigureState::Configured {
                         rules,
                         width,
@@ -108,6 +141,7 @@ impl CompositorHandler for State {
                         output,
                         workspace_name,
                         is_pending_maximized,
+                        is_pending_column_maximized,
                     } = state
                     {
                         // Check that the output is still connected.
@@ -128,6 +162,7 @@ impl CompositorHandler for State {
                             output,
                             workspace_id,
                             is_pending_maximized,
+                            is_pending_column_maximized,
                         )
                     } else {
                         // Can happen when a surface unmaps by attaching a null buffer while
@@ -140,6 +175,7 @@ impl CompositorHandler for State {
                             false,
                             None,
                             None,
+                            false,
                             false,
                         )
                     };
@@ -196,9 +232,10 @@ impl CompositorHandler for State {
                     let hook = add_mapped_toplevel_pre_commit_hook(toplevel);
                     let mapped = {
                         let config = self.niri.config.borrow();
-                        Mapped::new(window, rules, hook, &config)
+                        Mapped::new(window, rules, hook, &config, is_pending_column_maximized)
                     };
                     let window = mapped.window.clone();
+                    let id = mapped.id();
 
                     let target = if let Some(p) = &parent {
                         // Open dialogs next to their parent window.
@@ -217,7 +254,11 @@ impl CompositorHandler for State {
                         height,
                         is_full_width,
                         is_floating,
-                        activate,
+                        if wants_minimized {
+                            ActivateWindow::No
+                        } else {
+                            activate
+                        },
                     );
                     let output = output.cloned();
 
@@ -228,13 +269,55 @@ impl CompositorHandler for State {
                     if let Some((mapped, _)) = self.niri.layout.find_window_and_output(surface) {
                         if mapped.pending_sizing_mode().is_fullscreen() && is_pending_maximized {
                             self.niri.layout.set_maximized(&window, true);
+                        } else if mapped.pending_sizing_mode().is_fullscreen()
+                            && is_pending_column_maximized
+                        {
+                            self.niri.layout.set_column_maximized(&window, true);
                         }
                     } else {
                         error!("layout is missing the window that we just added");
                     }
 
+                    if wants_minimized {
+                        self.minimize_window(Some(id));
+                        return;
+                    }
+
                     if let Some(output) = output {
-                        self.niri.layout.start_open_animation_for_window(&window);
+                        let placeholder_origin = placeholder_launch
+                            .and_then(|placeholder| placeholder.origin)
+                            .and_then(|global| {
+                                let out_geo = self.niri.global_space.output_geometry(&output)?;
+                                let pos = global - out_geo.loc.to_f64();
+                                let margin = 64.;
+                                (pos.x >= -margin
+                                    && pos.x <= out_geo.size.w as f64 + margin
+                                    && pos.y >= -margin
+                                    && pos.y <= out_geo.size.h as f64 + margin)
+                                    .then_some(pos)
+                            });
+
+                        if let Some(icon_size) =
+                            placeholder_launch.and_then(|placeholder| placeholder.icon_size)
+                        {
+                            self.niri
+                                .layout
+                                .set_open_icon_size_for_window(&window, icon_size);
+                        }
+
+                        if placeholder_launch
+                            .is_some_and(|placeholder| placeholder.shell_placeholder)
+                        {
+                            self.niri
+                                .layout
+                                .start_placeholder_launch_for_window(&window, placeholder_origin);
+                        } else {
+                            let origin = placeholder_origin
+                                .or_else(|| self.niri.open_animation_origin(&output, surface));
+                            self.niri
+                                .layout
+                                .start_open_animation_for_window(&window, origin);
+                        }
 
                         let new_focus = self.niri.layout.focus().map(|m| &m.window);
                         if new_focus == Some(&window) {
@@ -259,18 +342,20 @@ impl CompositorHandler for State {
             }
 
             // This is a commit of a previously-mapped root or a non-toplevel root.
-            if let Some((mapped, output)) = self.niri.layout.find_window_and_output(surface) {
+            if let Some((mapped, output)) = self.niri.layout.find_managed_window_and_output(surface)
+            {
                 let window = mapped.window.clone();
                 let output = output.cloned();
 
                 let id = mapped.id();
+                let is_minimized = mapped.is_minimized();
 
                 // This is a commit of a previously-mapped toplevel.
                 let is_mapped = is_mapped(surface);
 
                 // Must start the close animation before window.on_commit().
                 let transaction = Transaction::new();
-                if !is_mapped {
+                if !is_mapped && !is_minimized {
                     let blocker = transaction.blocker();
                     self.backend.with_primary_renderer(|renderer| {
                         self.niri
@@ -294,6 +379,7 @@ impl CompositorHandler for State {
                         .stop_casts_for_target(CastTarget::Window { id: id.get() });
 
                     self.niri.window_mru_ui.remove_window(id);
+                    self.niri.layout.forget_window_animation_targets(&window);
                     self.niri.layout.remove_window(&window, transaction.clone());
                     self.add_default_dmabuf_pre_commit_hook(surface);
 
@@ -341,11 +427,13 @@ impl CompositorHandler for State {
                 }
 
                 // The toplevel remains mapped.
-                self.niri.window_mru_ui.update_window(&self.niri.layout, id);
+                if !is_minimized {
+                    self.niri.window_mru_ui.update_window(&self.niri.layout, id);
+                }
                 self.niri.layout.update_window(&window, serial);
 
                 // Move the toplevel according to the attach offset.
-                if let Some(delta) = buffer_delta {
+                if let Some(delta) = buffer_delta.filter(|_| !is_minimized) {
                     if delta.x != 0 || delta.y != 0 {
                         let (x, y) = delta.to_f64().into();
                         self.niri.layout.move_floating_window(
@@ -358,7 +446,9 @@ impl CompositorHandler for State {
                 }
 
                 // Popup placement depends on window size which might have changed.
-                self.update_reactive_popups(&window);
+                if !is_minimized {
+                    self.update_reactive_popups(&window);
+                }
 
                 if let Some(output) = output {
                     self.niri.queue_redraw(&output);
@@ -374,14 +464,19 @@ impl CompositorHandler for State {
         }
 
         // This is a commit of a non-root or a non-toplevel root.
-        let root_window_output = self.niri.layout.find_window_and_output(&root_surface);
+        let root_window_output = self
+            .niri
+            .layout
+            .find_managed_window_and_output(&root_surface);
         if let Some((mapped, output)) = root_window_output {
             let window = mapped.window.clone();
             let output = output.cloned();
             window.on_commit();
-            self.niri
-                .window_mru_ui
-                .update_window(&self.niri.layout, mapped.id());
+            if !mapped.is_minimized() {
+                self.niri
+                    .window_mru_ui
+                    .update_window(&self.niri.layout, mapped.id());
+            }
             self.niri.layout.update_window(&window, None);
 
             // We may have an unmap snapshot stored if a toplevel destroyed a subsurface before.

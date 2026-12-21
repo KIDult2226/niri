@@ -308,6 +308,46 @@ impl Animation {
         self.value()
     }
 
+    pub fn raw_progress(&self) -> f64 {
+        if self.is_off || self.clock.should_complete_instantly() || self.duration.is_zero() {
+            return 1.;
+        }
+
+        let passed = self.clock.now().saturating_sub(self.start_time);
+        (passed.as_secs_f64() / self.duration.as_secs_f64()).clamp(0., 1.)
+    }
+
+    /// Progress `(t, bounce_scale)` for 2D AOSP OpenMorph animations.
+    ///
+    /// For easing animations, returns linear time `[0, 1]` so `open_morph`
+    /// applies the AOSP `EMPHASIZED`/`APP_OPEN_X` curve cleanly once without
+    /// double-easing. For springs (when DMS bounce > 0%), returns linear
+    /// progress to first settle along with any spring overshoot factor.
+    pub fn morph_progress(&self) -> (f64, f64) {
+        if self.is_off || self.clock.should_complete_instantly() {
+            return (1., 1.);
+        }
+
+        match self.kind {
+            Kind::Spring(_) => {
+                let base = if self.clamped_duration.is_zero() {
+                    1.
+                } else {
+                    let passed = self.clock.now().saturating_sub(self.start_time);
+                    (passed.as_secs_f64() / self.clamped_duration.as_secs_f64()).clamp(0., 1.)
+                };
+                let span = self.to - self.from;
+                let overshoot = if base >= 1. && span.abs() > 1e-6 {
+                    (self.value() - self.to) / span
+                } else {
+                    0.
+                };
+                (base, 1. + overshoot)
+            }
+            _ => (self.raw_progress(), 1.),
+        }
+    }
+
     pub fn to(&self) -> f64 {
         self.to
     }
@@ -362,5 +402,58 @@ impl From<niri_config::animations::Curve> for Curve {
                 Curve::CubicBezier(CubicBezier::new(x1, y1, x2, y2))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morph_progress_linearizes_easing_without_double_curve() {
+        let mut clock = Clock::with_time(Duration::from_millis(1000));
+        let cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                duration_ms: 200,
+                curve: niri_config::animations::Curve::EaseOutExpo,
+            }),
+        };
+        let anim = Animation::new(clock.clone(), 0., 1., 0., cfg);
+        assert_eq!(anim.morph_progress(), (0., 1.));
+
+        clock.set_unadjusted(Duration::from_millis(1100));
+        let (t, bounce) = anim.morph_progress();
+        assert!((t - 0.5).abs() < 1e-9);
+        assert_eq!(bounce, 1.);
+
+        clock.set_unadjusted(Duration::from_millis(1200));
+        assert_eq!(anim.morph_progress(), (1., 1.));
+    }
+
+    #[test]
+    fn morph_progress_handles_spring_overshoot_and_off() {
+        let mut clock = Clock::with_time(Duration::from_millis(1000));
+        let spring_cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Spring(niri_config::animations::SpringParams {
+                damping_ratio: 0.65,
+                stiffness: 600,
+                epsilon: 0.0001,
+            }),
+        };
+        let anim = Animation::new(clock.clone(), 0., 1., 0., spring_cfg);
+        assert_eq!(anim.morph_progress(), (0., 1.));
+        clock.set_unadjusted(Duration::from_millis(1200));
+        let (t, bounce) = anim.morph_progress();
+        assert_eq!(t, 1.);
+        assert!(bounce >= 1.);
+
+        let off_cfg = niri_config::Animation {
+            off: true,
+            kind: spring_cfg.kind,
+        };
+        let off_anim = Animation::new(clock.clone(), 0., 1., 0., off_cfg);
+        assert_eq!(off_anim.morph_progress(), (1., 1.));
     }
 }

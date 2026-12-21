@@ -5,7 +5,10 @@ use crate::appearance::{
     Border, FocusRing, InsertHint, Shadow, TabIndicator, DEFAULT_BACKGROUND_COLOR,
 };
 use crate::utils::{expect_only_children, Flag, MergeWith};
-use crate::{BorderRule, Color, FloatOrInt, InsertHintPart, ShadowRule, TabIndicatorPart};
+use crate::{
+    BorderRule, Color, FloatOrInt, InsertHintPart, ShadowRule, SsdTitlebar, SsdTitlebarPart,
+    TabIndicatorPart,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -13,6 +16,7 @@ pub struct Layout {
     pub border: Border,
     pub shadow: Shadow,
     pub tab_indicator: TabIndicator,
+    pub ssd_titlebar: SsdTitlebar,
     pub insert_hint: InsertHint,
     pub preset_column_widths: Vec<PresetSize>,
     pub default_column_width: Option<PresetSize>,
@@ -21,6 +25,8 @@ pub struct Layout {
     pub always_center_single_column: bool,
     pub empty_workspace_above_first: bool,
     pub default_column_display: ColumnDisplay,
+    /// Draw touch corner grips on windows and let them resize the window width.
+    pub touch_resize_handles: bool,
     pub gaps: f64,
     pub struts: Struts,
     pub background_color: Color,
@@ -34,6 +40,7 @@ impl Default for Layout {
             border: Border::default(),
             shadow: Shadow::default(),
             tab_indicator: TabIndicator::default(),
+            ssd_titlebar: SsdTitlebar::default(),
             insert_hint: InsertHint::default(),
             preset_column_widths: vec![
                 PresetSize::Proportion(1. / 3.),
@@ -45,6 +52,7 @@ impl Default for Layout {
             always_center_single_column: false,
             empty_workspace_above_first: false,
             default_column_display: ColumnDisplay::Normal,
+            touch_resize_handles: false,
             gaps: 16.,
             struts: Struts::default(),
             preset_window_heights: vec![
@@ -66,9 +74,11 @@ impl MergeWith<LayoutPart> for Layout {
             border,
             shadow,
             tab_indicator,
+            ssd_titlebar,
             insert_hint,
             always_center_single_column,
             empty_workspace_above_first,
+            touch_resize_handles,
             gaps,
         );
 
@@ -108,6 +118,8 @@ pub struct LayoutPart {
     #[knuffel(child)]
     pub tab_indicator: Option<TabIndicatorPart>,
     #[knuffel(child)]
+    pub ssd_titlebar: Option<SsdTitlebarPart>,
+    #[knuffel(child)]
     pub insert_hint: Option<InsertHintPart>,
     #[knuffel(child, unwrap(children))]
     pub preset_column_widths: Option<Vec<PresetSize>>,
@@ -121,6 +133,8 @@ pub struct LayoutPart {
     pub always_center_single_column: Option<Flag>,
     #[knuffel(child)]
     pub empty_workspace_above_first: Option<Flag>,
+    #[knuffel(child)]
+    pub touch_resize_handles: Option<Flag>,
     #[knuffel(child, unwrap(argument, str))]
     pub default_column_display: Option<ColumnDisplay>,
     #[knuffel(child, unwrap(argument))]

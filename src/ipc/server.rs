@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,7 +17,7 @@ use niri_config::OutputName;
 use niri_ipc::state::{EventStreamState, EventStreamStatePart as _};
 use niri_ipc::{
     Action, Event, KeyboardLayouts, OutputConfigChanged, Overview, Reply, Request, Response,
-    Timestamp, WindowLayout, Workspace,
+    TextInputGeometryEvent, Timestamp, WindowLayout, Workspace,
 };
 use smithay::backend::input::InputTime;
 use smithay::desktop::layer_map_for_output;
@@ -31,7 +31,7 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 
 use crate::backend::IpcOutputMap;
-use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
+use crate::handlers::image_copy_capture::{source_managed_window, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
@@ -42,6 +42,9 @@ use crate::window::Mapped;
 // number in our buffer, we drop that event stream client.
 const EVENT_STREAM_BUFFER_SIZE: usize = 64;
 
+// Text-input geometry is small, coalesced, and only for a trusted keyboard stream.
+const TEXT_INPUT_GEOMETRY_BUFFER_SIZE: usize = 8;
+
 pub struct IpcServer {
     /// Path to the IPC socket.
     ///
@@ -49,14 +52,41 @@ pub struct IpcServer {
     pub socket_path: Option<PathBuf>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
     event_stream_state: Rc<RefCell<EventStreamState>>,
+    text_input_geometry_streams: Rc<RefCell<Vec<TextInputGeometrySender>>>,
+    next_text_input_geometry_stream_id: Rc<Cell<u64>>,
+}
+
+impl Drop for ClientCtx {
+    fn drop(&mut self) {
+        let owner = self.animation_owner.clone();
+        self.event_loop.insert_idle(move |state| {
+            state.niri.layout.clear_window_animation_targets(&owner);
+        });
+        let dock_owner = self.animation_owner.clone();
+        self.event_loop.insert_idle(move |state| {
+            state.niri.clear_dock_edge_zones(&dock_owner);
+        });
+        let lift_owner = self.animation_owner.clone();
+        self.event_loop.insert_idle(move |state| {
+            state.niri.layout.clear_window_lift_for_owner(&lift_owner);
+        });
+        let trust_owner = self.animation_owner.clone();
+        self.event_loop.insert_idle(move |state| {
+            state.niri.clear_trusted_input_layers(&trust_owner);
+        });
+    }
 }
 
 struct ClientCtx {
+    animation_owner: Rc<()>,
+    peer_pid: Option<u32>,
     event_loop: LoopHandle<'static, State>,
     scheduler: Scheduler<()>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
     event_stream_state: Rc<RefCell<EventStreamState>>,
+    text_input_geometry_streams: Rc<RefCell<Vec<TextInputGeometrySender>>>,
+    next_text_input_geometry_stream_id: Rc<Cell<u64>>,
 }
 
 struct EventStreamClient {
@@ -70,7 +100,36 @@ struct EventStreamSender {
     disconnect: Sender<()>,
 }
 
+struct TextInputGeometryClient {
+    id: u64,
+    events: Receiver<TextInputGeometryEvent>,
+    disconnect: Receiver<()>,
+    write: Box<dyn AsyncWrite + Unpin>,
+    streams: Rc<RefCell<Vec<TextInputGeometrySender>>>,
+}
+
+struct TextInputGeometrySender {
+    id: u64,
+    events: Sender<TextInputGeometryEvent>,
+    disconnect: Sender<()>,
+    pid: u32,
+    namespace: String,
+    /// Revoked streams receive one clear and must resubscribe instead of receiving new geometry.
+    revoked: bool,
+}
+
 impl IpcServer {
+    /// Subscribes an in-process receiver to the event stream (tests only).
+    #[cfg(test)]
+    pub(crate) fn test_event_subscription(&self) -> Receiver<Event> {
+        let (events, receiver) = async_channel::unbounded();
+        let (disconnect, _keep_alive) = async_channel::unbounded();
+        self.event_streams
+            .borrow_mut()
+            .push(EventStreamSender { events, disconnect });
+        receiver
+    }
+
     pub fn start(
         event_loop: &LoopHandle<'static, State>,
         wayland_socket_name: Option<&OsStr>,
@@ -110,10 +169,12 @@ impl IpcServer {
             socket_path,
             event_streams: Rc::new(RefCell::new(Vec::new())),
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
+            text_input_geometry_streams: Rc::new(RefCell::new(Vec::new())),
+            next_text_input_geometry_stream_id: Rc::new(Cell::new(0)),
         })
     }
 
-    fn send_event(&self, event: Event) {
+    pub fn send_event(&self, event: Event) {
         let mut streams = self.event_streams.borrow_mut();
         let mut to_remove = Vec::new();
         for (idx, stream) in streams.iter_mut().enumerate() {
@@ -135,6 +196,76 @@ impl IpcServer {
             let _ = stream.disconnect.send_blocking(());
         }
     }
+
+    /// Whether any trusted text-input geometry subscriber is connected.
+    pub fn has_text_input_geometry_subscribers(&self) -> bool {
+        !self.text_input_geometry_streams.borrow().is_empty()
+    }
+
+    /// Send a text-input geometry event to subscribers accepted by `include`.
+    ///
+    /// Slow or closed subscribers are disconnected, like the general event stream.
+    pub fn send_text_input_geometry_event(
+        &self,
+        event: TextInputGeometryEvent,
+        include: impl Fn(u32, &str) -> bool,
+        revoke: bool,
+    ) {
+        let mut streams = self.text_input_geometry_streams.borrow_mut();
+        let mut to_remove = Vec::new();
+        for (idx, stream) in streams.iter_mut().enumerate() {
+            if stream.revoked || !include(stream.pid, &stream.namespace) {
+                continue;
+            }
+            match stream.events.try_send(event.clone()) {
+                Ok(()) => {
+                    if revoke {
+                        stream.revoked = true;
+                    }
+                }
+                Err(TrySendError::Closed(_)) => to_remove.push(idx),
+                Err(TrySendError::Full(_)) => {
+                    warn!(
+                        "disconnecting trusted text-input geometry client \
+                         because it is reading events too slowly"
+                    );
+                    to_remove.push(idx);
+                }
+            }
+        }
+
+        for idx in to_remove.into_iter().rev() {
+            let stream = streams.swap_remove(idx);
+            let _ = stream.disconnect.send_blocking(());
+        }
+    }
+
+    /// Adds an in-process subscriber (tests only).
+    #[cfg(test)]
+    pub(crate) fn test_text_input_geometry_subscription(
+        &self,
+        pid: u32,
+        namespace: &str,
+    ) -> Receiver<TextInputGeometryEvent> {
+        let (events, receiver) = async_channel::unbounded();
+        let (disconnect, _keep_alive) = async_channel::unbounded();
+        let id = self
+            .next_text_input_geometry_stream_id
+            .get()
+            .wrapping_add(1);
+        self.next_text_input_geometry_stream_id.set(id);
+        self.text_input_geometry_streams
+            .borrow_mut()
+            .push(TextInputGeometrySender {
+                id,
+                events,
+                disconnect,
+                pid,
+                namespace: namespace.to_owned(),
+                revoked: false,
+            });
+        receiver
+    }
 }
 
 impl Drop for IpcServer {
@@ -155,9 +286,29 @@ fn socket_dir() -> anyhow::Result<PathBuf> {
     Ok(runtime_dir)
 }
 
+fn ipc_peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: valid socket fd and a properly sized `ucred` output buffer.
+    let ret = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (ret == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
 fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     let _span = tracy_client::span!("on_new_ipc_client");
     trace!("new IPC client connected");
+
+    let peer_pid = ipc_peer_pid(&stream);
 
     let stream = match state.niri.event_loop.adapt_io(stream) {
         Ok(stream) => stream,
@@ -170,11 +321,15 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     let ipc_server = state.niri.ipc_server.as_ref().unwrap();
 
     let ctx = ClientCtx {
+        animation_owner: Rc::new(()),
+        peer_pid,
         event_loop: state.niri.event_loop.clone(),
         scheduler: state.niri.scheduler.clone(),
         ipc_outputs: state.backend.ipc_outputs(),
         event_streams: ipc_server.event_streams.clone(),
         event_stream_state: ipc_server.event_stream_state.clone(),
+        text_input_geometry_streams: ipc_server.text_input_geometry_streams.clone(),
+        next_text_input_geometry_stream_id: ipc_server.next_text_input_geometry_stream_id.clone(),
     };
 
     let future = async move {
@@ -210,10 +365,25 @@ async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> an
             .map_err(|err| err.to_string());
         let requested_error = matches!(request, Ok(Request::ReturnError));
         let requested_event_stream = matches!(request, Ok(Request::EventStream));
+        let requested_text_input_geometry = match &request {
+            Ok(Request::SubscribeTextInputGeometry { namespace }) => Some(namespace.clone()),
+            _ => None,
+        };
 
-        let reply = match request {
-            Ok(request) => process(&ctx, request).await,
-            Err(err) => Err(err),
+        let mut geometry_subscription = None;
+        let reply: Reply = if let Some(namespace) = requested_text_input_geometry {
+            match subscribe_text_input_geometry(&ctx, namespace).await {
+                Ok((id, events, disconnect)) => {
+                    geometry_subscription = Some((id, events, disconnect));
+                    Ok(Response::Handled)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            match request {
+                Ok(request) => process(&ctx, request).await,
+                Err(err) => Err(err),
+            }
         };
 
         if let Err(err) = &reply {
@@ -226,6 +396,48 @@ async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> an
         serde_json::to_writer(&mut buf, &reply).context("error formatting reply")?;
         buf.push(b'\n');
         write.write_all(&buf).await.context("error writing reply")?;
+
+        if let Some((id, events, disconnect)) = geometry_subscription {
+            let client = TextInputGeometryClient {
+                id,
+                events,
+                disconnect,
+                write: Box::new(write) as _,
+                streams: ctx.text_input_geometry_streams.clone(),
+            };
+            let future = async move {
+                if let Err(err) = handle_text_input_geometry_client(client).await {
+                    warn!("error handling text-input geometry stream client: {err:?}");
+                }
+            };
+            if let Err(err) = ctx.scheduler.schedule(future) {
+                warn!("error scheduling text-input geometry stream future: {err:?}");
+            }
+
+            // Keep this task (and the connection's trust owner) alive until the peer closes.
+            let mut buf = [0u8; 64];
+            loop {
+                match read.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+                    Err(err) => {
+                        return Err(err).context("error reading text-input geometry stream")
+                    }
+                }
+            }
+            let removed = {
+                let mut streams = ctx.text_input_geometry_streams.borrow_mut();
+                streams
+                    .iter()
+                    .position(|stream| stream.id == id)
+                    .map(|idx| streams.remove(idx))
+            };
+            if let Some(sender) = removed {
+                let _ = sender.disconnect.send_blocking(());
+            }
+            return Ok(());
+        }
 
         if requested_event_stream {
             let (events_tx, events_rx) = async_channel::bounded(EVENT_STREAM_BUFFER_SIZE);
@@ -275,6 +487,180 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
     let response = match request {
         Request::ReturnError => return Err(String::from("example compositor error")),
         Request::Version => Response::Version(version()),
+        Request::Capabilities => Response::Capabilities(niri_ipc::Capabilities {
+            window_minimization: true,
+            window_minimization_animation: true,
+            window_minimization_effects: vec!["scale".into(), "genie".into()],
+            window_lift: true,
+            trusted_input_layer: true,
+            text_input_geometry: true,
+            color_lut: true,
+        }),
+        Request::SetWindowLift { id, lift } => {
+            let owner = ctx.animation_owner.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let window = state
+                    .niri
+                    .layout
+                    .managed_windows()
+                    .find(|(_, mapped)| mapped.id().get() == id)
+                    .map(|(_, mapped)| mapped.window.clone());
+                let result = match window {
+                    Some(window) => state.niri.layout.set_window_lift(&owner, window, lift),
+                    None if lift == 0.0 => {
+                        // A clear for a window that already closed is a safe no-op; still
+                        // validate so a stale entry for that window is dropped.
+                        state.niri.layout.validate_window_lifts();
+                        Ok(0.0)
+                    }
+                    None => Err(String::from("window not found")),
+                };
+                match result {
+                    Ok(applied) => {
+                        state.ipc_refresh_layout();
+                        let _ = tx.send_blocking(Ok(Response::WindowLift { id, lift: applied }));
+                    }
+                    Err(err) => {
+                        let _ = tx.send_blocking(Err(err));
+                    }
+                }
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("compositor disconnected"))??
+        }
+        Request::SetTrustedInputLayer { namespace } => {
+            if let Some(namespace) = &namespace {
+                if namespace.is_empty() || namespace.len() > 256 || namespace.contains('\0') {
+                    return Err(String::from("invalid input layer namespace"));
+                }
+            }
+            let Some(pid) = ctx.peer_pid else {
+                return Err(String::from("cannot determine IPC peer pid"));
+            };
+            let owner = ctx.animation_owner.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                if namespace.is_some() && !state.niri.is_trusted_desktop_shell(pid) {
+                    let _ = tx.send_blocking(Err::<(), String>(String::from(
+                        "not a trusted desktop shell process",
+                    )));
+                    return;
+                }
+                state.niri.set_trusted_input_layer(&owner, pid, namespace);
+                let _ = tx.send_blocking(Ok::<(), String>(()));
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("compositor disconnected"))??;
+            Response::Handled
+        }
+        Request::SetWindowAnimationTargets { targets } => {
+            if targets.len() > 1024 {
+                return Err(String::from("too many window animation targets"));
+            }
+            let owner = ctx.animation_owner.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let mut resolved = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let Some(window) = state
+                        .niri
+                        .layout
+                        .managed_windows()
+                        .find(|(_, window)| window.id().get() == target.id)
+                        .map(|(_, window)| window.window.clone())
+                    else {
+                        // Windows may close between the shell snapshot and this request.
+                        continue;
+                    };
+                    let Some(output) = state
+                        .niri
+                        .global_space
+                        .outputs()
+                        .find(|output| output.name() == target.output)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let mut layer_surface = None;
+                    if let Some(namespace) = target.layer_namespace {
+                        let layers = layer_map_for_output(&output);
+                        let mut matches = layers
+                            .layers()
+                            .filter(|layer| layer.namespace() == namespace);
+                        let Some(layer) = matches.next() else {
+                            continue;
+                        };
+                        if !crate::utils::is_mapped(layer.layer_surface().wl_surface()) {
+                            continue;
+                        }
+                        // Never guess among multiple surfaces with the same name.
+                        if matches.next().is_some() {
+                            continue;
+                        }
+                        let Some(_) = layers.layer_geometry(layer) else {
+                            continue;
+                        };
+                        layer_surface = Some(layer.clone());
+                    }
+                    if crate::layout::minimize_animation::target_rect(
+                        target.rect,
+                        &output,
+                        target.edge,
+                    )
+                    .is_none()
+                    {
+                        let _ = tx
+                            .send_blocking(Err(String::from("invalid window animation rectangle")));
+                        return;
+                    }
+                    let [x, y, w, h] = target.rect;
+                    let rect = smithay::utils::Rectangle::new((x, y).into(), (w, h).into());
+                    resolved.push(crate::layout::minimize_animation::AnimationTarget {
+                        id: window,
+                        output,
+                        rect,
+                        edge: target.edge,
+                        layer: layer_surface,
+                    });
+                }
+                state
+                    .niri
+                    .layout
+                    .set_window_animation_targets(&owner, resolved);
+                let _ = tx.send_blocking(Ok(()));
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("compositor disconnected"))??;
+            Response::Handled
+        }
+        Request::SetDockEdgeZones { zones } => {
+            if zones.len() > 256 {
+                return Err(String::from("too many dock edge zones"));
+            }
+            if zones.iter().any(|zone| {
+                !zone.start.is_finite()
+                    || !zone.end.is_finite()
+                    || zone.start.abs() > 32768.
+                    || zone.end.abs() > 32768.
+                    || zone.end <= zone.start
+            }) {
+                return Err(String::from("invalid dock edge zone range"));
+            }
+            let owner = ctx.animation_owner.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                state.niri.set_dock_edge_zones(&owner, zones);
+                let _ = tx.send_blocking(Ok::<(), String>(()));
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("compositor disconnected"))??;
+            Response::Handled
+        }
         Request::Outputs => {
             let ipc_outputs = ctx.ipc_outputs.lock().unwrap().clone();
             let outputs = ipc_outputs.values().cloned().map(|o| (o.name.clone(), o));
@@ -405,6 +791,10 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         }
         Request::Output { output, action } => {
             action.validate()?;
+            if let niri_ipc::OutputAction::ColorLut { path: Some(path) } = &action {
+                crate::color_lut::ColorLut::load(std::path::Path::new(path))
+                    .map_err(|err| format!("{err:#}"))?;
+            }
 
             let ipc_outputs = ctx.ipc_outputs.lock().unwrap();
             let found = ipc_outputs
@@ -450,6 +840,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             Response::FocusedOutput(output)
         }
         Request::EventStream => Response::Handled,
+        Request::SubscribeTextInputGeometry { .. } => Response::Handled,
         Request::OverviewState => {
             let state = ctx.event_stream_state.borrow();
             let is_open = state.overview.is_open;
@@ -490,6 +881,85 @@ fn validate_action(action: &Action) -> Result<(), String> {
     Ok(())
 }
 
+async fn subscribe_text_input_geometry(
+    ctx: &ClientCtx,
+    namespace: String,
+) -> Result<(u64, Receiver<TextInputGeometryEvent>, Receiver<()>), String> {
+    if namespace.is_empty() || namespace.len() > 256 || namespace.contains('\0') {
+        return Err(String::from("invalid input layer namespace"));
+    }
+    let Some(pid) = ctx.peer_pid else {
+        return Err(String::from("cannot determine IPC peer pid"));
+    };
+
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    let streams = ctx.text_input_geometry_streams.clone();
+    let next_id = ctx.next_text_input_geometry_stream_id.clone();
+    ctx.event_loop.insert_idle(move |state| {
+        if !state.niri.is_trusted_text_input_namespace(pid, &namespace) {
+            let _ = reply_tx.send_blocking(Err(String::from("not a trusted input layer")));
+            return;
+        }
+
+        let id = next_id.get().wrapping_add(1);
+        next_id.set(id);
+        let (events_tx, events_rx) = async_channel::bounded(TEXT_INPUT_GEOMETRY_BUFFER_SIZE);
+        let (disconnect_tx, disconnect_rx) = async_channel::bounded(1);
+
+        let snapshot = state.niri.text_input_stream_snapshot();
+        let _ = events_tx.try_send(snapshot);
+
+        streams.borrow_mut().push(TextInputGeometrySender {
+            id,
+            events: events_tx,
+            disconnect: disconnect_tx,
+            pid,
+            namespace: namespace.clone(),
+            revoked: false,
+        });
+        let _ = reply_tx.send_blocking(Ok((id, events_rx, disconnect_rx)));
+    });
+
+    reply_rx
+        .recv()
+        .await
+        .map_err(|_| String::from("compositor disconnected"))?
+}
+
+async fn handle_text_input_geometry_client(client: TextInputGeometryClient) -> anyhow::Result<()> {
+    let TextInputGeometryClient {
+        id,
+        events,
+        disconnect,
+        mut write,
+        streams,
+    } = client;
+
+    let result = async {
+        while let Ok(event) = events.recv().await {
+            let mut buf =
+                serde_json::to_vec(&event).context("error formatting text-input geometry event")?;
+            buf.push(b'\n');
+
+            let res = select_biased! {
+                _ = disconnect.recv().fuse() => return Ok(()),
+                res = write.write_all(&buf).fuse() => res,
+            };
+
+            match res {
+                Ok(()) => (),
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                res @ Err(_) => res.context("error writing text-input geometry event")?,
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    streams.borrow_mut().retain(|stream| stream.id != id);
+    result
+}
+
 async fn handle_event_stream_client(client: EventStreamClient) -> anyhow::Result<()> {
     let EventStreamClient {
         events,
@@ -528,8 +998,9 @@ fn make_ipc_window(
         app_id: role.app_id.clone(),
         pid: mapped.credentials().map(|c| c.pid),
         workspace_id: workspace_id.map(|id| id.get()),
-        is_focused: mapped.is_focused(),
+        is_focused: mapped.is_focused() && !mapped.is_minimized(),
         is_floating: mapped.is_floating(),
+        is_minimized: mapped.is_minimized(),
         is_urgent: mapped.is_urgent(),
         layout,
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
@@ -708,11 +1179,11 @@ impl State {
         // Check for window changes.
         let mut seen = HashSet::new();
         let mut focused_id = None;
-        layout.with_windows(|mapped, _, ws_id, window_layout| {
+        layout.with_managed_windows(|mapped, _, ws_id, window_layout| {
             let id = mapped.id().get();
             seen.insert(id);
 
-            if mapped.is_focused() {
+            if mapped.is_focused() && !mapped.is_minimized() {
                 focused_id = Some(id);
             }
 
@@ -723,8 +1194,9 @@ impl State {
             };
 
             let workspace_id = ws_id.map(|id| id.get());
-            let mut changed =
-                ipc_win.workspace_id != workspace_id || ipc_win.is_floating != mapped.is_floating();
+            let mut changed = ipc_win.workspace_id != workspace_id
+                || ipc_win.is_floating != mapped.is_floating()
+                || ipc_win.is_minimized != mapped.is_minimized();
 
             changed |= with_toplevel_role(mapped.toplevel(), |role| {
                 ipc_win.title != role.title || ipc_win.app_id != role.app_id
@@ -740,7 +1212,7 @@ impl State {
                 batch_change_layouts.push((id, window_layout));
             }
 
-            if mapped.is_focused() && !ipc_win.is_focused {
+            if mapped.is_focused() && !mapped.is_minimized() && !ipc_win.is_focused {
                 events.push(Event::WindowFocusChanged { id: Some(id) });
             }
 
@@ -948,27 +1420,40 @@ impl State {
         for (kind, session_id, stream_id, source, credentials) in
             output_sessions.chain(cursor_sessions)
         {
-            let target = if let Some(output) = source_output(&source) {
-                niri_ipc::CastTarget::Output {
-                    name: output.name(),
-                }
-            } else if let Some(id) = source_mapped_id(&source) {
-                niri_ipc::CastTarget::Window { id: id.get() }
+            let (target, is_active) = if let Some(output) = source_output(&source) {
+                (
+                    niri_ipc::CastTarget::Output {
+                        name: output.name(),
+                    },
+                    true,
+                )
+            } else if let Some(mapped) = source_managed_window(&self.niri, &source) {
+                // A hidden window pauses frames, not the capture session or its identity.
+                (
+                    niri_ipc::CastTarget::Window {
+                        id: mapped.id().get(),
+                    },
+                    !mapped.is_minimized(),
+                )
             } else {
-                niri_ipc::CastTarget::Nothing {}
+                continue;
             };
 
             let stream_id = stream_id.get();
             seen.insert(stream_id);
 
-            if !state.casts.contains_key(&stream_id) {
+            if state
+                .casts
+                .get(&stream_id)
+                .is_none_or(|cast| cast.is_active != is_active)
+            {
                 let cast = niri_ipc::Cast {
                     session_id: session_id.get(),
                     stream_id,
                     kind,
                     target,
                     is_dynamic_target: false,
-                    is_active: true,
+                    is_active,
                     pid: credentials.map(|creds| creds.pid),
                     pw_node_id: None,
                 };

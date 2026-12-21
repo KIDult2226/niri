@@ -10,7 +10,7 @@ use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
 /// Naively applying floating point transforms may cause adjacent rects to go misaligned due to
 /// rounding differences. This struct helps apply the transforms in such a way as to preserve
 /// alignment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransformedRegion {
     /// Non-overlapping rects (usually in surface-local coordinates).
     pub rects: Arc<Vec<Rectangle<i32, Logical>>>,

@@ -998,6 +998,32 @@ window-rule {
 }
 ```
 
+#### `ssd-titlebar`
+
+<sup>Since: 26.04</sup>
+
+Draws a compositor-managed titlebar above this window.
+
+Off by default, and opt-in per rule on purpose: applications that draw their own client-side decorations would otherwise end up with two titlebars.
+Enable it only for windows without CSD, or combine it with `prefer-no-csd` so the client drops its decorations.
+
+```kdl
+prefer-no-csd
+
+window-rule {
+    match app-id="kitty"
+    ssd-titlebar true
+}
+```
+
+The window is configured that much shorter and placed below the bar, so the client surface is never covered.
+Fullscreen windows hide the titlebar and get the whole height back.
+The bar has the title on the left and up to four controls on the right: minimize, maximize, snap-zone picker, and close.
+Dragging the empty part of the bar moves the window; double-clicking it toggles maximize-column.
+Touches on the bar are handled the same way as mouse clicks.
+
+The appearance comes from [`layout { ssd-titlebar { ... } }`](./Configuration:-Layout.md#ssd-titlebar).
+
 #### `tiled-state`
 
 <sup>Since: 25.05</sup>

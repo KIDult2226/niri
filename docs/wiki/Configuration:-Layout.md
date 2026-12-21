@@ -10,6 +10,7 @@ layout {
     center-focused-column "never"
     always-center-single-column
     empty-workspace-above-first
+    touch-resize-handles
     default-column-display "tabbed"
     background-color "#003300"
     fullscreen-backdrop-color "#000000ff"
@@ -140,6 +141,26 @@ If set, niri will always center a single column on a workspace, regardless of th
 ```kdl
 layout {
     always-center-single-column
+}
+```
+
+### `touch-resize-handles`
+
+Draws four small rounded grips at the corners of every window. Dragging a left grip
+sideways resizes the window from its left edge, dragging a right grip from its right
+edge; only the width follows the finger, and the height never changes. This works for
+tiled and floating windows, focused or not, with or without client-side decorations.
+
+The grips do not steal taps or vertical scrolling: a touch on a corner stays a normal
+click (the client's close/back buttons and text fields keep working) or a scroll, and
+only a deliberate horizontal drag past a small threshold turns it into a resize.
+The grips are not drawn in the overview, on the lock screen, for fullscreen/maximized
+windows, or in screenshots and screencasts. They are touch-only; the mouse and stylus
+behave as before.
+
+```kdl
+layout {
+    touch-resize-handles
 }
 ```
 
@@ -429,6 +450,43 @@ prefer-no-csd
 ```
 
 [CSS box-shadow]: https://developer.mozilla.org/en-US/docs/Web/CSS/box-shadow
+
+### `ssd-titlebar`
+
+<sup>Since: 26.04</sup>
+
+Controls the appearance of the [compositor-drawn titlebar](./Configuration:-Window-Rules.md#ssd-titlebar) that windows opt into with `window-rule { ssd-titlebar true }`.
+
+```kdl
+layout {
+    ssd-titlebar {
+        height 32
+        padding 10
+        button-size 24
+        buttons "minimize,maximize,snap,close"
+        title-alignment "left"
+        animation-ms 140
+        font "sans 10"
+    }
+}
+```
+
+`height` is also the amount of height taken away from the client, so keep it touch-friendly (the default 32px) on tablets.
+`corner-radius` defaults to the window's `geometry-corner-radius` with the bottom corners squared off so the bar meets the client surface cleanly.
+
+Colors are interpolated over `animation-ms` when focus, hover, press, or urgency changes:
+
+- `active-background`, `inactive-background`, `urgent-background`
+- `active-border`, `inactive-border`
+- `active-text`, `inactive-text`
+- `active-icon`, `inactive-icon`
+- `primary` (snap glyph and focus accent), `danger` (close button)
+- `hover`, `pressed` (button highlights)
+
+`buttons` is an ordered, comma-separated list of `minimize`, `maximize`, `snap`, and `close`.
+`title-alignment` is `left` or `center`.
+
+The `snap` button only sends `SsdZonePickerRequested` to the shell; the picker itself belongs to a shell plugin.
 
 ### `tab-indicator`
 

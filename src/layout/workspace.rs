@@ -38,8 +38,8 @@ use crate::render_helpers::RenderCtx;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::{
-    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size, send_scale_transform,
-    ResizeEdge,
+    ensure_min_max_size, ensure_min_max_size_maybe_zero, output_size,
+    round_logical_in_physical_max1, send_scale_transform, ResizeEdge,
 };
 use crate::window::ResolvedWindowRules;
 
@@ -565,7 +565,7 @@ impl<W: LayoutElement> Workspace<W> {
         self.set_view_size(scale, transform, view_size, working_area);
     }
 
-    fn set_view_size(
+    pub(super) fn set_view_size(
         &mut self,
         scale: smithay::output::Scale,
         transform: Transform,
@@ -779,6 +779,95 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    pub(super) fn is_pending_maximized(&self, id: &W::Id) -> bool {
+        self.scrolling
+            .columns()
+            .find(|column| column.contains(id))
+            .is_some_and(|column| column.is_pending_maximized())
+    }
+
+    pub(super) fn is_column_maximized(&self, id: &W::Id) -> bool {
+        self.scrolling
+            .columns()
+            .find(|column| column.contains(id))
+            .is_some_and(|column| column.is_column_maximized())
+    }
+
+    pub(super) fn minimized_floating_center(&self, id: &W::Id) -> Option<Point<f64, SizeFrac>> {
+        let tile = self.tiles().find(|tile| tile.window().id() == id)?;
+        if !self.is_floating(id) && !tile.restore_to_floating {
+            return None;
+        }
+        let size = if self.is_floating(id) {
+            tile.window()
+                .expected_size()
+                .unwrap_or_else(|| tile.window().size())
+        } else {
+            tile.floating_window_size
+                .unwrap_or_else(|| tile.window().size())
+        };
+        let size = Size::from((
+            tile.tile_width_for_window_width(f64::from(size.w)),
+            tile.tile_height_for_window_height(f64::from(size.h)),
+        ));
+        let pos = self
+            .floating
+            .tiles_with_offsets()
+            .find(|(tile, _)| tile.window().id() == id)
+            .map(|(_, pos)| pos)
+            .or_else(|| {
+                tile.floating_pos
+                    .map(|pos| self.floating.scale_by_working_area(pos))
+            })
+            .unwrap_or_else(|| {
+                self.working_area.loc + (self.working_area.size - size).to_point().downscale(2.)
+            });
+        let center = self
+            .floating
+            .logical_to_size_frac(pos + size.to_point().downscale(2.));
+        Some(Point::from((
+            if center.x.is_finite() { center.x } else { 0.5 },
+            if center.y.is_finite() { center.y } else { 0.5 },
+        )))
+    }
+
+    pub(super) fn prepare_minimized_tile(
+        &self,
+        tile: &mut Tile<W>,
+        center: Option<Point<f64, SizeFrac>>,
+    ) {
+        tile.update_config(
+            self.view_size,
+            self.scale.fractional_scale(),
+            self.options.clone(),
+        );
+        let Some(center) = center else {
+            return;
+        };
+        let size = tile.floating_window_size.unwrap_or_else(|| {
+            tile.window()
+                .expected_size()
+                .unwrap_or_else(|| tile.window().size())
+        });
+        let min = tile.window().min_size();
+        let max = tile.window().max_size();
+        let bounds = self
+            .floating
+            .new_window_toplevel_bounds(tile.window().rules());
+        let size = Size::from((
+            ensure_min_max_size(size.w.max(1).min(bounds.w.max(1)), min.w, max.w),
+            ensure_min_max_size(size.h.max(1).min(bounds.h.max(1)), min.h, max.h),
+        ));
+        tile.floating_window_size = Some(size);
+        let tile_size = Size::from((
+            tile.tile_width_for_window_width(f64::from(size.w)),
+            tile.tile_height_for_window_height(f64::from(size.h)),
+        ));
+        let pos = self.floating.scale_by_working_area(center) - tile_size.to_point().downscale(2.);
+        let pos = self.floating.clamp_within_working_area(pos, tile_size);
+        tile.floating_pos = Some(self.floating.logical_to_size_frac(pos));
+    }
+
     pub fn remove_tile(&mut self, id: &W::Id, transaction: Transaction) -> RemovedTile<W> {
         let mut from_floating = false;
         let removed = if self.floating.has_window(id) {
@@ -874,6 +963,27 @@ impl<W: LayoutElement> Workspace<W> {
         size
     }
 
+    pub fn preview_new_window_rect(
+        &self,
+        width: f64,
+        height: f64,
+        is_floating: bool,
+        rules: &ResolvedWindowRules,
+    ) -> Option<Rectangle<f64, Logical>> {
+        let border = self.options.layout.border.merged_with(&rules.border);
+        let bw = if border.off {
+            0.
+        } else {
+            round_logical_in_physical_max1(self.scale.fractional_scale(), border.width) * 2.
+        };
+        let tile_w = if width > 0. { width + bw } else { 0. };
+        let tile_h = if height > 0. { height + bw } else { 0. };
+        if is_floating {
+            return self.floating.preview_new_tile_rect(tile_w, tile_h);
+        }
+        self.scrolling.preview_new_column_rect(tile_w, tile_h)
+    }
+
     pub fn configure_new_window(
         &self,
         window: &Window,
@@ -881,7 +991,9 @@ impl<W: LayoutElement> Workspace<W> {
         height: Option<PresetSize>,
         is_floating: bool,
         rules: &ResolvedWindowRules,
+        maximize_as_column: bool,
     ) {
+        let is_floating = is_floating && !maximize_as_column;
         window.with_surfaces(|surface, data| {
             send_scale_transform(surface, data, self.scale, self.transform);
         });
@@ -900,7 +1012,7 @@ impl<W: LayoutElement> Workspace<W> {
                 let size = rules.apply_max_size(size);
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
-            } else if state.states.contains(xdg_toplevel::State::Maximized) {
+            } else if state.states.contains(xdg_toplevel::State::Maximized) && !maximize_as_column {
                 let size = self.working_area.size.to_i32_round();
 
                 // We ignore the window's requested min/max here, but still apply our own.
@@ -908,6 +1020,11 @@ impl<W: LayoutElement> Workspace<W> {
                 let size = rules.apply_min_size(size);
                 state.size = Some(size);
             } else {
+                let width = if maximize_as_column && !is_floating {
+                    Some(PresetSize::Proportion(1.))
+                } else {
+                    width
+                };
                 let size =
                     self.new_window_size(width, height, is_floating, rules, (min_size, max_size));
                 state.size = Some(size);
@@ -1424,6 +1541,88 @@ impl<W: LayoutElement> Workspace<W> {
         self.set_maximized(window, !current);
     }
 
+    /// Handle a titlebar/CSD maximize or unmaximize request for a window.
+    pub fn column_maximize_request(
+        &mut self,
+        window: &W::Id,
+        maximize: bool,
+        from_toggle: bool,
+    ) -> bool {
+        // Preserve the explicit maximize-window-to-edges behavior.
+        let to_edges_maximized = self
+            .scrolling
+            .columns()
+            .find(|col| col.contains(window))
+            .is_some_and(|col| col.is_pending_maximized() && !col.is_column_maximized());
+        if to_edges_maximized {
+            if !maximize || from_toggle {
+                self.set_maximized(window, false);
+                return true;
+            }
+            return false;
+        }
+
+        // Unmaximize from a column-maximized tile back to floating.
+        if !maximize {
+            let restore_to_floating = self
+                .scrolling
+                .tiles()
+                .find(|tile| tile.window().id() == window)
+                .is_some_and(|tile| tile.restore_to_floating);
+            let column_maximized = self
+                .scrolling
+                .columns()
+                .find(|col| col.contains(window))
+                .is_some_and(|col| col.is_column_maximized());
+            if restore_to_floating && column_maximized {
+                self.toggle_window_floating(Some(window));
+                return true;
+            }
+        }
+
+        let mut restore_to_floating = false;
+        if self.floating.has_window(window) {
+            if maximize {
+                restore_to_floating = true;
+                self.toggle_window_floating(Some(window));
+            } else {
+                // Floating windows are never maximized.
+                return false;
+            }
+        }
+
+        let was_normal = self
+            .scrolling
+            .tiles()
+            .find(|tile| tile.window().id() == window)
+            .is_some_and(|tile| tile.window().pending_sizing_mode().is_normal());
+        let force_maximize = restore_to_floating;
+        let changed =
+            self.scrolling
+                .column_maximize_request(window, maximize, from_toggle, force_maximize);
+
+        if changed && maximize {
+            if let Some(tile) = self
+                .scrolling
+                .tiles_mut()
+                .find(|tile| tile.window().id() == window)
+            {
+                if was_normal && tile.window().pending_sizing_mode().is_column_maximized() {
+                    tile.restore_to_floating = restore_to_floating;
+                }
+            }
+        }
+
+        changed
+    }
+
+    pub fn set_column_maximized_direct(&mut self, window: &W::Id, maximize: bool) {
+        if self.floating.has_window(window) {
+            return;
+        }
+        self.scrolling.set_column_maximized_direct(window, maximize);
+    }
+
     pub fn toggle_window_floating(&mut self, id: Option<&W::Id>) {
         let active_id = self.active_window().map(|win| win.id().clone());
         let target_is_active = id.is_none_or(|id| Some(id) == active_id.as_ref());
@@ -1793,13 +1992,48 @@ impl<W: LayoutElement> Workspace<W> {
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         blocker: TransactionBlocker,
+        open_origin: Option<Point<f64, Logical>>,
+        open_icon_size: f64,
     ) {
-        self.floating
-            .start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
+        self.floating.start_close_animation_for_tile(
+            renderer,
+            snapshot,
+            tile_size,
+            tile_pos,
+            blocker,
+            open_origin,
+            open_icon_size,
+        );
     }
 
-    pub fn start_open_animation(&mut self, id: &W::Id) -> bool {
-        self.scrolling.start_open_animation(id) || self.floating.start_open_animation(id)
+    pub fn set_open_icon_size(&mut self, id: &W::Id, icon_size: f64) -> bool {
+        self.scrolling.set_open_icon_size(id, icon_size)
+            || self.floating.set_open_icon_size(id, icon_size)
+    }
+
+    pub fn start_placeholder_launch(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        self.scrolling.start_placeholder_launch(id, origin)
+            || self.floating.start_placeholder_launch(id, origin)
+    }
+
+    /// Reveals windows hidden behind a shell launch placeholder card.
+    pub fn finish_launch_placeholder(&mut self, id: Option<&W::Id>) -> bool {
+        let scrolling = self.scrolling.finish_launch_placeholder(id);
+        let floating = self.floating.finish_launch_placeholder(id);
+        scrolling || floating
+    }
+
+    pub fn start_open_animation(
+        &mut self,
+        id: &W::Id,
+        origin: Option<Point<f64, Logical>>,
+    ) -> bool {
+        self.scrolling.start_open_animation(id, origin)
+            || self.floating.start_open_animation(id, origin)
     }
 
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(&W, HitType)> {
@@ -1847,6 +2081,54 @@ impl<W: LayoutElement> Workspace<W> {
 
                 None
             })
+    }
+
+    /// The touch corner grip under `pos`, if the topmost tile there has one.
+    ///
+    /// Unlike [`Self::resize_edges_under`], this never falls through to a lower tile: the
+    /// first tile that contains the point owns it, so a window that is covered by another
+    /// (even where the covering one has no grip) never shows or accepts grips.
+    pub fn resize_handle_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(&W, super::resize_handle::ResizeHandle)> {
+        fn check<'a, W: LayoutElement>(
+            tile: &'a Tile<W>,
+            tile_pos: Point<f64, Logical>,
+            pos: Point<f64, Logical>,
+        ) -> Option<Option<(&'a W, super::resize_handle::ResizeHandle)>> {
+            let size = tile.tile_size().to_f64();
+            let pos_within_tile = pos - tile_pos;
+            if pos_within_tile.x < 0.
+                || pos_within_tile.y < 0.
+                || pos_within_tile.x >= size.w
+                || pos_within_tile.y >= size.h
+            {
+                return None;
+            }
+            Some(
+                tile.resize_handle_hit(pos_within_tile)
+                    .map(|h| (tile.window(), h)),
+            )
+        }
+
+        // Same order as window_under(): floating on top, then the scrolling columns.
+        if self.is_floating_visible() {
+            for (tile, tile_pos) in self.floating.tiles_with_render_positions() {
+                if let Some(hit) = check(tile, tile_pos, pos) {
+                    return hit;
+                }
+            }
+        }
+        for (tile, tile_pos, visible) in self.scrolling.tiles_with_render_positions() {
+            if !visible {
+                continue;
+            }
+            if let Some(hit) = check(tile, tile_pos, pos) {
+                return hit;
+            }
+        }
+        None
     }
 
     pub fn descendants_added(&mut self, id: &W::Id) -> bool {

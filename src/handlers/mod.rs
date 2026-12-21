@@ -67,6 +67,9 @@ use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
+    ContentHint, ContentPurpose,
+};
 use smithay::wayland::text_input::TextInputActivation;
 use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler};
 use smithay::wayland::xdg_activation::{
@@ -83,6 +86,11 @@ use crate::protocols::ext_workspace::{self, ExtWorkspaceHandler, ExtWorkspaceMan
 use crate::protocols::foreign_toplevel::{
     self, ForeignToplevelHandler, ForeignToplevelManagerState,
 };
+use smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
+use smithay::wayland::color::management::{
+    send_image_description_info, ColorManagementHandler, ColorManagementState, ImageDescription,
+};
+
 use crate::protocols::gamma_control::{GammaControlHandler, GammaControlManagerState};
 use crate::protocols::mutter_x11_interop::MutterX11InteropHandler;
 use crate::protocols::output_management::{OutputManagementHandler, OutputManagementManagerState};
@@ -90,6 +98,9 @@ use crate::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyMana
 use crate::protocols::xx_hotkey::{XxHotkeyHandler, XxHotkeyManagerState};
 use crate::utils::{output_size, send_scale_transform};
 
+// The blanket delegate_dispatch2!(State) lives in src/niri.rs (upstream) and
+// covers every Dispatch2/GlobalDispatch2 user-data type, including the
+// color-management protocol from the smithay HDR fork.
 pub const XDG_ACTIVATION_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl SeatHandler for State {
@@ -117,6 +128,14 @@ impl SeatHandler for State {
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client.clone());
         set_primary_focus(dh, seat, client);
+
+        // Smithay calls TextInputActivation::deactivated only for an explicit client disable or
+        // for the focused text-input object being destroyed; keyboard leave just clears the
+        // text-input focus internally. Report the loss here so shells never keep edit focus
+        // active after a window switch, lock, or focus loss.
+        self.niri.set_text_input_active(false);
+        // A tap that started in the old focus must not count as a retap in the new one.
+        self.niri.text_input_retap.cancel_touch();
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: keyboard::LedState) {
@@ -404,7 +423,26 @@ impl InputMethodHandler for State {
     }
 }
 
-impl TextInputActivation for State {}
+impl TextInputActivation for State {
+    fn activated(&mut self, _content_type: Option<(ContentHint, ContentPurpose)>) {
+        // Only a real text-input-v3 enable commit reaches this callback while the client has
+        // keyboard focus. Never report activation while a lock is requested or active.
+        self.niri
+            .set_text_input_active(!self.niri.is_locking_or_locked());
+    }
+
+    fn deactivated(&mut self) {
+        self.niri.set_text_input_active(false);
+    }
+
+    fn cursor_rectangle_changed(
+        &mut self,
+        surface: &WlSurface,
+        rect: Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
+    ) {
+        self.niri.on_text_input_cursor_rectangle(surface, rect);
+    }
+}
 
 impl KeyboardShortcutsInhibitHandler for State {
     fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
@@ -667,29 +705,51 @@ impl ForeignToplevelHandler for State {
     }
 
     fn activate(&mut self, wl_surface: WlSurface) {
-        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
-            let window = mapped.window.clone();
-            self.niri.layout.activate_window(&window);
-            self.niri.layer_shell_on_demand_focus = None;
-            self.niri.queue_redraw_all();
+        if self.niri.is_locked() {
+            return;
+        }
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
+            if mapped.is_minimized() {
+                self.restore_window(Some(mapped.id()), None, true);
+            } else {
+                let window = mapped.window.clone();
+                self.niri.layout.activate_window(&window);
+                self.niri.layer_shell_on_demand_focus = None;
+                self.niri.queue_redraw_all();
+            }
+        }
+    }
+
+    fn set_minimized(&mut self, wl_surface: WlSurface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
+            self.minimize_window(Some(mapped.id()));
+        }
+    }
+
+    fn unset_minimized(&mut self, wl_surface: WlSurface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
+            // Unminimizing does not imply activating the window.
+            self.restore_window(Some(mapped.id()), None, false);
         }
     }
 
     fn close(&mut self, wl_surface: WlSurface) {
-        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             mapped.toplevel().send_close();
         }
     }
 
     fn set_fullscreen(&mut self, wl_surface: WlSurface, wl_output: Option<WlOutput>) {
-        if let Some((mapped, current_output)) = self.niri.layout.find_window_and_output(&wl_surface)
+        if let Some((mapped, current_output)) =
+            self.niri.layout.find_managed_window_and_output(&wl_surface)
         {
             let window = mapped.window.clone();
+            let is_minimized = mapped.is_minimized();
 
             if let Some(requested_output) =
                 wl_output.and_then(|o| self.niri.output_from_resource(&o))
             {
-                if Some(&requested_output) != current_output {
+                if !is_minimized && Some(&requested_output) != current_output {
                     self.niri.layout.move_to_output(
                         Some(&window),
                         &requested_output,
@@ -704,23 +764,27 @@ impl ForeignToplevelHandler for State {
     }
 
     fn unset_fullscreen(&mut self, wl_surface: WlSurface) {
-        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
             self.niri.layout.set_fullscreen(&window, false);
         }
     }
 
     fn set_maximized(&mut self, wl_surface: WlSurface) {
-        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, true);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, true, false);
         }
     }
 
     fn unset_maximized(&mut self, wl_surface: WlSurface) {
-        if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
+        if let Some((mapped, _)) = self.niri.layout.find_managed_window_and_output(&wl_surface) {
             let window = mapped.window.clone();
-            self.niri.layout.set_maximized(&window, false);
+            self.niri
+                .layout
+                .set_column_maximized_request(&window, false, false);
         }
     }
 }
@@ -869,6 +933,37 @@ impl GammaControlHandler for State {
     }
 }
 
+impl ColorManagementHandler for State {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.niri.color_management_state
+    }
+
+    fn image_description_changed(&mut self, _surface: &WlSurface) {
+        // The stored description is picked up by the TTY render loop on the next frame, which
+        // reconciles HDR signalling. A redraw is already scheduled by the surface commit.
+    }
+
+    fn description_for_output(&mut self, output: &Output) -> ImageDescription {
+        self.niri.output_blend_description(output)
+    }
+
+    fn preferred_description_for_surface(&mut self, surface: &WlSurface) -> ImageDescription {
+        self.niri.preferred_surface_description(surface)
+    }
+
+    fn schedule_image_description_info(
+        &mut self,
+        info: WpImageDescriptionInfoV1,
+        desc: ImageDescription,
+    ) {
+        // Deferred to an idle so the destructor `done` event is sent after the creating request
+        // dispatch returns (see the trait method docs).
+        self.niri.event_loop.insert_idle(move |_state| {
+            send_image_description_info(&info, &desc);
+        });
+    }
+}
+
 struct UrgentOnlyMarker;
 
 impl XdgActivationHandler for State {
@@ -943,30 +1038,36 @@ impl XdgActivationHandler for State {
         surface: WlSurface,
     ) {
         if token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT {
-            if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(&surface) {
-                let window = mapped.window.clone();
-                match mapped.rules().on_xdg_activate {
-                    Some(niri_config::OnXdgActivate::Ignore) => {}
+            if let Some((mapped, _)) = self
+                .niri
+                .layout
+                .find_managed_window_and_output_mut(&surface)
+            {
+                let should_focus = match mapped.rules().on_xdg_activate {
+                    Some(niri_config::OnXdgActivate::Ignore) => false,
                     Some(niri_config::OnXdgActivate::SetUrgent) => {
                         mapped.set_urgent(true);
-                        self.niri.queue_redraw_all();
+                        false
                     }
-                    Some(niri_config::OnXdgActivate::Focus) => {
+                    Some(niri_config::OnXdgActivate::Focus) => true,
+                    None if token_data.user_data.get::<UrgentOnlyMarker>().is_some() => {
+                        mapped.set_urgent(true);
+                        false
+                    }
+                    None => true,
+                };
+                let window = mapped.window.clone();
+                let id = mapped.id();
+                let is_minimized = mapped.is_minimized();
+                if should_focus && !self.niri.is_locked() {
+                    if is_minimized {
+                        self.restore_window(Some(id), None, true);
+                    } else {
                         self.niri.layout.activate_window(&window);
                         self.niri.layer_shell_on_demand_focus = None;
-                        self.niri.queue_redraw_all();
-                    }
-                    None => {
-                        if token_data.user_data.get::<UrgentOnlyMarker>().is_some() {
-                            mapped.set_urgent(true);
-                            self.niri.queue_redraw_all();
-                        } else {
-                            self.niri.layout.activate_window(&window);
-                            self.niri.layer_shell_on_demand_focus = None;
-                            self.niri.queue_redraw_all();
-                        }
                     }
                 }
+                self.niri.queue_redraw_all();
             } else if let Some(unmapped) = self.niri.unmapped_windows.get_mut(&surface) {
                 unmapped.activation_token_data = Some(token_data);
             }

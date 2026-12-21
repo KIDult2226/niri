@@ -40,6 +40,7 @@ pub mod layout;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
+pub mod ssd_titlebar;
 pub mod utils;
 pub mod window_rule;
 pub mod workspace;
@@ -49,7 +50,9 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::Gestures;
+pub use crate::gestures::{
+    EdgeZoneWidth, Gestures, HorizontalSwipe, ShowTouchPoints, TouchscreenSwipe,
+};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -57,6 +60,9 @@ pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
 pub use crate::recent_windows::{MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows};
+pub use crate::ssd_titlebar::{
+    SsdButtonKind, SsdButtons, SsdTitleAlignment, SsdTitlebar, SsdTitlebarPart,
+};
 pub use crate::utils::FloatOrInt;
 use crate::utils::{expand_home_path, Flag, MergeWith as _};
 pub use crate::window_rule::{
@@ -646,6 +652,179 @@ mod tests {
         assert_eq!(config.input.keyboard.repeat_rate, 25);
     }
 
+    #[test]
+    fn gestures_debug_log() {
+        let parsed = do_parse(
+            r#"
+            gestures {
+                debug-log
+            }
+            "#,
+        );
+        assert!(parsed.gestures.debug_log);
+
+        // Off by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.debug_log);
+    }
+
+    #[test]
+    fn gestures_edge_and_corner_swipe_actions() {
+        use crate::binds::Action;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                    left { focus-column-left; }
+                }
+                touchscreen-corner-swipe {
+                    top-left { focus-column-right; }
+                    bottom-right { spawn "foo" "bar"; }
+                }
+            }
+            "#,
+        );
+        let gestures = &parsed.gestures;
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+        assert_eq!(
+            gestures.touchscreen_edge_swipe.left,
+            Some(Action::FocusColumnLeft)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.top_left,
+            Some(Action::FocusColumnRight)
+        );
+        assert_eq!(
+            gestures.touchscreen_corner_swipe.bottom_right,
+            Some(Action::Spawn(vec!["foo".to_string(), "bar".to_string()]))
+        );
+
+        // Unbound zones stay None; the other node stays entirely unbound.
+        assert_eq!(gestures.touchscreen_edge_swipe.top, None);
+        assert_eq!(gestures.touchscreen_edge_swipe.right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.top_right, None);
+        assert_eq!(gestures.touchscreen_corner_swipe.bottom_left, None);
+
+        // Both nodes are inert by default.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
+        assert!(!parsed.gestures.touchscreen_corner_swipe.any_bound());
+    }
+
+    #[test]
+    fn gestures_edge_swipe_scroll_column_actions() {
+        use crate::binds::Action;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    left { scroll-column-left; }
+                    right { scroll-column-right; }
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.left,
+            Some(Action::ScrollColumnLeft)
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.right,
+            Some(Action::ScrollColumnRight)
+        );
+    }
+
+    #[test]
+    fn gestures_continuous_bottom_overview_defaults_on_and_can_be_disabled() {
+        use crate::binds::Action;
+
+        // On by default: a bottom swipe drives the Overview even with nothing bound.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+
+        // Explicit opt-out keeps the old one-shot trigger.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview false
+                    bottom { toggle-overview; }
+                }
+            }
+            "#,
+        );
+        assert!(!parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_swipe.bottom,
+            Some(Action::ToggleOverview)
+        );
+
+        // Explicit opt-in with no bottom action bound.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-swipe {
+                    continuous-overview true
+                }
+            }
+            "#,
+        );
+        assert!(parsed.gestures.touchscreen_edge_swipe.continuous_overview);
+        assert!(!parsed.gestures.touchscreen_edge_swipe.any_bound());
+    }
+
+    #[test]
+    fn gestures_edge_zone_width_parsing_and_bounds() {
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(parsed.gestures.touchscreen_edge_zone_width, None);
+
+        // Sibling corner-only config still parses and keeps the legacy unset value.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-corner-swipe {
+                    top-left { focus-column-left; }
+                }
+            }
+            "#,
+        );
+        assert_eq!(parsed.gestures.touchscreen_edge_zone_width, None);
+        assert!(parsed.gestures.touchscreen_corner_swipe.top_left.is_some());
+
+        for width in [0, 1, 12, 48] {
+            let parsed = do_parse(&format!(
+                "gestures {{ touchscreen-edge-zone-width {width}; }}"
+            ));
+            assert_eq!(
+                parsed.gestures.touchscreen_edge_zone_width,
+                Some(EdgeZoneWidth(width))
+            );
+        }
+
+        for (text, message) in [
+            (
+                "gestures { touchscreen-edge-zone-width 49; }",
+                "between 0 and 48",
+            ),
+            (
+                "gestures { touchscreen-edge-zone-width -1; }",
+                "invalid digit",
+            ),
+            (
+                "gestures { touchscreen-edge-zone-width 12.5; }",
+                "only whole numbers",
+            ),
+        ] {
+            assert_parse_error(text, message);
+        }
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -1146,6 +1325,123 @@ mod tests {
     }
 
     #[test]
+    fn gestures_horizontal_swipe_mode() {
+        use crate::HorizontalSwipe;
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
+                }
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::ResizeColumn
+        );
+
+        // Default: horizontal swipes move the view.
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(
+            parsed.gestures.touchscreen_swipe.horizontal_swipe,
+            HorizontalSwipe::MoveView
+        );
+    }
+
+    #[test]
+    fn gestures_touchscreen_swipe_fingers() {
+        use crate::binds::Action;
+
+        // Default is 3.
+        let parsed = Config::parse_mem("").unwrap();
+        assert_eq!(parsed.gestures.touchscreen_swipe.fingers, 3);
+
+        // 4 is accepted, and the second-tier nodes keep parsing with it.
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 4
+                    tap { focus-column-left; }
+                    tap-more { toggle-overview; }
+                    swipe-more-down { close-window; }
+                    swipe-more-left { focus-column-left; }
+                    swipe-more-right { focus-column-right; }
+                }
+            }
+            "#,
+        );
+        let swipe = &parsed.gestures.touchscreen_swipe;
+        assert_eq!(swipe.fingers, 4);
+        assert_eq!(swipe.tap, Some(Action::FocusColumnLeft));
+        assert_eq!(swipe.tap_more, Some(Action::ToggleOverview));
+        assert_eq!(swipe.swipe_more_down, Some(Action::CloseWindow));
+        assert_eq!(swipe.swipe_more_up, None);
+        assert_eq!(swipe.swipe_more_left, Some(Action::FocusColumnLeft));
+        assert_eq!(swipe.swipe_more_right, Some(Action::FocusColumnRight));
+
+        // Anything outside 3..=4 is a hard parse error.
+        for text in [
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 2
+                }
+            }
+            "#,
+            r#"
+            gestures {
+                touchscreen-swipe {
+                    fingers 5
+                }
+            }
+            "#,
+        ] {
+            let err = Config::parse_mem(text).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("fingers must be 3 or 4"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn layout_touch_resize_handles() {
+        // Off by default, so existing configs keep their behavior.
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(!parsed.layout.touch_resize_handles);
+
+        // The bare flag turns it on.
+        let parsed = do_parse(
+            r#"
+            layout {
+                touch-resize-handles
+            }
+            "#,
+        );
+        assert!(parsed.layout.touch_resize_handles);
+    }
+
+    #[test]
+    fn y900_edge_zone_width_and_touch_resize_handles_parse_together() {
+        let parsed = do_parse(
+            r#"
+            gestures {
+                touchscreen-edge-zone-width 13
+            }
+            layout {
+                touch-resize-handles
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.touchscreen_edge_zone_width,
+            Some(EdgeZoneWidth(13))
+        );
+        assert!(parsed.layout.touch_resize_handles);
+    }
+
+    #[test]
     fn parse() {
         let parsed = do_parse(
             r##"
@@ -1237,6 +1533,9 @@ mod tests {
                 position x=10 y=20
                 mode "1920x1080@144"
                 max-bpc 10
+                hdr mode="on" {
+                    reference-luminance 203
+                }
                 variable-refresh-rate on-demand=true
                 background-color "rgba(25, 25, 102, 1.0)"
                 hot-corners {
@@ -1362,6 +1661,17 @@ mod tests {
                     trigger-width 10
                     max-speed 50
                 }
+                touchscreen-swipe {
+                    horizontal-swipe "resize-column"
+                }
+                touchscreen-edge-swipe {
+                    bottom { toggle-overview; }
+                }
+                touchscreen-corner-swipe {
+                    bottom-right { spawn-sh "foo"; }
+                }
+                show-touch-points "gestures"
+                debug-log
             }
 
             environment {
@@ -1674,6 +1984,18 @@ mod tests {
                                 _10,
                             ),
                         ),
+                        hdr: Some(
+                            Hdr {
+                                mode: On,
+                                windowed: false,
+                                reference_luminance: Some(
+                                    FloatOrInt(
+                                        203.0,
+                                    ),
+                                ),
+                            },
+                        ),
+                        color_lut: None,
                         mode: Some(
                             Mode {
                                 custom: false,
@@ -1721,6 +2043,8 @@ mod tests {
                         transform: Normal,
                         position: None,
                         max_bpc: None,
+                        hdr: None,
+                        color_lut: None,
                         mode: Some(
                             Mode {
                                 custom: true,
@@ -1749,6 +2073,8 @@ mod tests {
                         transform: Normal,
                         position: None,
                         max_bpc: None,
+                        hdr: None,
+                        color_lut: None,
                         mode: None,
                         modeline: Some(
                             Modeline {
@@ -1903,6 +2229,103 @@ mod tests {
                     inactive_gradient: None,
                     urgent_gradient: None,
                 },
+                ssd_titlebar: SsdTitlebar {
+                    height: 32.0,
+                    corner_radius: None,
+                    active_background: Color {
+                        r: 0.105882354,
+                        g: 0.105882354,
+                        b: 0.12156863,
+                        a: 0.81960785,
+                    },
+                    inactive_background: Color {
+                        r: 0.105882354,
+                        g: 0.105882354,
+                        b: 0.12156863,
+                        a: 0.61960787,
+                    },
+                    urgent_background: Color {
+                        r: 0.2901961,
+                        g: 0.16470589,
+                        b: 0.07058824,
+                        a: 0.8509804,
+                    },
+                    active_border: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.09411765,
+                    },
+                    inactive_border: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.050980393,
+                    },
+                    active_text: Color {
+                        r: 0.9019608,
+                        g: 0.88235295,
+                        b: 0.8980392,
+                        a: 1.0,
+                    },
+                    inactive_text: Color {
+                        r: 0.6901961,
+                        g: 0.67058825,
+                        b: 0.69803923,
+                        a: 1.0,
+                    },
+                    primary: Color {
+                        r: 0.8156863,
+                        g: 0.7372549,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                    danger: Color {
+                        r: 1.0,
+                        g: 0.7058824,
+                        b: 0.67058825,
+                        a: 1.0,
+                    },
+                    active_icon: Color {
+                        r: 0.9019608,
+                        g: 0.88235295,
+                        b: 0.8980392,
+                        a: 1.0,
+                    },
+                    inactive_icon: Color {
+                        r: 0.56078434,
+                        g: 0.5411765,
+                        b: 0.5764706,
+                        a: 1.0,
+                    },
+                    hover: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.101960786,
+                    },
+                    pressed: Color {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.18039216,
+                    },
+                    animation_ms: 140,
+                    buttons: SsdButtons(
+                        [
+                            Minimize,
+                            Maximize,
+                            Snap,
+                            Close,
+                        ],
+                    ),
+                    title_alignment: Left,
+                    font: "sans 10",
+                    padding: 10.0,
+                    button_spacing: 2.0,
+                    button_size: 24.0,
+                    icon_width: 1.5,
+                },
                 insert_hint: InsertHint {
                     off: false,
                     color: Color {
@@ -1971,6 +2394,7 @@ mod tests {
                 always_center_single_column: false,
                 empty_workspace_above_first: false,
                 default_column_display: Tabbed,
+                touch_resize_handles: false,
                 gaps: 8.0,
                 struts: Struts {
                     left: FloatOrInt(
@@ -2049,6 +2473,7 @@ mod tests {
                         ),
                     },
                     custom_shader: None,
+                    from_pointer: false,
                 },
                 window_close: WindowCloseAnim {
                     anim: Animation {
@@ -2067,6 +2492,8 @@ mod tests {
                     },
                     custom_shader: None,
                 },
+                window_minimize: None,
+                window_minimize_effect: Scale,
                 horizontal_view_movement: HorizontalViewMovementAnim(
                     Animation {
                         off: false,
@@ -2123,6 +2550,22 @@ mod tests {
                                 damping_ratio: 0.6,
                                 stiffness: 500,
                                 epsilon: 0.01,
+                            },
+                        ),
+                    },
+                ),
+                screen_rotation: ScreenRotationAnim(
+                    Animation {
+                        off: false,
+                        kind: Easing(
+                            EasingParams {
+                                duration_ms: 380,
+                                curve: CubicBezier(
+                                    0.36,
+                                    0.0,
+                                    0.18,
+                                    1.0,
+                                ),
                             },
                         ),
                     },
@@ -2188,6 +2631,47 @@ mod tests {
                     bottom_left: false,
                     bottom_right: false,
                 },
+                touchscreen_swipe: TouchscreenSwipe {
+                    off: false,
+                    fingers: 3,
+                    horizontal_swipe: ResizeColumn,
+                    tap: Some(
+                        MaximizeColumn,
+                    ),
+                    tap_more: None,
+                    swipe_more_down: None,
+                    swipe_more_up: None,
+                    swipe_more_left: None,
+                    swipe_more_right: None,
+                    hold: TouchscreenSwipeHold {
+                        left: None,
+                        right: None,
+                        up: None,
+                        down: None,
+                    },
+                },
+                touchscreen_edge_swipe: TouchscreenEdgeSwipe {
+                    bottom: Some(
+                        ToggleOverview,
+                    ),
+                    top: None,
+                    left: None,
+                    right: None,
+                    continuous_overview: true,
+                },
+                touchscreen_corner_swipe: TouchscreenCornerSwipe {
+                    top_left: None,
+                    top_right: None,
+                    bottom_left: None,
+                    bottom_right: Some(
+                        SpawnSh(
+                            "foo",
+                        ),
+                    ),
+                },
+                touchscreen_edge_zone_width: None,
+                show_touch_points: Gestures,
+                debug_log: true,
             },
             overview: Overview {
                 zoom: 0.5,
@@ -2385,6 +2869,7 @@ mod tests {
                     geometry_corner_radius: None,
                     clip_to_geometry: None,
                     baba_is_float: None,
+                    ssd_titlebar: None,
                     block_out_from: None,
                     variable_refresh_rate: Some(
                         FullscreenOnly,
