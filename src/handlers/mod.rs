@@ -94,6 +94,9 @@ use smithay::wayland::color::management::{
 use crate::protocols::gamma_control::{GammaControlHandler, GammaControlManagerState};
 use crate::protocols::mutter_x11_interop::MutterX11InteropHandler;
 use crate::protocols::output_management::{OutputManagementHandler, OutputManagementManagerState};
+use crate::protocols::output_power_management::{
+    OutputPowerManagementHandler, OutputPowerManagerState,
+};
 use crate::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::{XxHotkeyHandler, XxHotkeyManagerState};
 use crate::utils::{output_size, send_scale_transform};
@@ -1087,6 +1090,26 @@ impl OutputManagementHandler for State {
     fn apply_output_config(&mut self, config: niri_config::Outputs) {
         self.niri.config.borrow_mut().outputs = config;
         self.reload_output_config();
+    }
+}
+
+impl OutputPowerManagementHandler for State {
+    fn output_power_manager_state(&mut self) -> &mut OutputPowerManagerState {
+        &mut self.niri.output_power_manager_state
+    }
+
+    fn output_power_state(&self, output: &Output) -> Option<bool> {
+        self.niri
+            .output_exists(output)
+            .then_some(self.niri.monitors_active)
+    }
+
+    fn set_output_power(&mut self, _output: &Output, powered: bool) {
+        if powered {
+            self.niri.activate_monitors(&mut self.backend);
+        } else {
+            self.niri.deactivate_monitors(&mut self.backend);
+        }
     }
 }
 

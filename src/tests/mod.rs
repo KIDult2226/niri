@@ -18,6 +18,7 @@ mod minimize;
 mod minimize_animation;
 mod minimize_capture;
 mod minimize_ipc;
+mod output_power_management;
 mod pointer_warping;
 mod remove_output;
 mod screen_rotation;

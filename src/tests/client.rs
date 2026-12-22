@@ -56,6 +56,10 @@ use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
+use smithay::reexports::wayland_protocols_wlr::output_power_management::v1::client::{
+    zwlr_output_power_manager_v1::{self, ZwlrOutputPowerManagerV1},
+    zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
+};
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use wayland_backend::client::Backend;
@@ -106,6 +110,8 @@ pub struct State {
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
     pub virtual_pointer: Option<ZwlrVirtualPointerV1>,
+    pub output_power_manager: Option<ZwlrOutputPowerManagerV1>,
+    pub output_powers: Vec<OutputPower>,
     pub foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     pub foreign_toplevels: Vec<ForeignToplevel>,
     pub seat: Option<WlSeat>,
@@ -163,6 +169,12 @@ pub struct Popup {
     pub xdg_surface: XdgSurface,
     pub popup: XdgPopup,
     pub done: bool,
+}
+
+pub struct OutputPower {
+    pub control: ZwlrOutputPowerV1,
+    pub modes: Vec<bool>,
+    pub failed: bool,
 }
 
 pub struct ForeignToplevel {
@@ -402,6 +414,8 @@ impl Client {
             layer_shell: None,
             virtual_pointer_manager: None,
             virtual_pointer: None,
+            output_power_manager: None,
+            output_powers: Vec::new(),
             foreign_toplevel_manager: None,
             foreign_toplevels: Vec::new(),
             seat: None,
@@ -688,6 +702,22 @@ impl Client {
             .unwrap()
             .0
             .clone()
+    }
+
+    pub fn get_output_power(&mut self, output: &WlOutput) -> &mut OutputPower {
+        let manager = self
+            .state
+            .output_power_manager
+            .as_ref()
+            .expect("output power manager not bound")
+            .clone();
+        let control = manager.get_output_power(output, &self.state.qh, output.clone());
+        self.state.output_powers.push(OutputPower {
+            control,
+            modes: Vec::new(),
+            failed: false,
+        });
+        self.state.output_powers.last_mut().unwrap()
     }
 }
 
@@ -1182,6 +1212,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
                     let version = min(version, ZwlrVirtualPointerManagerV1::interface().version);
                     state.virtual_pointer_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwlrOutputPowerManagerV1::interface().name {
+                    let version = min(version, ZwlrOutputPowerManagerV1::interface().version);
+                    state.output_power_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WpColorManagerV1::interface().name {
                     let version = min(version, WpColorManagerV1::interface().version);
                     state.color_manager = Some(registry.bind(name, version, qh, ()));
@@ -1961,6 +1994,45 @@ impl Dispatch<XxHotkeyV1, ()> for State {
             xx_hotkey_v1::Event::Released { .. } => HotkeyEvent::Released,
         };
         state.hotkey_events.push(event);
+    }
+}
+
+impl Dispatch<ZwlrOutputPowerManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrOutputPowerManagerV1,
+        _event: zwlr_output_power_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<ZwlrOutputPowerV1, WlOutput> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrOutputPowerV1,
+        event: zwlr_output_power_v1::Event,
+        _data: &WlOutput,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let power = state
+            .output_powers
+            .iter_mut()
+            .find(|power| power.control == *proxy)
+            .unwrap();
+        match event {
+            zwlr_output_power_v1::Event::Mode { mode } => match mode.into_result() {
+                Ok(zwlr_output_power_v1::Mode::On) => power.modes.push(true),
+                Ok(zwlr_output_power_v1::Mode::Off) => power.modes.push(false),
+                _ => unreachable!(),
+            },
+            zwlr_output_power_v1::Event::Failed => power.failed = true,
+            _ => unreachable!(),
+        }
     }
 }
 
