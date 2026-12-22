@@ -174,6 +174,7 @@ use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
+use crate::protocols::output_power_management::OutputPowerManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
 use crate::render_helpers::blend::{
@@ -550,6 +551,7 @@ pub struct Niri {
     pub output_capture_source_state: OutputCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
     pub output_management_state: OutputManagementManagerState,
+    pub output_power_manager_state: OutputPowerManagerState,
     pub viewporter_state: ViewporterState,
     pub background_effect_state: BackgroundEffectState,
     pub xdg_foreign_state: XdgForeignState,
@@ -4614,6 +4616,8 @@ impl Niri {
         let mut output_management_state =
             OutputManagementManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
         output_management_state.on_config_changed(config_.outputs.clone());
+        let output_power_manager_state =
+            OutputPowerManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
         let screencopy_state =
             ScreencopyManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
         let image_capture_source_state = ImageCaptureSourceState::new();
@@ -4917,6 +4921,7 @@ impl Niri {
             foreign_toplevel_state,
             ext_workspace_state,
             output_management_state,
+            output_power_manager_state,
             screencopy_state,
             image_capture_source_state,
             output_capture_source_state,
@@ -5357,6 +5362,7 @@ impl Niri {
         self.global_space.unmap_output(output);
         self.reposition_outputs(None);
         self.gamma_control_manager_state.output_removed(output);
+        self.output_power_manager_state.output_removed(output);
 
         let state = self.output_state.remove(output).unwrap();
 
@@ -5494,6 +5500,7 @@ impl Niri {
             state.redraw_state.clear_scanout();
         }
         backend.set_monitors_active(false);
+        self.output_power_manager_state.notify_power(false);
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -5503,6 +5510,7 @@ impl Niri {
 
         self.monitors_active = true;
         backend.set_monitors_active(true);
+        self.output_power_manager_state.notify_power(true);
 
         self.queue_redraw_all();
     }
