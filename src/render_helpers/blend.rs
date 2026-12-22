@@ -345,8 +345,31 @@ pub fn set_frame_blend(
             })));
         }
         None => {
-            renderer.set_default_tex_program_override(None);
-            renderer.set_solid_color_transform(None);
+            if let Some(gamma) = gamma {
+                let program = Shaders::get(renderer).texture_hdr.clone();
+                if let Some(program) = program {
+                    let mut uniforms = vec![
+                        Uniform::new("niri_hdr_pq", 0.0f32),
+                        Uniform::new("niri_ref_lum_scale", 0.0f32),
+                        Uniform::new("niri_linear", 0.0f32),
+                        Uniform::new("niri_linear_scale", 0.0f32),
+                        Uniform::new("niri_linear_to_ref", 0.0f32),
+                        Uniform::new("niri_hdr_to_sdr", 0.0f32),
+                    ];
+                    push_gamma_uniform_values(&mut uniforms, Some(gamma));
+                    renderer.set_default_tex_program_override(Some((program, uniforms)));
+                    renderer.set_solid_color_transform(Some(Box::new(move |color| {
+                        srgb_with_gamma(color, gamma)
+                    })));
+                } else {
+                    warn!("SDR gamma texture shader missing; client gamma ramp will not be applied");
+                    renderer.set_default_tex_program_override(None);
+                    renderer.set_solid_color_transform(None);
+                }
+            } else {
+                renderer.set_default_tex_program_override(None);
+                renderer.set_solid_color_transform(None);
+            }
         }
     }
 }
@@ -408,6 +431,17 @@ pub fn srgb_to_pq_with_gamma(
         pq(b2020 * ref_lum_scale) * a,
         a,
     )
+}
+
+/// Applies the client gamma ramp in the electrical sRGB domain for solid-color draws on SDR
+/// outputs, mirroring the shader path in `hdr.frag`.
+pub fn srgb_with_gamma(color: Color32F, gamma: GammaLut) -> Color32F {
+    let a = color.a();
+    let unpremul = |c: f32| if a > 0. { c / a } else { c };
+    let r = sample_gamma_lut(&gamma, 0, unpremul(color.r())).clamp(0., 1.);
+    let g = sample_gamma_lut(&gamma, 1, unpremul(color.g())).clamp(0., 1.);
+    let b = sample_gamma_lut(&gamma, 2, unpremul(color.b())).clamp(0., 1.);
+    Color32F::new(r * a, g * a, b * a, a)
 }
 
 /// A surface-tree render element that knows how its content relates to the output blend space
