@@ -104,8 +104,15 @@ vec4 niri_blend(vec4 color) {
         return vec4(rgb * a, a);
     }
 
-    if (niri_hdr_pq < 0.5 && niri_linear < 0.5)
+    if (niri_hdr_pq < 0.5 && niri_linear < 0.5) {
+        if (niri_gamma_active > 0.5) {
+            float a = color.a;
+            vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;
+            rgb = niri_gamma_ramp(rgb);
+            return vec4(rgb * a, a);
+        }
         return color;
+    }
 
     float a = color.a;
     vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;

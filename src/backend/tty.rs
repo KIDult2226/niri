@@ -238,6 +238,19 @@ fn needs_dsi_handoff(compatible: &[u8], connector: &str) -> bool {
     connector == "DSI-1" && compatible.split(|&b| b == 0).any(|id| id == b"lenovo,y900")
 }
 
+/// Y900 external DP uses the DPU's DSPP-less mixers while the internal 4-DSC DSI panel owns
+/// all four DSPP blocks, so the KMS GAMMA_LUT cannot be programmed in hardware. Apply the
+/// wlr-gamma-control ramp in the blend shader for the external DP output instead.
+fn needs_shader_gamma(connector: &str) -> bool {
+    if !connector.starts_with("DP-") {
+        return false;
+    }
+    let Ok(compatible) = std::fs::read("/sys/firmware/devicetree/base/compatible") else {
+        return false;
+    };
+    compatible.split(|&b| b == 0).any(|id| id == b"lenovo,y900")
+}
+
 impl Drop for Tty {
     fn drop(&mut self) {
         let Ok(compatible) = std::fs::read("/sys/firmware/devicetree/base/compatible") else {
@@ -594,6 +607,9 @@ struct Surface {
     /// Latest `wlr-gamma-control-v1` ramp from clients. Kept while HDR is active so it can
     /// be applied in the blend shader instead of the (PQ-distorting) hardware LUT.
     client_gamma: Option<Vec<u16>>,
+    /// Apply client gamma ramps in the blend shader instead of KMS, for outputs whose CRTC
+    /// has no hardware color LUT (Y900 external DP on DSPP-less LM4-7).
+    shader_gamma: bool,
     /// Whether the CRTC `GAMMA_LUT` is currently bypassed because HDR is active.
     gamma_suppressed: bool,
     /// Panel backlight snapshot for SDR <-> HDR transitions.
@@ -2006,6 +2022,7 @@ impl Tty {
             gamma_props,
             pending_gamma_change: None,
             client_gamma: None,
+            shader_gamma: needs_shader_gamma(&surface_name_for_backlight),
             gamma_suppressed: false,
             backlight: BacklightController::discover(
                 std::path::Path::new("/sys/class/drm"),
@@ -2608,6 +2625,8 @@ impl Tty {
             .cache
             .sync(renderer.as_gles_renderer(), color_lut_path.as_deref());
         let lut_active = !blend_hdr && surface.color_lut.cache.gpu().is_some();
+        let shader_gamma =
+            surface.shader_gamma && !blend_hdr && surface.client_gamma.is_some();
         let active_lut_path = if lut_active {
             surface.color_lut.cache.active_path().map(str::to_owned)
         } else {
@@ -2663,14 +2682,16 @@ impl Tty {
             flags
         };
 
-        if lut_active {
+        if lut_active || shader_gamma {
             flags.remove(
                 FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
                     | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
                     | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
                     | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
             );
+        }
 
+        if lut_active {
             let gpu = surface.color_lut.cache.gpu().unwrap();
             let element = ColorLutElement::new(
                 surface.color_lut.id.clone(),
@@ -2684,12 +2705,14 @@ impl Tty {
         }
 
         // Hand them over to the DRM.
-        let gamma_lut = blend.and_then(|_| {
+        let gamma_lut = if blend.is_some() || shader_gamma {
             surface
                 .client_gamma
                 .as_deref()
                 .and_then(resample_gamma_ramp)
-        });
+        } else {
+            None
+        };
         set_frame_blend(renderer.as_gles_renderer(), blend, gamma_lut);
         let drm_compositor = &mut surface.compositor;
         let render_frame_result =
@@ -2887,6 +2910,11 @@ impl Tty {
 
         // Keep the client ramp even in HDR: the shader applies it, and leaving HDR restores it.
         surface.client_gamma = ramp.clone();
+
+        if surface.shader_gamma {
+            surface.pending_gamma_change = None;
+            return Ok(());
+        }
 
         let hdr_active = matches!(surface.last_blend, Some(Some(_)))
             || surface
@@ -3751,6 +3779,10 @@ impl GammaProps {
 /// frame that leaves HDR has flipped, i.e. after its VBlank.
 fn apply_pending_gamma(surface: &mut Surface, device: &DrmDevice) {
     if surface.pending_gamma_change.is_none() {
+        return;
+    }
+    if surface.shader_gamma {
+        surface.pending_gamma_change = None;
         return;
     }
     if surface
