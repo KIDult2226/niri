@@ -15,7 +15,7 @@ use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
 use super::shadow::Shadow;
 use super::{
     HitType, LayoutElement, LayoutElementRenderElement, LayoutElementRenderSnapshot, Options,
-    SizeFrac, RESIZE_ANIMATION_THRESHOLD,
+    SizeFrac, TouchGesturePreviewKind, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::resize_handle::{ResizeHandle, GRIP_RADIUS};
@@ -108,6 +108,17 @@ pub struct Tile<W: LayoutElement> {
 
     /// The animation of the tile's opacity.
     pub(super) alpha_animation: Option<AlphaAnimation>,
+
+    /// Active touchscreen action preview (four-finger down / pinch).
+    touch_gesture_preview: Option<TouchGesturePreviewKind>,
+    /// Progress of the active touchscreen action preview, 0..=1.
+    touch_gesture_progress: f64,
+    /// Opacity multiplier while previewing a touchscreen action.
+    touch_gesture_alpha: f64,
+    /// Visual offset while previewing a touchscreen action.
+    touch_gesture_offset: Point<f64, Logical>,
+    /// Animation returning a cancelled preview to rest.
+    touch_gesture_anim: Option<Animation>,
 
     /// Offset during the initial interactive move rubberband.
     pub(super) interactive_move_offset: Point<f64, Logical>,
@@ -268,6 +279,11 @@ impl<W: LayoutElement> Tile<W> {
             move_x_animation: None,
             move_y_animation: None,
             alpha_animation: None,
+            touch_gesture_preview: None,
+            touch_gesture_progress: 0.,
+            touch_gesture_alpha: 1.,
+            touch_gesture_offset: Point::from((0., 0.)),
+            touch_gesture_anim: None,
             interactive_move_offset: Point::from((0., 0.)),
             temporary_lift_y: 0.,
             unmap_snapshot: None,
@@ -554,6 +570,23 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
+        if self.touch_gesture_anim.is_some() {
+            let (progress, done) = {
+                let anim = self.touch_gesture_anim.as_mut().unwrap();
+                (anim.clamped_value().clamp(0., 1.), anim.is_done())
+            };
+            self.touch_gesture_progress = progress;
+            if done {
+                self.touch_gesture_anim = None;
+                self.touch_gesture_preview = None;
+                self.touch_gesture_progress = 0.;
+                self.touch_gesture_alpha = 1.;
+                self.touch_gesture_offset = Point::from((0., 0.));
+            } else {
+                self.apply_touch_gesture_visual();
+            }
+        }
+
         let Self {
             window,
             ssd,
@@ -586,6 +619,7 @@ impl<W: LayoutElement> Tile<W> {
                 .ssd
                 .as_ref()
                 .is_some_and(|ssd| ssd.are_animations_ongoing())
+            || self.touch_gesture_anim.is_some()
     }
 
     pub fn is_moving_between_workspaces(&self) -> bool {
@@ -1353,6 +1387,66 @@ impl<W: LayoutElement> Tile<W> {
             .request_size(size, SizingMode::Fullscreen, animate, transaction);
     }
 
+    /// Set the visual progress of a touchscreen close/fullscreen preview.
+    pub(super) fn set_touch_gesture_preview(
+        &mut self,
+        kind: TouchGesturePreviewKind,
+        progress: f64,
+    ) {
+        let progress = progress.clamp(0., 1.);
+        self.touch_gesture_preview = Some(kind);
+        self.touch_gesture_progress = progress;
+        self.touch_gesture_anim = None;
+        self.apply_touch_gesture_visual();
+    }
+
+    fn apply_touch_gesture_visual(&mut self) {
+        let Some(kind) = self.touch_gesture_preview else {
+            self.touch_gesture_alpha = 1.;
+            self.touch_gesture_offset = Point::from((0., 0.));
+            return;
+        };
+        let p = self.touch_gesture_progress.clamp(0., 1.);
+        let (alpha, offset_y) = match kind {
+            TouchGesturePreviewKind::Close => (1. - 0.92 * p, 64. * p),
+            TouchGesturePreviewKind::ExitFullscreen => (1. - 0.55 * p, 72. * p),
+            TouchGesturePreviewKind::EnterFullscreen => (1. - 0.12 * p, -28. * p),
+        };
+        self.touch_gesture_alpha = alpha.max(0.05);
+        self.touch_gesture_offset = Point::from((0., offset_y));
+    }
+
+    pub(super) fn clear_touch_gesture_preview(&mut self) {
+        self.touch_gesture_preview = None;
+        self.touch_gesture_progress = 0.;
+        self.touch_gesture_anim = None;
+        self.apply_touch_gesture_visual();
+    }
+
+    /// Animate a cancelled preview back to rest.
+    pub(super) fn cancel_touch_gesture_preview(&mut self) {
+        if self.touch_gesture_preview.is_none() {
+            return;
+        }
+        let config = self.options.animations.window_movement.0;
+        let from = self.touch_gesture_progress;
+        self.touch_gesture_anim = Some(Animation::new(
+            self.clock.clone(),
+            from,
+            0.,
+            0.,
+            config,
+        ));
+    }
+
+    pub(super) fn touch_gesture_preview(&self) -> Option<TouchGesturePreviewKind> {
+        self.touch_gesture_preview
+    }
+
+    pub(super) fn touch_gesture_progress(&self) -> f64 {
+        self.touch_gesture_progress
+    }
+
     pub fn min_size_nonfullscreen(&self) -> Size<f64, Logical> {
         let mut size = self.window.min_size().to_f64();
 
@@ -1865,11 +1959,13 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         let scale = Scale::from(self.scale);
+        let location = location + self.touch_gesture_offset;
 
         let tile_alpha = self
             .alpha_animation
             .as_ref()
-            .map_or(1., |alpha| alpha.anim.clamped_value()) as f32;
+            .map_or(1., |alpha| alpha.anim.clamped_value()) as f32
+            * self.touch_gesture_alpha as f32;
 
         let mut pushed = false;
         self.window().set_offscreen_data(None);

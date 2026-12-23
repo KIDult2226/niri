@@ -37,6 +37,10 @@ const TAP_MAX_DURATION: Duration = Duration::from_millis(250);
 /// libinput's long-press timeout; quick deliberate swipes cross the threshold far faster.
 const HOLD_THRESHOLD: Duration = Duration::from_millis(400);
 
+/// Radial spread change (logical pixels, average distance from the centroid)
+/// required to classify four or more fingers as a pinch instead of a swipe.
+const PINCH_THRESHOLD_PX: f64 = 12.0;
+
 /// Default minimum number of simultaneous touch points required to start a gesture.
 #[cfg(test)]
 const DEFAULT_MIN_FINGERS: usize = 3;
@@ -86,6 +90,21 @@ pub enum GestureEvent {
         fingers: usize,
         timestamp: Duration,
     },
+    /// Four or five fingers pinched/spread past the radial threshold.
+    PinchBegin {
+        /// Current radial spread divided by the start spread.
+        scale: f64,
+        fingers: usize,
+        timestamp: Duration,
+    },
+    /// Ongoing pinch/spread motion.
+    PinchUpdate {
+        scale: f64,
+        delta_scale: f64,
+        timestamp: Duration,
+    },
+    /// The pinch ended with the tracked finger lifting.
+    PinchEnd { timestamp: Duration },
     Cancel,
 }
 
@@ -121,6 +140,12 @@ pub struct TouchSwipeGestureTracker {
     recognize_started: Option<Duration>,
     /// Maximum simultaneous fingers seen during the current touch sequence.
     max_slots: usize,
+    /// Whether the active gesture is a four/five-finger pinch.
+    pinch: bool,
+    /// Average distance from the centroid at recognition start.
+    start_spread: f64,
+    /// Average distance from the centroid at the previous active motion.
+    prev_spread: f64,
     /// Emit the `gesture-debug:` event stream (see `gestures { debug-log }`).
     debug_log: bool,
 }
@@ -138,6 +163,9 @@ impl TouchSwipeGestureTracker {
             first_down: None,
             recognize_started: None,
             max_slots: 0,
+            pinch: false,
+            start_spread: 0.,
+            prev_spread: 0.,
             debug_log,
         }
     }
@@ -235,6 +263,9 @@ impl TouchSwipeGestureTracker {
             self.tracked_slots = self.slots.keys().copied().collect();
             self.start_positions = self.slots.clone();
             self.prev_centroid = self.centroid_of_tracked();
+            self.start_spread = self.spread_of_tracked();
+            self.prev_spread = self.start_spread;
+            self.pinch = false;
             self.recognize_started = Some(timestamp);
             gesture_debug!(
                 self,
@@ -249,6 +280,8 @@ impl TouchSwipeGestureTracker {
             // count and the centroid).
             self.tracked_slots.push(slot);
             self.start_positions.insert(slot, pos);
+            self.start_spread = self.spread_of_tracked();
+            self.prev_spread = self.spread_of_tracked();
             gesture_debug!(
                 self,
                 "late join: slot={} now tracking {} fingers",
@@ -296,6 +329,27 @@ impl TouchSwipeGestureTracker {
                 if !self.tracked_slots.contains(&slot) {
                     return None;
                 }
+
+                if self.pinch {
+                    let spread = self.spread_of_tracked();
+                    let delta_scale = if self.prev_spread > 0. {
+                        spread / self.prev_spread
+                    } else {
+                        1.
+                    };
+                    let scale = if self.start_spread > 0. {
+                        spread / self.start_spread
+                    } else {
+                        1.
+                    };
+                    self.prev_spread = spread;
+                    return Some(GestureEvent::PinchUpdate {
+                        scale,
+                        delta_scale,
+                        timestamp,
+                    });
+                }
+
                 let centroid = self.centroid_of_tracked();
                 let dx = centroid.x - self.prev_centroid.x;
                 let dy = centroid.y - self.prev_centroid.y;
@@ -325,8 +379,13 @@ impl TouchSwipeGestureTracker {
                         self.slots.len()
                     );
                     trace!("touch_swipe: tracked slot lifted, ending gesture");
+                    let pinch = self.pinch;
                     self.reset_internal();
-                    Some(GestureEvent::End { timestamp })
+                    if pinch {
+                        Some(GestureEvent::PinchEnd { timestamp })
+                    } else {
+                        Some(GestureEvent::End { timestamp })
+                    }
                 } else {
                     gesture_debug!(
                         self,
@@ -393,6 +452,9 @@ impl TouchSwipeGestureTracker {
         self.first_down = None;
         self.recognize_started = None;
         self.max_slots = 0;
+        self.pinch = false;
+        self.start_spread = 0.;
+        self.prev_spread = 0.;
         // min_fingers and debug_log are intentionally preserved across resets.
     }
 
@@ -412,6 +474,45 @@ impl TouchSwipeGestureTracker {
             }
         }
         Point::from((sum_x / n, sum_y / n))
+    }
+
+    /// Compute the average distance from the centroid of all tracked slots.
+    fn spread_of_tracked(&self) -> f64 {
+        let n = self.tracked_slots.len() as f64;
+        if n == 0. {
+            return 0.;
+        }
+        let centroid = self.centroid_of_tracked();
+        self.tracked_slots
+            .iter()
+            .filter_map(|slot| self.slots.get(slot))
+            .map(|pos| ((pos.x - centroid.x).powi(2) + (pos.y - centroid.y).powi(2)).sqrt())
+            .sum::<f64>()
+            / n
+    }
+
+    /// Average distance from the centroid at the moment recognition began.
+    fn spread_of_start(&self) -> f64 {
+        let n = self.tracked_slots.len() as f64;
+        if n == 0. {
+            return 0.;
+        }
+        let mut cx = 0.;
+        let mut cy = 0.;
+        for slot in &self.tracked_slots {
+            if let Some(pos) = self.start_positions.get(slot) {
+                cx += pos.x;
+                cy += pos.y;
+            }
+        }
+        cx /= n;
+        cy /= n;
+        self.tracked_slots
+            .iter()
+            .filter_map(|slot| self.start_positions.get(slot))
+            .map(|pos| ((pos.x - cx).powi(2) + (pos.y - cy).powi(2)).sqrt())
+            .sum::<f64>()
+            / n
     }
 
     /// Check whether cumulative movement of the centroid exceeds the threshold.
@@ -436,6 +537,50 @@ impl TouchSwipeGestureTracker {
         let dx = centroid.x - start_centroid.x;
         let dy = centroid.y - start_centroid.y;
         let dist_sq = dx * dx + dy * dy;
+
+        // Four or five fingers moving radially are a pinch/spread, not a swipe.
+        // Require every tracked finger to have moved from its own start so a
+        // translation delivered slot-by-slot (touches arrive as separate motion
+        // events) cannot transiently look radial.
+        let spread = self.spread_of_tracked();
+        let start_spread = self.spread_of_start();
+        let spread_delta = spread - start_spread;
+        let all_fingers_moved = !self.tracked_slots.is_empty()
+            && self.tracked_slots.iter().all(|slot| {
+                self.start_positions
+                    .get(slot)
+                    .zip(self.slots.get(slot))
+                    .is_some_and(|(start, now)| (now.x - start.x).hypot(now.y - start.y) > 4.)
+            });
+        if self.tracked_slots.len() >= 4
+            && all_fingers_moved
+            && start_spread > 1.
+            && spread_delta.abs() >= PINCH_THRESHOLD_PX
+            && spread_delta.abs() > dx.hypot(dy)
+        {
+            self.phase = Phase::Active;
+            self.pinch = true;
+            self.start_spread = start_spread;
+            self.prev_spread = spread;
+            self.direction = SwipeDirection::Horizontal;
+            let scale = spread / start_spread;
+            debug!(
+                "touch_swipe: pinch recognized with {} fingers, scale {scale:.3}",
+                self.tracked_slots.len()
+            );
+            gesture_debug!(
+                self,
+                "recognized: pinch fingers={} scale={:.3} t={:?}",
+                self.tracked_slots.len(),
+                scale,
+                timestamp
+            );
+            return Some(GestureEvent::PinchBegin {
+                scale,
+                fingers: self.tracked_slots.len(),
+                timestamp,
+            });
+        }
 
         if dist_sq < GESTURE_THRESHOLD_PX * GESTURE_THRESHOLD_PX {
             return None;
@@ -945,4 +1090,75 @@ mod tests {
             other => panic!("expected Begin, got {other:?}"),
         }
     }
+    #[test]
+    fn four_finger_pinch_recognizes_inward_and_emits_scale_updates() {
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        // Four fingers in a 2x2 square around (150, 150); start spread = 10*sqrt(2)? average radial ~14.14.
+        tracker.touch_down(slot(0), pt(120.0, 120.0), ts(0));
+        tracker.touch_down(slot(1), pt(180.0, 120.0), ts(0));
+        tracker.touch_down(slot(2), pt(120.0, 180.0), ts(0));
+        tracker.touch_down(slot(3), pt(180.0, 180.0), ts(0));
+        // Move all fingers inward by 12px on each axis: radial spread drops ~12px (> threshold).
+        tracker.touch_motion(slot(0), pt(132.0, 132.0), ts(20));
+        tracker.touch_motion(slot(1), pt(168.0, 132.0), ts(20));
+        tracker.touch_motion(slot(2), pt(132.0, 168.0), ts(20));
+        let begin = tracker.touch_motion(slot(3), pt(168.0, 168.0), ts(20));
+        match begin {
+            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
+                assert_eq!(fingers, 4);
+                assert!(scale < 1.0);
+            }
+            other => panic!("expected PinchBegin, got {other:?}"),
+        }
+        assert!(tracker.is_active());
+        let update = tracker.touch_motion(slot(0), pt(140.0, 140.0), ts(30));
+        match update {
+            Some(GestureEvent::PinchUpdate { scale, delta_scale, .. }) => {
+                assert!(scale < 1.0);
+                assert!(delta_scale < 1.0);
+            }
+            other => panic!("expected PinchUpdate, got {other:?}"),
+        }
+        let end = tracker.touch_up(slot(0), ts(40));
+        assert!(matches!(end, Some(GestureEvent::PinchEnd { .. })));
+        assert!(tracker.is_idle());
+    }
+
+    #[test]
+    fn four_finger_translation_is_not_a_pinch() {
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(160.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(100.0, 160.0), ts(0));
+        tracker.touch_down(slot(3), pt(160.0, 160.0), ts(0));
+        // Translate all four fingers right; spread unchanged, centroid moves.
+        // Because motion arrives slot-by-slot, recognition may happen before
+        // the last finger's event; it must become a swipe, never a pinch.
+        let moves = [
+            (slot(0), pt(130.0, 100.0)),
+            (slot(1), pt(190.0, 100.0)),
+            (slot(2), pt(130.0, 160.0)),
+            (slot(3), pt(190.0, 160.0)),
+        ];
+        let mut saw_begin = false;
+        for (s, pos) in moves {
+            if let Some(ev) = tracker.touch_motion(s, pos, ts(20)) {
+                if !saw_begin {
+                    assert!(matches!(
+                        ev,
+                        GestureEvent::Begin {
+                            direction: SwipeDirection::Horizontal,
+                            fingers: 4,
+                            ..
+                        }
+                    ), "unexpected first event {ev:?}");
+                    saw_begin = true;
+                } else {
+                    assert!(matches!(ev, GestureEvent::Update { .. }), "unexpected {ev:?}");
+                }
+            }
+        }
+        assert!(saw_begin);
+    }
+
 }

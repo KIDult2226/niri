@@ -339,7 +339,7 @@ fn tap_at_the_bottom_edge_still_reaches_the_client() {
 }
 
 #[test]
-fn discrete_edge_trigger_cancels_the_touch_and_still_runs_the_action() {
+fn fixed_bottom_swipe_enters_overview_and_ignores_custom_action() {
     let mut f = setup_with("bottom { toggle-window-floating; }");
     let client = f.add_client();
     let (id, surface) = map_window(&mut f, client);
@@ -353,15 +353,19 @@ fn discrete_edge_trigger_cancels_the_touch_and_still_runs_the_action() {
         "the window under the finger must receive the touch down: {events:?}"
     );
 
-    // 120 px inward past the 40 px trigger: the discrete action fires and the
-    // rest of the stroke is swallowed.
+    // 120 px inward past the start threshold: the fixed bottom gesture pulls
+    // the Overview out continuously and does not run the old custom action.
     touch_motion(&mut f, slot(0), down - Point::from((0., 120.)), 20_000);
 
     let events = client_touch_events(&mut f, client, &surface);
     assert_cancelled(&events);
     assert!(
-        is_floating(&mut f, id),
-        "the bound action must still run after the cancel"
+        f.niri().touch_edge_overview_output.is_some(),
+        "bottom swipe must enter continuous overview"
+    );
+    assert!(
+        !is_floating(&mut f, id),
+        "custom bottom action must be ignored by fixed gestures"
     );
     assert!(
         f.niri().seat.get_touch().unwrap().is_grabbed(),

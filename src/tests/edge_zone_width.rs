@@ -655,7 +655,13 @@ fn explicit_zero_disables_edges_but_keeps_multi_finger_gesture() {
     touch_up(&mut f, slot(0), 20_000);
     assert!(!is_floating(&mut f, id));
 
-    // Three-finger tap still works (multi-finger tracker unaffected).
+    // Three-finger tap still works (multi-finger tracker unaffected); the
+    // configurable tap action is ignored by the fixed gesture table and
+    // maximizes the focused column instead.
+    let before_tap = {
+        let (_, size) = tile_pos_size(&mut f, id);
+        size.w
+    };
     let center = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
     touch_down(&mut f, slot(0), center, 30_000);
     touch_down(&mut f, slot(1), center + Point::from((20., 0.)), 31_000);
@@ -663,10 +669,15 @@ fn explicit_zero_disables_edges_but_keeps_multi_finger_gesture() {
     touch_up(&mut f, slot(0), 40_000);
     touch_up(&mut f, slot(1), 41_000);
     touch_up(&mut f, slot(2), 42_000);
+    let after_tap = {
+        let (_, size) = tile_pos_size(&mut f, id);
+        size.w
+    };
     assert!(
-        is_floating(&mut f, id),
-        "multi-finger tap must still work with width 0"
+        after_tap != before_tap,
+        "three-finger tap must toggle maximize with fixed gestures: {before_tap} -> {after_tap}"
     );
+    assert!(!is_floating(&mut f, id));
 }
 
 #[test]
