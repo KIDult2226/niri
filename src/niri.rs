@@ -697,6 +697,8 @@ pub struct Niri {
     /// Action deferred by a discrete touch gesture grab, to be run from
     /// `on_touch_up` after all grab callbacks (and their locks) have returned.
     pub pending_touch_action: Option<niri_config::Action>,
+    /// Pending single four-finger tap (maximize), cancelled by a double tap.
+    pub pending_four_finger_tap: Option<smithay::reexports::calloop::RegistrationToken>,
     /// A multi-finger touchscreen gesture owns the touch stream: client
     /// delivery is suspended (already-delivered touches were cancelled) until
     /// the last finger lifts, so apps don't pinch-zoom or drag-select from the
@@ -5010,6 +5012,7 @@ impl Niri {
             touch_edge_overview_output: None,
             touch_edge_zone_output: None,
             pending_touch_action: None,
+            pending_four_finger_tap: None,
             touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),

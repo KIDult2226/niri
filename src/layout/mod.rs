@@ -662,6 +662,14 @@ struct OverviewGesture {
     value: f64,
 }
 
+/// Kind of action previewed by a four-finger/pinch touchscreen gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchGesturePreviewKind {
+    Close,
+    ExitFullscreen,
+    EnterFullscreen,
+}
+
 /// Layer of windows to render.
 #[derive(Clone, Copy)]
 pub enum RenderLayer {
@@ -4152,6 +4160,66 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Whether the focused window is (or is becoming) real fullscreen.
+    pub fn focused_window_is_fullscreen(&self) -> bool {
+        self.focus()
+            .is_some_and(|win| win.pending_sizing_mode().is_fullscreen())
+    }
+
+    /// Set the progress of a touchscreen close/fullscreen preview on a window.
+    pub fn set_touch_gesture_preview(
+        &mut self,
+        window: &W::Id,
+        kind: TouchGesturePreviewKind,
+        progress: f64,
+    ) -> bool {
+        let Some(tile) = self
+            .workspaces_mut()
+            .flat_map(|ws| ws.tiles_mut())
+            .find(|tile| tile.window().id() == window)
+        else {
+            return false;
+        };
+        tile.set_touch_gesture_preview(kind, progress);
+        true
+    }
+
+    /// Clear a gesture preview immediately (after commit).
+    pub fn clear_touch_gesture_preview(&mut self, window: &W::Id) {
+        if let Some(tile) = self
+            .workspaces_mut()
+            .flat_map(|ws| ws.tiles_mut())
+            .find(|tile| tile.window().id() == window)
+        {
+            tile.clear_touch_gesture_preview();
+        }
+    }
+
+    /// Animate a cancelled gesture preview back to rest.
+    pub fn cancel_touch_gesture_preview(&mut self, window: &W::Id) {
+        if let Some(tile) = self
+            .workspaces_mut()
+            .flat_map(|ws| ws.tiles_mut())
+            .find(|tile| tile.window().id() == window)
+        {
+            tile.cancel_touch_gesture_preview();
+        }
+    }
+
+    /// Read back the preview state for tests and gesture handoff.
+    pub fn touch_gesture_preview_state(
+        &self,
+        window: &W::Id,
+    ) -> Option<(TouchGesturePreviewKind, f64)> {
+        self.workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .find(|tile| tile.window().id() == window)
+            .and_then(|tile| {
+                tile.touch_gesture_preview()
+                    .map(|kind| (kind, tile.touch_gesture_progress()))
+            })
+    }
+
     pub fn workspace_switch_gesture_begin(&mut self, output: &Output, is_touchpad: bool) {
         let monitors = match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => monitors,
@@ -4233,6 +4301,13 @@ impl<W: LayoutElement> Layout<W> {
 
                 ws.view_offset_gesture_begin(is_touchpad);
             }
+        }
+    }
+
+    /// Make the active view-offset gesture rubber-band at the first/last column.
+    pub fn view_offset_gesture_enable_edge_rubber_band(&mut self) {
+        for ws in self.workspaces_mut() {
+            ws.view_offset_gesture_enable_edge_rubber_band();
         }
     }
 

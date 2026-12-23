@@ -2204,6 +2204,10 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.view_offset_gesture_begin(is_touchpad);
     }
 
+    pub fn view_offset_gesture_enable_edge_rubber_band(&mut self) {
+        self.scrolling.view_offset_gesture_enable_edge_rubber_band();
+    }
+
     pub fn view_offset_gesture_update(
         &mut self,
         delta_x: f64,

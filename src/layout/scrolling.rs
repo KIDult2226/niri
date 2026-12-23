@@ -18,6 +18,7 @@ use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
+use crate::rubber_band::RubberBand;
 use crate::layout::{RenderLayer, SizingMode};
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
@@ -133,6 +134,8 @@ pub(super) struct ViewGesture {
     stationary_view_offset: f64,
     /// Whether the gesture is controlled by the touchpad.
     is_touchpad: bool,
+    /// Whether out-of-bounds travel rubber-bands at the first/last column.
+    edge_rubber_band: bool,
 
     // If this gesture is for drag-and-drop scrolling, this is the last event's unadjusted
     // timestamp.
@@ -3430,10 +3433,19 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             delta_from_tracker: self.view_offset.current(),
             stationary_view_offset: self.view_offset.stationary(),
             is_touchpad,
+            edge_rubber_band: false,
             dnd_last_event_time: None,
             dnd_nonzero_start_time: None,
         };
         self.view_offset = ViewOffset::Gesture(gesture);
+    }
+
+    /// Make a single-finger edge scroll resist past the first/last column and
+    /// spring back on release instead of wrapping/swapping windows.
+    pub fn view_offset_gesture_enable_edge_rubber_band(&mut self) {
+        if let ViewOffset::Gesture(gesture) = &mut self.view_offset {
+            gesture.edge_rubber_band = true;
+        }
     }
 
     pub fn dnd_scroll_gesture_begin(&mut self) {
@@ -3453,6 +3465,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             delta_from_tracker: self.view_offset.current(),
             stationary_view_offset: self.view_offset.stationary(),
             is_touchpad: false,
+            edge_rubber_band: false,
             dnd_last_event_time: Some(self.clock.now_unadjusted()),
             dnd_nonzero_start_time: None,
         };
@@ -3483,7 +3496,26 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             1.
         };
         let pos = gesture.tracker.pos() * norm_factor;
-        let view_offset = pos + gesture.delta_from_tracker;
+        let raw_offset = pos + gesture.delta_from_tracker;
+        let mut view_offset = raw_offset;
+
+        if gesture.edge_rubber_band && !self.columns.is_empty() {
+            let at_left = self.active_column_idx == 0
+                && raw_offset < gesture.stationary_view_offset;
+            let at_right = self.active_column_idx + 1 >= self.columns.len()
+                && raw_offset > gesture.stationary_view_offset;
+            if at_left || at_right {
+                let band = RubberBand {
+                    stiffness: 0.55,
+                    limit: (self.working_area.size.w * 0.18).max(48.),
+                };
+                let excess = (raw_offset - gesture.stationary_view_offset).abs();
+                let banded = band.band(excess);
+                view_offset = gesture.stationary_view_offset
+                    + (raw_offset - gesture.stationary_view_offset).signum() * banded;
+            }
+        }
+
         gesture.current_view_offset = view_offset;
 
         Some(true)
@@ -3586,18 +3618,37 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         } else {
             1.
         };
-        let velocity = gesture.tracker.velocity() * norm_factor;
+        let mut velocity = gesture.tracker.velocity() * norm_factor;
         let pos = gesture.tracker.pos() * norm_factor;
-        let current_view_offset = pos + gesture.delta_from_tracker;
+        let raw_current = pos + gesture.delta_from_tracker;
 
         if self.columns.is_empty() {
-            self.view_offset = ViewOffset::Static(current_view_offset);
+            self.view_offset = ViewOffset::Static(gesture.current_view_offset);
             return true;
         }
 
+        // At the first/last column an outward edge drag is a rubber band: the
+        // window nudges with the finger, then springs back instead of wrapping
+        // or swapping windows. Fast swipes also rebound quickly (velocity 0).
+        let boundary_outward = gesture.edge_rubber_band
+            && ((self.active_column_idx == 0
+                && raw_current < gesture.stationary_view_offset)
+                || (self.active_column_idx + 1 >= self.columns.len()
+                    && raw_current > gesture.stationary_view_offset));
+        let current_view_offset = if boundary_outward {
+            velocity = 0.;
+            gesture.current_view_offset
+        } else {
+            raw_current
+        };
+
         // Figure out where the gesture would stop after deceleration.
         let end_pos = gesture.tracker.projected_end_pos() * norm_factor;
-        let target_view_offset = end_pos + gesture.delta_from_tracker;
+        let target_view_offset = if boundary_outward {
+            gesture.stationary_view_offset
+        } else {
+            end_pos + gesture.delta_from_tracker
+        };
 
         let active_col_x = self.column_x(self.active_column_idx);
         let current_view_pos = active_col_x + current_view_offset;

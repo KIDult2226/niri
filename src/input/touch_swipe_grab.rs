@@ -11,6 +11,7 @@ use smithay::output::Output;
 use smithay::utils::{IsAlive, Logical, Point};
 
 use crate::input::touch_swipe_tracker::{GestureEvent, SwipeDirection, TouchSwipeGestureTracker};
+use crate::layout::TouchGesturePreviewKind;
 use crate::niri::State;
 use crate::utils::ResizeEdge;
 
@@ -32,6 +33,35 @@ enum GestureState {
     /// Discrete gesture (bound quick flick): swallow events and run the pending
     /// action when the gesture completes.
     Discrete,
+    /// Four-finger vertical drag: close / un/fullscreen with live progress.
+    FixedWindowVertical,
+    /// Four/five-finger pinch: close / un/fullscreen with live progress.
+    FixedWindowPinch,
+}
+
+#[derive(Debug)]
+struct WindowGestureState {
+    window: Window,
+    kind: TouchGesturePreviewKind,
+    progress: f64,
+}
+
+/// How far the tracked gesture must travel before it commits the previewed action.
+const WINDOW_GESTURE_COMMIT_PROGRESS: f64 = 0.35;
+/// Pixels of four-finger vertical travel that map to progress 1.
+const WINDOW_GESTURE_DISTANCE_PX: f64 = 140.0;
+/// Pinch scale change already consumed by the recognizer's dead zone and the
+/// remaining scale travel mapped to progress 1, so merely crossing the pinch
+/// recognition threshold never commits a window action by itself.
+const WINDOW_GESTURE_PINCH_DEADZONE: f64 = 0.08;
+const WINDOW_GESTURE_PINCH_TRAVEL: f64 = 0.22;
+
+pub(crate) fn pinch_progress(kind: TouchGesturePreviewKind, scale: f64) -> f64 {
+    let delta = match kind {
+        TouchGesturePreviewKind::Close | TouchGesturePreviewKind::ExitFullscreen => 1. - scale,
+        TouchGesturePreviewKind::EnterFullscreen => scale - 1.,
+    };
+    ((delta - WINDOW_GESTURE_PINCH_DEADZONE) / WINDOW_GESTURE_PINCH_TRAVEL).clamp(0., 1.)
 }
 
 pub struct TouchSwipeGrab {
@@ -48,6 +78,8 @@ pub struct TouchSwipeGrab {
     resize_dx: f64,
     /// Action to run when a discrete gesture completes.
     pending_action: Option<Action>,
+    /// Active fixed four-finger/pinch preview.
+    window_gesture: Option<WindowGestureState>,
 }
 
 impl TouchSwipeGrab {
@@ -75,6 +107,7 @@ impl TouchSwipeGrab {
             resize_window: None,
             resize_dx: 0.,
             pending_action: None,
+            window_gesture: None,
         }
     }
 
@@ -98,6 +131,7 @@ impl TouchSwipeGrab {
             resize_window: Some(window),
             resize_dx: initial_delta_x,
             pending_action: None,
+            window_gesture: None,
         }
     }
 
@@ -118,6 +152,86 @@ impl TouchSwipeGrab {
             resize_window: None,
             resize_dx: 0.,
             pending_action: Some(action),
+            window_gesture: None,
+        }
+    }
+
+    /// A four-finger vertical drag previewing close / exit-fullscreen / enter-fullscreen.
+    pub fn new_window_gesture(
+        start_data: TouchGrabStartData<State>,
+        output: Output,
+        tracker: TouchSwipeGestureTracker,
+        window: Window,
+        kind: TouchGesturePreviewKind,
+        progress: f64,
+    ) -> Self {
+        Self {
+            start_data,
+            output,
+            tracker,
+            gesture: GestureState::FixedWindowVertical,
+            resize_mode: false,
+            resize_window: None,
+            resize_dx: 0.,
+            pending_action: None,
+            window_gesture: Some(WindowGestureState {
+                window,
+                kind,
+                progress: progress.clamp(0., 1.),
+            }),
+        }
+    }
+
+    /// A four/five-finger pinch previewing close / exit-fullscreen / enter-fullscreen.
+    pub fn new_pinch_gesture(
+        start_data: TouchGrabStartData<State>,
+        output: Output,
+        tracker: TouchSwipeGestureTracker,
+        window: Window,
+        kind: TouchGesturePreviewKind,
+        progress: f64,
+    ) -> Self {
+        Self {
+            start_data,
+            output,
+            tracker,
+            gesture: GestureState::FixedWindowPinch,
+            resize_mode: false,
+            resize_window: None,
+            resize_dx: 0.,
+            pending_action: None,
+            window_gesture: Some(WindowGestureState {
+                window,
+                kind,
+                progress: progress.clamp(0., 1.),
+            }),
+        }
+    }
+
+    fn update_window_preview(&mut self, data: &mut State) -> bool {
+        let Some(ws) = &mut self.window_gesture else {
+            return false;
+        };
+        data.niri
+            .layout
+            .set_touch_gesture_preview(&ws.window, ws.kind, ws.progress)
+    }
+
+    fn finish_window_preview(&mut self, data: &mut State, commit: bool) {
+        let Some(ws) = self.window_gesture.take() else {
+            return;
+        };
+        if commit && ws.progress >= WINDOW_GESTURE_COMMIT_PROGRESS {
+            data.niri.layout.clear_touch_gesture_preview(&ws.window);
+            let action = match ws.kind {
+                TouchGesturePreviewKind::Close => Action::CloseWindow,
+                TouchGesturePreviewKind::ExitFullscreen => Action::UnsetWindowFullscreen,
+                TouchGesturePreviewKind::EnterFullscreen => Action::SetWindowFullscreen,
+            };
+            // Deferred until the touch lock is released (same as discrete swipes).
+            data.niri.pending_touch_action = Some(action);
+        } else {
+            data.niri.layout.cancel_touch_gesture_preview(&ws.window);
         }
     }
 
@@ -199,6 +313,15 @@ impl TouchSwipeGrab {
                             .layout
                             .interactive_resize_update(window, Point::from((self.resize_dx, 0.)))
                     }
+                    GestureState::FixedWindowVertical => {
+                        let Some(ws) = self.window_gesture.as_mut() else {
+                            return true;
+                        };
+                        ws.progress = (ws.progress + delta_y / WINDOW_GESTURE_DISTANCE_PX)
+                            .clamp(0., 1.);
+                        self.update_window_preview(data)
+                    }
+                    GestureState::FixedWindowPinch => return false,
                 };
 
                 if ongoing {
@@ -230,7 +353,34 @@ impl TouchSwipeGrab {
                             data.niri.layout.interactive_resize_end(window);
                         }
                     }
+                    GestureState::FixedWindowVertical => {
+                        self.finish_window_preview(data, true);
+                    }
+                    GestureState::FixedWindowPinch => {
+                        self.finish_window_preview(data, true);
+                    }
                 }
+                data.niri.queue_redraw_all();
+                return true;
+            }
+            GestureEvent::PinchBegin { scale, .. } => {
+                if let Some(ws) = self.window_gesture.as_mut() {
+                    ws.progress = pinch_progress(ws.kind, scale);
+                    self.update_window_preview(data);
+                    data.niri.queue_redraw_all();
+                }
+                return false;
+            }
+            GestureEvent::PinchUpdate { scale, .. } => {
+                if let Some(ws) = self.window_gesture.as_mut() {
+                    ws.progress = pinch_progress(ws.kind, scale);
+                    self.update_window_preview(data);
+                    data.niri.queue_redraw_all();
+                }
+                return false;
+            }
+            GestureEvent::PinchEnd { .. } => {
+                self.finish_window_preview(data, true);
                 data.niri.queue_redraw_all();
                 return true;
             }
@@ -250,6 +400,9 @@ impl TouchSwipeGrab {
                         if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
                             data.niri.layout.interactive_resize_end(window);
                         }
+                    }
+                    GestureState::FixedWindowVertical | GestureState::FixedWindowPinch => {
+                        self.finish_window_preview(data, false);
                     }
                 }
                 data.niri.queue_redraw_all();
@@ -300,6 +453,9 @@ impl TouchSwipeGrab {
                 if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
                     data.niri.layout.interactive_resize_end(window);
                 }
+            }
+            GestureState::FixedWindowVertical | GestureState::FixedWindowPinch => {
+                self.finish_window_preview(data, false);
             }
         }
         data.niri.queue_redraw_all();

@@ -247,10 +247,24 @@ pub struct ExclusiveCancelOutcome {
 pub enum EdgeSwipeEvent {
     /// A discrete zone action fired; the caller runs it and swallows the rest.
     Trigger(SwipeZone),
+    /// A top-edge swipe fired while fullscreen; `left` picks the left (notifications)
+    /// or right (control center) half of the top edge.
+    TriggerTop { left: bool },
     /// The bottom edge began a continuous Overview gesture.
     OverviewBegin,
     /// The finger moved `delta_y` logical pixels (positive is upward) since the last event.
     OverviewUpdate { delta_y: f64 },
+    /// The left/right edge began a continuous column scroll gesture.
+    EdgeScrollBegin { zone: SwipeZone },
+    /// Finger movement since the last event during a left/right edge scroll.
+    EdgeScrollUpdate { delta_x: f64 },
+}
+
+/// How a continuous edge gesture ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeSwipeEnd {
+    Overview,
+    HorizontalScroll,
 }
 
 /// A shell-owned range along the bottom edge, in output-local logical coordinates.
@@ -308,6 +322,12 @@ struct Tracked {
     continuous: bool,
     /// Whether the continuous overview gesture already began.
     overview: bool,
+    /// Left/right edge: drives the horizontal view-offset gesture continuously.
+    edge_scroll: bool,
+    /// Horizontal scroll gesture has begun.
+    edge_started: bool,
+    /// Top edge start was left of the output center.
+    top_left: bool,
     /// Last fed position, for continuous gesture deltas.
     last: Point<f64, Logical>,
 }
@@ -325,6 +345,20 @@ impl EdgeSwipeTracker {
         bottom_zones: &[BottomHotZone],
         continuous_bottom: bool,
     ) -> Option<SwipeZone> {
+        self.touch_down_context(slot, pos, output_geom, bottom_zones, continuous_bottom, true)
+    }
+
+    /// Like [`Self::touch_down`], but takes whether the top-edge fullscreen gesture
+    /// is currently enabled (top edge is inert unless a fullscreen window is focused).
+    pub fn touch_down_context(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        output_geom: Rectangle<f64, Logical>,
+        bottom_zones: &[BottomHotZone],
+        continuous_bottom: bool,
+        top_enabled: bool,
+    ) -> Option<SwipeZone> {
         if self.tracked.is_some() {
             // A second finger landed; this is not a clean single-finger gesture.
             self.tracked = None;
@@ -332,6 +366,14 @@ impl EdgeSwipeTracker {
         }
 
         let zone = SwipeZone::classify(pos, output_geom)?;
+        if !top_enabled
+            && matches!(
+                zone,
+                SwipeZone::Top | SwipeZone::TopLeft | SwipeZone::TopRight
+            )
+        {
+            return None;
+        }
 
         if matches!(
             zone,
@@ -345,8 +387,10 @@ impl EdgeSwipeTracker {
         }
 
         let continuous = continuous_bottom && zone == SwipeZone::Bottom;
+        let edge_scroll = matches!(zone, SwipeZone::Left | SwipeZone::Right);
+        let top_left = pos.x - output_geom.loc.x < output_geom.size.w / 2.;
         debug!(
-            "touch_edge_swipe: tracking zone {zone:?} from ({:.0},{:.0}) continuous={continuous}",
+            "touch_edge_swipe: tracking zone {zone:?} from ({:.0},{:.0}) continuous={continuous} edge_scroll={edge_scroll}",
             pos.x, pos.y
         );
         self.tracked = Some(Tracked {
@@ -356,6 +400,9 @@ impl EdgeSwipeTracker {
             latched: false,
             continuous,
             overview: false,
+            edge_scroll,
+            edge_started: false,
+            top_left,
             last: pos,
         });
         Some(zone)
@@ -374,6 +421,58 @@ impl EdgeSwipeTracker {
 
         let dx = pos.x - tracked.start.x;
         let dy = pos.y - tracked.start.y;
+
+        // Left/right edges are fixed continuous column-scroll gestures. The caller
+        // feeds the deltas into the view-offset gesture, so the columns follow the
+        // finger and rubber-band/snap back at the queue edges instead of swapping
+        // windows when there is nowhere left to scroll.
+        if tracked.edge_scroll {
+            let inward = match tracked.zone {
+                SwipeZone::Left => dx,
+                SwipeZone::Right => -dx,
+                _ => 0.,
+            };
+            if !tracked.edge_started {
+                if inward >= OVERVIEW_START_PX && inward >= dy.abs() {
+                    tracked.edge_started = true;
+                    tracked.last = pos;
+                    debug!(
+                        "touch_edge_swipe: {:?} edge scroll began at ({:.0},{:.0})",
+                        tracked.zone, pos.x, pos.y
+                    );
+                    return Some(EdgeSwipeEvent::EdgeScrollBegin {
+                        zone: tracked.zone,
+                    });
+                }
+                // Predominantly vertical travel from an edge is not a horizontal
+                // edge scroll; release it so the surface can handle the gesture.
+                if dy.abs() >= OVERVIEW_START_PX && dy.abs() > inward.abs() {
+                    self.tracked = None;
+                }
+                return None;
+            }
+            let delta_x = pos.x - tracked.last.x;
+            tracked.last = pos;
+            if delta_x == 0. {
+                return None;
+            }
+            return Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x });
+        }
+
+        // Top edge only arms in fullscreen; left/right half chooses the shell popout.
+        if tracked.zone == SwipeZone::Top {
+            if !tracked.latched && dy >= TRIGGER_PX && dy.abs() >= dx.abs() {
+                tracked.latched = true;
+                debug!(
+                    "touch_edge_swipe: top swipe triggered left={}",
+                    tracked.top_left
+                );
+                return Some(EdgeSwipeEvent::TriggerTop {
+                    left: tracked.top_left,
+                });
+            }
+            return None;
+        }
 
         if tracked.continuous {
             if !tracked.overview {
@@ -412,22 +511,38 @@ impl EdgeSwipeTracker {
         None
     }
 
-    /// Feed a finger lift; returns `true` when a continuous Overview gesture must end.
-    pub fn touch_up(&mut self, slot: TouchSlot) -> bool {
-        let Some(tracked) = self.tracked.take() else {
-            return false;
-        };
+    /// Feed a finger lift; returns which continuous gesture must end.
+    pub fn touch_up_event(&mut self, slot: TouchSlot) -> Option<EdgeSwipeEnd> {
+        let tracked = self.tracked.take()?;
         if tracked.slot != slot {
             // Put back an unrelated slot's tracking.
             self.tracked = Some(tracked);
-            return false;
+            return None;
         }
-        tracked.slot == slot && tracked.overview
+        if tracked.overview {
+            Some(EdgeSwipeEnd::Overview)
+        } else if tracked.edge_scroll && tracked.edge_started {
+            Some(EdgeSwipeEnd::HorizontalScroll)
+        } else {
+            None
+        }
+    }
+
+    /// Feed a finger lift; returns `true` when a continuous Overview gesture must end.
+    pub fn touch_up(&mut self, slot: TouchSlot) -> bool {
+        matches!(self.touch_up_event(slot), Some(EdgeSwipeEnd::Overview))
     }
 
     /// Whether a continuous Overview gesture is currently driving the Overview.
     pub fn active_continuous(&self) -> bool {
         self.tracked.as_ref().is_some_and(|t| t.overview)
+    }
+
+    /// Whether a left/right edge scroll gesture is active.
+    pub fn active_edge_scroll(&self) -> bool {
+        self.tracked
+            .as_ref()
+            .is_some_and(|t| t.edge_scroll && t.edge_started)
     }
 
     /// Drop any in-progress tracking. Returns `true` when an active continuous Overview
@@ -436,7 +551,6 @@ impl EdgeSwipeTracker {
         let overview = self.tracked.take().is_some_and(|t| t.overview);
         overview
     }
-
     pub fn has_legacy_tracked(&self) -> bool {
         self.tracked.is_some()
     }
@@ -612,6 +726,18 @@ impl EdgeSwipeTracker {
             ended_overview: ex.overview,
         }
     }
+
+    /// Drop tracking and return which continuous gesture (if any) was active.
+    pub fn take_continuous_end(&mut self) -> Option<EdgeSwipeEnd> {
+        let tracked = self.tracked.take()?;
+        if tracked.overview {
+            Some(EdgeSwipeEnd::Overview)
+        } else if tracked.edge_scroll && tracked.edge_started {
+            Some(EdgeSwipeEnd::HorizontalScroll)
+        } else {
+            None
+        }
+    }
 }
 
 /// Swallows touch events for the remainder of an edge swipe so surfaces under the finger don't
@@ -742,9 +868,20 @@ mod tests {
             Some(SwipeZone::Top)
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(500.0, 30.0)), None);
+        // Center point is not left of the output center: right half -> control center.
         assert_eq!(
             tracker.touch_motion(slot(0), pt(500.0, 60.0)),
-            Some(EdgeSwipeEvent::Trigger(SwipeZone::Top))
+            Some(EdgeSwipeEvent::TriggerTop { left: false })
+        );
+
+        let mut tracker = EdgeSwipeTracker::default();
+        assert_eq!(
+            tracker.touch_down(slot(0), pt(200.0, 10.0), geom(0., 0., 1000., 1280.), &[], false),
+            Some(SwipeZone::Top)
+        );
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(200.0, 60.0)),
+            Some(EdgeSwipeEvent::TriggerTop { left: true })
         );
     }
 
@@ -761,11 +898,12 @@ mod tests {
             ),
             Some(SwipeZone::Left)
         );
-        assert_eq!(tracker.touch_motion(slot(0), pt(30.0, 640.0)), None);
-        assert_eq!(
-            tracker.touch_motion(slot(0), pt(60.0, 640.0)),
-            Some(EdgeSwipeEvent::Trigger(SwipeZone::Left))
-        );
+        // Ten logical pixels inward starts the live horizontal scroll gesture.
+        assert_eq!(tracker.touch_motion(slot(0), pt(20.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Left }));
+        assert_eq!(tracker.touch_motion(slot(0), pt(50.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 30.0 }));
+        // Reversing feeds a negative delta, so the view can rubber-band back before release.
+        assert_eq!(tracker.touch_motion(slot(0), pt(37.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -13.0 }));
+        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
     }
 
     #[test]
@@ -781,11 +919,9 @@ mod tests {
             ),
             Some(SwipeZone::Right)
         );
-        assert_eq!(tracker.touch_motion(slot(0), pt(955.0, 640.0)), None);
-        assert_eq!(
-            tracker.touch_motion(slot(0), pt(950.0, 640.0)),
-            Some(EdgeSwipeEvent::Trigger(SwipeZone::Right))
-        );
+        assert_eq!(tracker.touch_motion(slot(0), pt(980.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Right }));
+        assert_eq!(tracker.touch_motion(slot(0), pt(950.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -30.0 }));
+        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
     }
 
     #[test]
@@ -1035,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             tracker.touch_motion(slot(0), pt(1980.0, 700.0)),
-            Some(EdgeSwipeEvent::Trigger(SwipeZone::Left))
+            Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Left })
         );
     }
 
@@ -1178,7 +1314,7 @@ mod tests {
         );
         assert_eq!(
             tracker.touch_motion(slot(0), pt(500.0, 60.0)),
-            Some(EdgeSwipeEvent::Trigger(SwipeZone::Top))
+            Some(EdgeSwipeEvent::TriggerTop { left: false })
         );
     }
 
@@ -1453,5 +1589,68 @@ mod tests {
         let up = tracker.exclusive_touch_up(slot(0));
         assert!(up.session_ended && !up.ended_overview);
         assert!(!tracker.exclusive_active());
+    }
+
+    #[test]
+    fn top_edge_is_inert_without_fullscreen_window() {
+        let g = geom(0., 0., 1000., 1280.);
+        let mut tracker = EdgeSwipeTracker::default();
+        assert_eq!(
+            tracker.touch_down_context(
+                slot(0),
+                pt(200.0, 10.0),
+                g,
+                &[],
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(tracker.touch_motion(slot(0), pt(200.0, 80.0)), None);
+    }
+
+    #[test]
+    fn top_edge_halves_select_left_and_right_widgets() {
+        let g = geom(0., 0., 1000., 1280.);
+        let mut left = EdgeSwipeTracker::default();
+        assert_eq!(
+            left.touch_down_context(slot(0), pt(250.0, 10.0), g, &[], true, true),
+            Some(SwipeZone::Top)
+        );
+        assert_eq!(
+            left.touch_motion(slot(0), pt(250.0, 70.0)),
+            Some(EdgeSwipeEvent::TriggerTop { left: true })
+        );
+        let mut right = EdgeSwipeTracker::default();
+        assert_eq!(
+            right.touch_down_context(slot(0), pt(750.0, 10.0), g, &[], true, true),
+            Some(SwipeZone::Top)
+        );
+        assert_eq!(
+            right.touch_motion(slot(0), pt(750.0, 70.0)),
+            Some(EdgeSwipeEvent::TriggerTop { left: false })
+        );
+    }
+
+    #[test]
+    fn edge_scroll_begins_inward_and_can_reverse() {
+        let g = geom(0., 0., 1000., 1280.);
+        let mut tracker = EdgeSwipeTracker::default();
+        assert_eq!(
+            tracker.touch_down(slot(0), pt(1000.0 - 4.0, 600.0), g, &[], false),
+            Some(SwipeZone::Right)
+        );
+        // Moving back toward the edge (outward) does not arm.
+        assert_eq!(tracker.touch_motion(slot(0), pt(1000.0 - 1.0, 600.0)), None);
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(980.0, 600.0)),
+            Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Right })
+        );
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(960.0, 600.0)),
+            Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -20.0 })
+        );
+        assert_eq!(tracker.touch_motion(slot(0), pt(970.0, 600.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 10.0 }));
+        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
     }
 }

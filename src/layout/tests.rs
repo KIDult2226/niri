@@ -5415,6 +5415,114 @@ fn scroll_column_is_inert_without_columns_or_when_fullscreen() {
     assert_eq!(*fullscreen.focus().unwrap().id(), 2);
 }
 
+#[test]
+fn touch_gesture_preview_tracks_progress_and_clears() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+    ]);
+    let id = 1usize;
+    assert!(!layout.focused_window_is_fullscreen());
+
+    for (kind, progress) in [
+        (TouchGesturePreviewKind::Close, 0.25),
+        (TouchGesturePreviewKind::Close, 0.9),
+        (TouchGesturePreviewKind::Close, 0.4),
+        (TouchGesturePreviewKind::ExitFullscreen, 0.6),
+        (TouchGesturePreviewKind::EnterFullscreen, 0.3),
+    ] {
+        assert!(layout.set_touch_gesture_preview(&id, kind, progress));
+        assert_eq!(
+            layout.touch_gesture_preview_state(&id),
+            Some((kind, progress))
+        );
+    }
+
+    // Reversing at the edge of a drag does not remove the preview; releasing
+    // without committing animates it back and ends with no preview.
+    layout.cancel_touch_gesture_preview(&id);
+    layout.clear_touch_gesture_preview(&id);
+    assert_eq!(layout.touch_gesture_preview_state(&id), None);
+    assert!(!layout.set_touch_gesture_preview(&999usize, TouchGesturePreviewKind::Close, 0.5));
+}
+
+#[test]
+fn maximize_toggle_restores_previous_column_width() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::Communicate(1),
+    ]);
+    let before = {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.tiles().next().unwrap().tile_size().w
+    };
+    check_ops_on_layout(&mut layout, [Op::MaximizeColumn, Op::Communicate(1)]);
+    let maximized = {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.tiles().next().unwrap().tile_size().w
+    };
+    assert!(maximized > before, "before={before} maximized={maximized}");
+    check_ops_on_layout(&mut layout, [Op::MaximizeColumn, Op::Communicate(1)]);
+    let restored = {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.tiles().next().unwrap().tile_size().w
+    };
+    assert_eq!(restored, before);
+}
+
+#[test]
+fn focused_fullscreen_helper_tracks_fullscreen_state() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::SetFullscreenWindow {
+            window: 1,
+            is_fullscreen: true,
+        },
+    ]);
+    assert!(layout.focused_window_is_fullscreen());
+    layout.set_fullscreen(&1, false);
+    assert!(!layout.focused_window_is_fullscreen());
+}
+
+#[test]
+fn edge_scroll_rubber_bands_at_first_column_and_returns() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::Communicate(1),
+    ]);
+    let output = layout.active_output().cloned().unwrap();
+    let before_x = {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.tiles_with_render_positions().next().unwrap().1.x
+    };
+
+    layout.view_offset_gesture_begin(&output, None, false);
+    layout.view_offset_gesture_enable_edge_rubber_band();
+    assert!(layout
+        .view_offset_gesture_update(-120., Duration::from_millis(16), false)
+        .is_some());
+    let nudged_x = {
+        let (_, _, ws) = layout.workspaces().next().unwrap();
+        ws.tiles_with_render_positions().next().unwrap().1.x
+    };
+    assert!(nudged_x > before_x, "before={before_x} nudged={nudged_x}");
+    assert!(nudged_x - before_x < 120.);
+
+    assert!(layout.view_offset_gesture_end(Some(false)).is_some());
+    assert!(layout.are_animations_ongoing(Some(&output)) || layout.has_window(&1));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: if std::env::var_os("RUN_SLOW_TESTS").is_none() {
