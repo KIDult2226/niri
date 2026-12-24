@@ -17,15 +17,26 @@ runs:
         version='${{ inputs.version }}'
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
-        archive="$tmp/libdisplay-info-$version.tar.gz"
-        curl -fsSL --retry 3 --retry-delay 2 \
-          "https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/$version/libdisplay-info-$version.tar.gz" \
-          -o "$archive"
         if [ "$version" = "0.2.0" ]; then
-          printf '%s  %s\n' 'f7331fcaf5527251b84c8fb84238d06cd2f458422ce950c80e86c72927aa8c2b' "$archive" | sha256sum -c -
+          # GitLab tag archive compression changes over time; clone the immutable tag commit instead.
+          commit='66b802d05b374cd8f388dc6ad1e7ae4f08cb3300'
+          src="$tmp/src"
+          git init -q "$src"
+          git -C "$src" remote add origin https://gitlab.freedesktop.org/emersion/libdisplay-info.git
+          for attempt in 1 2 3; do
+            if git -C "$src" fetch --depth 1 origin "$commit"; then break; fi
+            sleep 2
+          done
+          git -C "$src" checkout -q --detach "$commit"
+        else
+          archive="$tmp/libdisplay-info-$version.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/$version/libdisplay-info-$version.tar.gz" \
+            -o "$archive"
+          tar -xzf "$archive" -C "$tmp"
+          src="$tmp/libdisplay-info-$version"
         fi
-        tar -xzf "$archive" -C "$tmp"
-        meson setup "$tmp/build" "$tmp/libdisplay-info-$version" --prefix=/usr/local --libdir=lib --buildtype=release
+        meson setup "$tmp/build" "$src" --prefix=/usr/local --libdir=lib --buildtype=release
         meson compile -C "$tmp/build"
         sudo meson install -C "$tmp/build"
         sudo ldconfig
