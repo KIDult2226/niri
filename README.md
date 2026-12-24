@@ -10,7 +10,7 @@
 > - Validated for Y900 3x HiDPI 3840x2560@120Hz dual-DSI panel; Dux launch-placeholder handoff and Y900 touch/pen gestures; DSI handoff and gamma-ramp SDR shader tuning only on `lenovo,y900` / Y900 external DP.
 > - Package `niri-dux-touch-26.04.r3181.g04c58655-1` (aarch64/x86_64).
 >
-> **Branch**: `main` (`04c58655`) · **Release**: [`desktop-2026.12.23.1`](https://github.com/KIDult2226/desktop-env-forks/releases/tag/desktop-2026.12.23.1) · `integration/desktop` and `y900-20261218` are historical.
+> **Branch**: `main` (`04c58655`) · **Release**: [`desktop-2026.12.24.1`](https://github.com/KIDult2226/desktop-env-forks/releases/tag/desktop-2026.12.24.1) (`niri-dux-touch` dual-arch packages built on GitHub-hosted runners; older standalone aarch64 releases removed).
 
 ---
 
