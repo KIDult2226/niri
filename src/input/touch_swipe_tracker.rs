@@ -104,7 +104,9 @@ pub enum GestureEvent {
         timestamp: Duration,
     },
     /// The pinch ended with the tracked finger lifting.
-    PinchEnd { timestamp: Duration },
+    PinchEnd {
+        timestamp: Duration,
+    },
     Cancel,
 }
 
@@ -1093,7 +1095,8 @@ mod tests {
     #[test]
     fn four_finger_pinch_recognizes_inward_and_emits_scale_updates() {
         let mut tracker = TouchSwipeGestureTracker::new(3, false);
-        // Four fingers in a 2x2 square around (150, 150); start spread = 10*sqrt(2)? average radial ~14.14.
+        // Four fingers in a 2x2 square around (150, 150); start spread = 10*sqrt(2)? average radial
+        // ~14.14.
         tracker.touch_down(slot(0), pt(120.0, 120.0), ts(0));
         tracker.touch_down(slot(1), pt(180.0, 120.0), ts(0));
         tracker.touch_down(slot(2), pt(120.0, 180.0), ts(0));
@@ -1113,7 +1116,9 @@ mod tests {
         assert!(tracker.is_active());
         let update = tracker.touch_motion(slot(0), pt(140.0, 140.0), ts(30));
         match update {
-            Some(GestureEvent::PinchUpdate { scale, delta_scale, .. }) => {
+            Some(GestureEvent::PinchUpdate {
+                scale, delta_scale, ..
+            }) => {
                 assert!(scale < 1.0);
                 assert!(delta_scale < 1.0);
             }
@@ -1144,21 +1149,26 @@ mod tests {
         for (s, pos) in moves {
             if let Some(ev) = tracker.touch_motion(s, pos, ts(20)) {
                 if !saw_begin {
-                    assert!(matches!(
-                        ev,
-                        GestureEvent::Begin {
-                            direction: SwipeDirection::Horizontal,
-                            fingers: 4,
-                            ..
-                        }
-                    ), "unexpected first event {ev:?}");
+                    assert!(
+                        matches!(
+                            ev,
+                            GestureEvent::Begin {
+                                direction: SwipeDirection::Horizontal,
+                                fingers: 4,
+                                ..
+                            }
+                        ),
+                        "unexpected first event {ev:?}"
+                    );
                     saw_begin = true;
                 } else {
-                    assert!(matches!(ev, GestureEvent::Update { .. }), "unexpected {ev:?}");
+                    assert!(
+                        matches!(ev, GestureEvent::Update { .. }),
+                        "unexpected {ev:?}"
+                    );
                 }
             }
         }
         assert!(saw_begin);
     }
-
 }

@@ -2625,8 +2625,7 @@ impl Tty {
             .cache
             .sync(renderer.as_gles_renderer(), color_lut_path.as_deref());
         let lut_active = !blend_hdr && surface.color_lut.cache.gpu().is_some();
-        let shader_gamma =
-            surface.shader_gamma && !blend_hdr && surface.client_gamma.is_some();
+        let shader_gamma = surface.shader_gamma && !blend_hdr && surface.client_gamma.is_some();
         let active_lut_path = if lut_active {
             surface.color_lut.cache.active_path().map(str::to_owned)
         } else {

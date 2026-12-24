@@ -930,7 +930,11 @@ fn fullscreen_request_covers_fractional_output() {
     // covers all 2560 output pixels (the overflow is clipped by the compositor).
     assert_eq!(tile_pos.y, 0.);
     assert_eq!(tile.window_loc().y, 0.);
-    assert!(tile.window_size().h * 3. >= 2560., "{:?}", tile.window_size());
+    assert!(
+        tile.window_size().h * 3. >= 2560.,
+        "{:?}",
+        tile.window_size()
+    );
 }
 
 fn pointer_move(f: &mut Fixture, location: Point<f64, smithay::utils::Logical>, time: u64) {

@@ -129,11 +129,19 @@ where
                 let powered = output
                     .as_ref()
                     .and_then(|output| state.output_power_state(output));
-                let control = data_init.init(id, OutputPowerData { output: output.clone() });
+                let control = data_init.init(
+                    id,
+                    OutputPowerData {
+                        output: output.clone(),
+                    },
+                );
                 match (output, powered) {
                     (Some(output), Some(powered)) => {
                         control.mode(power_mode(powered));
-                        state.output_power_manager_state().controls.insert(control, output);
+                        state
+                            .output_power_manager_state()
+                            .controls
+                            .insert(control, output);
                     }
                     _ => control.failed(),
                 }

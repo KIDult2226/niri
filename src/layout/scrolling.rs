@@ -18,12 +18,12 @@ use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
-use crate::rubber_band::RubberBand;
 use crate::layout::{RenderLayer, SizingMode};
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::RenderCtx;
+use crate::rubber_band::RubberBand;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::{Transaction, TransactionBlocker};
 use crate::utils::ResizeEdge;
@@ -3500,8 +3500,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let mut view_offset = raw_offset;
 
         if gesture.edge_rubber_band && !self.columns.is_empty() {
-            let at_left = self.active_column_idx == 0
-                && raw_offset < gesture.stationary_view_offset;
+            let at_left =
+                self.active_column_idx == 0 && raw_offset < gesture.stationary_view_offset;
             let at_right = self.active_column_idx + 1 >= self.columns.len()
                 && raw_offset > gesture.stationary_view_offset;
             if at_left || at_right {
@@ -3631,8 +3631,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         // window nudges with the finger, then springs back instead of wrapping
         // or swapping windows. Fast swipes also rebound quickly (velocity 0).
         let boundary_outward = gesture.edge_rubber_band
-            && ((self.active_column_idx == 0
-                && raw_current < gesture.stationary_view_offset)
+            && ((self.active_column_idx == 0 && raw_current < gesture.stationary_view_offset)
                 || (self.active_column_idx + 1 >= self.columns.len()
                     && raw_current > gesture.stationary_view_offset));
         let current_view_offset = if boundary_outward {

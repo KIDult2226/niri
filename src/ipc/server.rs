@@ -286,6 +286,7 @@ fn socket_dir() -> anyhow::Result<PathBuf> {
     Ok(runtime_dir)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ipc_peer_pid(stream: &UnixStream) -> Option<u32> {
     use std::os::unix::io::AsRawFd;
 
@@ -302,6 +303,14 @@ fn ipc_peer_pid(stream: &UnixStream) -> Option<u32> {
         )
     };
     (ret == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+// PID-backed peer authentication is Linux-only; the trusted-shell IPC requests
+// return an explicit error on other Unix targets instead of building Linux-only
+// libc types into the FreeBSD target.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn ipc_peer_pid(_stream: &UnixStream) -> Option<u32> {
+    None
 }
 
 fn on_new_ipc_client(state: &mut State, stream: UnixStream) {

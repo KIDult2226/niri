@@ -1430,13 +1430,7 @@ impl<W: LayoutElement> Tile<W> {
         }
         let config = self.options.animations.window_movement.0;
         let from = self.touch_gesture_progress;
-        self.touch_gesture_anim = Some(Animation::new(
-            self.clock.clone(),
-            from,
-            0.,
-            0.,
-            config,
-        ));
+        self.touch_gesture_anim = Some(Animation::new(self.clock.clone(), from, 0., 0., config));
     }
 
     pub(super) fn touch_gesture_preview(&self) -> Option<TouchGesturePreviewKind> {

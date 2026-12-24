@@ -96,7 +96,7 @@ impl Layout {
         rv.add_step(500, |l| {
             let win = TestWindow::freeform(2);
             l.add_window(win.clone(), Some(PresetSize::Proportion(0.3)));
-            l.layout.start_open_animation_for_window(win.id());
+            l.layout.start_open_animation_for_window(win.id(), None);
         });
 
         rv
@@ -109,7 +109,7 @@ impl Layout {
             rv.add_step(delay, move |l| {
                 let win = TestWindow::freeform(delay as usize);
                 l.add_window(win.clone(), Some(PresetSize::Proportion(0.3)));
-                l.layout.start_open_animation_for_window(win.id());
+                l.layout.start_open_animation_for_window(win.id(), None);
             });
         }
 
@@ -123,7 +123,7 @@ impl Layout {
             rv.add_step(delay, move |l| {
                 let win = TestWindow::freeform(delay as usize);
                 l.add_window(win.clone(), Some(PresetSize::Proportion(0.5)));
-                l.layout.start_open_animation_for_window(win.id());
+                l.layout.start_open_animation_for_window(win.id(), None);
             });
         }
 
@@ -140,7 +140,7 @@ impl Layout {
             let win = TestWindow::freeform(2);
             let right_of = l.windows[0].clone();
             l.add_window_right_of(&right_of, win.clone(), Some(PresetSize::Proportion(0.3)));
-            l.layout.start_open_animation_for_window(win.id());
+            l.layout.start_open_animation_for_window(win.id(), None);
         });
 
         rv
@@ -156,7 +156,7 @@ impl Layout {
             let win = TestWindow::freeform(2);
             let right_of = l.windows[0].clone();
             l.add_window_right_of(&right_of, win.clone(), Some(PresetSize::Proportion(0.5)));
-            l.layout.start_open_animation_for_window(win.id());
+            l.layout.start_open_animation_for_window(win.id(), None);
         });
 
         rv
@@ -267,7 +267,8 @@ impl TestCase for Layout {
         renderer: &mut GlesRenderer,
         _size: Size<i32, Physical>,
     ) -> Vec<Box<dyn RenderElement<GlesRenderer>>> {
-        self.layout.update_render_elements(Some(&self.output));
+        self.layout
+            .update_render_elements(Some(&self.output), false);
 
         let mut rv = Vec::new();
         let ctx = RenderCtx {

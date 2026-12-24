@@ -4995,9 +4995,7 @@ impl<W: LayoutElement> Layout<W> {
                 let column_count = monitors[mon_idx].workspaces[ws_idx]
                     .tiles_with_ipc_layouts()
                     .filter_map(|(_, layout)| {
-                        layout
-                            .pos_in_scrolling_layout
-                            .map(|(column, _)| column)
+                        layout.pos_in_scrolling_layout.map(|(column, _)| column)
                     })
                     .max()
                     .unwrap_or(0);

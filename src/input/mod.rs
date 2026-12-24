@@ -1018,9 +1018,7 @@ impl State {
         // Compositor policy for shells that own window drops (Dux Zones): it must
         // work regardless of lock state and applies immediately, even mid-drag.
         if let Action::SetNativeWindowArrangement { enabled } = &action {
-            self.niri
-                .layout
-                .set_native_window_arrangement(*enabled);
+            self.niri.layout.set_native_window_arrangement(*enabled);
             self.niri.queue_redraw_all();
             return;
         }
@@ -5620,13 +5618,14 @@ impl State {
         {
             if let Some((output, _)) = self.niri.output_under(pos) {
                 let output = output.clone();
-                let top_enabled = self
-                    .niri
-                    .layout
-                    .focus_with_output()
-                    .is_some_and(|(window, focused_output)| {
-                        focused_output == &output && window.pending_sizing_mode().is_fullscreen()
-                    });
+                let top_enabled =
+                    self.niri
+                        .layout
+                        .focus_with_output()
+                        .is_some_and(|(window, focused_output)| {
+                            focused_output == &output
+                                && window.pending_sizing_mode().is_fullscreen()
+                        });
                 let geom = self
                     .niri
                     .global_space
@@ -6391,20 +6390,20 @@ impl State {
                                     handle.set_grab(self, grab, serial);
                                     match direction {
                                         SwipeDirection::Horizontal => {
-                                            self.niri.layout.view_offset_gesture_begin(
-                                                &output, None, false,
-                                            );
-                                            self.niri.layout.view_offset_gesture_update(
-                                                -delta_x, ts, false,
-                                            );
-                                        }
-                                        SwipeDirection::Vertical => {
-                                            self.niri.layout.workspace_switch_gesture_begin(
-                                                &output, false,
-                                            );
                                             self.niri
                                                 .layout
-                                                .workspace_switch_gesture_update(-delta_y, ts, false);
+                                                .view_offset_gesture_begin(&output, None, false);
+                                            self.niri
+                                                .layout
+                                                .view_offset_gesture_update(-delta_x, ts, false);
+                                        }
+                                        SwipeDirection::Vertical => {
+                                            self.niri
+                                                .layout
+                                                .workspace_switch_gesture_begin(&output, false);
+                                            self.niri.layout.workspace_switch_gesture_update(
+                                                -delta_y, ts, false,
+                                            );
                                         }
                                     }
                                     if self.niri.config.borrow().gestures.debug_log {
@@ -6727,7 +6726,9 @@ impl State {
                                 // never consumed anything, so the surface just sees a
                                 // normal drag.
                                 if self.niri.config.borrow().gestures.debug_log {
-                                    info!("gesture-debug: edge-swipe trigger zone={zone:?} unbound");
+                                    info!(
+                                        "gesture-debug: edge-swipe trigger zone={zone:?} unbound"
+                                    );
                                 }
                                 self.reset_touch_edge_gesture();
                             }

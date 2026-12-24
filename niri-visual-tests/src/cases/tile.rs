@@ -37,21 +37,21 @@ impl Tile {
     pub fn freeform_open(args: Args) -> Self {
         let mut rv = Self::freeform(args);
         rv.window.set_color([0.1, 0.1, 0.1, 1.]);
-        rv.tile.start_open_animation();
+        rv.tile.start_open_animation(None);
         rv
     }
 
     pub fn fixed_size_open(args: Args) -> Self {
         let mut rv = Self::fixed_size(args);
         rv.window.set_color([0.1, 0.1, 0.1, 1.]);
-        rv.tile.start_open_animation();
+        rv.tile.start_open_animation(None);
         rv
     }
 
     pub fn fixed_size_with_csd_shadow_open(args: Args) -> Self {
         let mut rv = Self::fixed_size_with_csd_shadow(args);
         rv.window.set_color([0.1, 0.1, 0.1, 1.]);
-        rv.tile.start_open_animation();
+        rv.tile.start_open_animation(None);
         rv
     }
 

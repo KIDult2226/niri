@@ -345,7 +345,14 @@ impl EdgeSwipeTracker {
         bottom_zones: &[BottomHotZone],
         continuous_bottom: bool,
     ) -> Option<SwipeZone> {
-        self.touch_down_context(slot, pos, output_geom, bottom_zones, continuous_bottom, true)
+        self.touch_down_context(
+            slot,
+            pos,
+            output_geom,
+            bottom_zones,
+            continuous_bottom,
+            true,
+        )
     }
 
     /// Like [`Self::touch_down`], but takes whether the top-edge fullscreen gesture
@@ -440,9 +447,7 @@ impl EdgeSwipeTracker {
                         "touch_edge_swipe: {:?} edge scroll began at ({:.0},{:.0})",
                         tracked.zone, pos.x, pos.y
                     );
-                    return Some(EdgeSwipeEvent::EdgeScrollBegin {
-                        zone: tracked.zone,
-                    });
+                    return Some(EdgeSwipeEvent::EdgeScrollBegin { zone: tracked.zone });
                 }
                 // Predominantly vertical travel from an edge is not a horizontal
                 // edge scroll; release it so the surface can handle the gesture.
@@ -876,7 +881,13 @@ mod tests {
 
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down(slot(0), pt(200.0, 10.0), geom(0., 0., 1000., 1280.), &[], false),
+            tracker.touch_down(
+                slot(0),
+                pt(200.0, 10.0),
+                geom(0., 0., 1000., 1280.),
+                &[],
+                false
+            ),
             Some(SwipeZone::Top)
         );
         assert_eq!(
@@ -899,11 +910,25 @@ mod tests {
             Some(SwipeZone::Left)
         );
         // Ten logical pixels inward starts the live horizontal scroll gesture.
-        assert_eq!(tracker.touch_motion(slot(0), pt(20.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Left }));
-        assert_eq!(tracker.touch_motion(slot(0), pt(50.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 30.0 }));
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(20.0, 640.0)),
+            Some(EdgeSwipeEvent::EdgeScrollBegin {
+                zone: SwipeZone::Left
+            })
+        );
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(50.0, 640.0)),
+            Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 30.0 })
+        );
         // Reversing feeds a negative delta, so the view can rubber-band back before release.
-        assert_eq!(tracker.touch_motion(slot(0), pt(37.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -13.0 }));
-        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(37.0, 640.0)),
+            Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -13.0 })
+        );
+        assert_eq!(
+            tracker.touch_up_event(slot(0)),
+            Some(EdgeSwipeEnd::HorizontalScroll)
+        );
     }
 
     #[test]
@@ -919,9 +944,20 @@ mod tests {
             ),
             Some(SwipeZone::Right)
         );
-        assert_eq!(tracker.touch_motion(slot(0), pt(980.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Right }));
-        assert_eq!(tracker.touch_motion(slot(0), pt(950.0, 640.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -30.0 }));
-        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(980.0, 640.0)),
+            Some(EdgeSwipeEvent::EdgeScrollBegin {
+                zone: SwipeZone::Right
+            })
+        );
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(950.0, 640.0)),
+            Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -30.0 })
+        );
+        assert_eq!(
+            tracker.touch_up_event(slot(0)),
+            Some(EdgeSwipeEnd::HorizontalScroll)
+        );
     }
 
     #[test]
@@ -1171,7 +1207,9 @@ mod tests {
         );
         assert_eq!(
             tracker.touch_motion(slot(0), pt(1980.0, 700.0)),
-            Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Left })
+            Some(EdgeSwipeEvent::EdgeScrollBegin {
+                zone: SwipeZone::Left
+            })
         );
     }
 
@@ -1596,14 +1634,7 @@ mod tests {
         let g = geom(0., 0., 1000., 1280.);
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
-            tracker.touch_down_context(
-                slot(0),
-                pt(200.0, 10.0),
-                g,
-                &[],
-                true,
-                false
-            ),
+            tracker.touch_down_context(slot(0), pt(200.0, 10.0), g, &[], true, false),
             None
         );
         assert_eq!(tracker.touch_motion(slot(0), pt(200.0, 80.0)), None);
@@ -1644,13 +1675,21 @@ mod tests {
         assert_eq!(tracker.touch_motion(slot(0), pt(1000.0 - 1.0, 600.0)), None);
         assert_eq!(
             tracker.touch_motion(slot(0), pt(980.0, 600.0)),
-            Some(EdgeSwipeEvent::EdgeScrollBegin { zone: SwipeZone::Right })
+            Some(EdgeSwipeEvent::EdgeScrollBegin {
+                zone: SwipeZone::Right
+            })
         );
         assert_eq!(
             tracker.touch_motion(slot(0), pt(960.0, 600.0)),
             Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: -20.0 })
         );
-        assert_eq!(tracker.touch_motion(slot(0), pt(970.0, 600.0)), Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 10.0 }));
-        assert_eq!(tracker.touch_up_event(slot(0)), Some(EdgeSwipeEnd::HorizontalScroll));
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(970.0, 600.0)),
+            Some(EdgeSwipeEvent::EdgeScrollUpdate { delta_x: 10.0 })
+        );
+        assert_eq!(
+            tracker.touch_up_event(slot(0)),
+            Some(EdgeSwipeEnd::HorizontalScroll)
+        );
     }
 }
