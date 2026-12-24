@@ -317,8 +317,8 @@ impl TouchSwipeGrab {
                         let Some(ws) = self.window_gesture.as_mut() else {
                             return true;
                         };
-                        ws.progress = (ws.progress + delta_y / WINDOW_GESTURE_DISTANCE_PX)
-                            .clamp(0., 1.);
+                        ws.progress =
+                            (ws.progress + delta_y / WINDOW_GESTURE_DISTANCE_PX).clamp(0., 1.);
                         self.update_window_preview(data)
                     }
                     GestureState::FixedWindowPinch => return false,

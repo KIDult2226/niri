@@ -362,7 +362,9 @@ pub fn set_frame_blend(
                         srgb_with_gamma(color, gamma)
                     })));
                 } else {
-                    warn!("SDR gamma texture shader missing; client gamma ramp will not be applied");
+                    warn!(
+                        "SDR gamma texture shader missing; client gamma ramp will not be applied"
+                    );
                     renderer.set_default_tex_program_override(None);
                     renderer.set_solid_color_transform(None);
                 }

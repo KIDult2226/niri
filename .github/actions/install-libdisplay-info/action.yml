@@ -1,0 +1,32 @@
+name: Install libdisplay-info 0.2.0
+description: Build libdisplay-info 0.2.0 into /usr/local when the distro package is older than 0.2
+
+inputs:
+  version:
+    description: libdisplay-info release to build
+    required: false
+    default: 0.2.0
+
+runs:
+  using: composite
+  steps:
+    - name: Build and install libdisplay-info
+      shell: bash
+      run: |
+        set -euo pipefail
+        version='${{ inputs.version }}'
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        archive="$tmp/libdisplay-info-$version.tar.gz"
+        curl -fsSL --retry 3 --retry-delay 2 \
+          "https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/$version/libdisplay-info-$version.tar.gz" \
+          -o "$archive"
+        if [ "$version" = "0.2.0" ]; then
+          printf '%s  %s\n' 'f7331fcaf5527251b84c8fb84238d06cd2f458422ce950c80e86c72927aa8c2b' "$archive" | sha256sum -c -
+        fi
+        tar -xzf "$archive" -C "$tmp"
+        meson setup "$tmp/build" "$tmp/libdisplay-info-$version" --prefix=/usr/local --libdir=lib --buildtype=release
+        meson compile -C "$tmp/build"
+        sudo meson install -C "$tmp/build"
+        sudo ldconfig
+        PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion libdisplay-info

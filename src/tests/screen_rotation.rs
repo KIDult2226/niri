@@ -269,9 +269,7 @@ fn blue_green_mix(frame: &[u8]) -> usize {
 fn lock_backdrop(frame: &[u8]) -> usize {
     frame
         .chunks_exact(4)
-        .filter(|p| {
-            p[0].abs_diff(76) <= 3 && p[1].abs_diff(25) <= 3 && p[2].abs_diff(25) <= 3
-        })
+        .filter(|p| p[0].abs_diff(76) <= 3 && p[1].abs_diff(25) <= 3 && p[2].abs_diff(25) <= 3)
         .count()
 }
 
@@ -287,17 +285,39 @@ fn egl_lock_surface_reconfigures_with_the_output_transform() {
     let mut panel =
         Panel::new_with_desktop("screen-rotation { duration-ms 400; curve \"linear\"; };");
     let lock = panel.map_lock_surface((0, u32::MAX, 0, u32::MAX));
-    let initial = panel.f.client(panel.client).lock_surface(&lock).configures_received.last().unwrap().1;
+    let initial = panel
+        .f
+        .client(panel.client)
+        .lock_surface(&lock)
+        .configures_received
+        .last()
+        .unwrap()
+        .1;
     assert_eq!(initial, (320, 192));
 
     panel.turn(Transform::_90);
     panel.f.double_roundtrip(panel.client);
-    let turned = panel.f.client(panel.client).lock_surface(&lock).configures_received.last().unwrap().1;
-    assert_eq!(turned, (192, 320), "lock surface must be reconfigured for portrait");
+    let turned = panel
+        .f
+        .client(panel.client)
+        .lock_surface(&lock)
+        .configures_received
+        .last()
+        .unwrap()
+        .1;
+    assert_eq!(
+        turned,
+        (192, 320),
+        "lock surface must be reconfigured for portrait"
+    );
 
     panel.resize_lock_surface(&lock, (0, u32::MAX, 0, u32::MAX));
     let after = panel.frame(400);
-    assert_eq!(green(&after), after.len() / 4, "portrait lock surface must cover the output");
+    assert_eq!(
+        green(&after),
+        after.len() / 4,
+        "portrait lock surface must cover the output"
+    );
 }
 
 #[test]
@@ -519,12 +539,7 @@ fn egl_locked_rotation_moves_like_the_desktop_over_a_neutral_matte() {
             &shm,
             320,
             192,
-            [
-                (255, 255, 255),
-                (0, 0, 255),
-                (0, 0, 255),
-                (255, 255, 255),
-            ],
+            [(255, 255, 255), (0, 0, 255), (0, 0, 255), (255, 255, 255)],
         );
     }
     panel.f.double_roundtrip(panel.client);
@@ -543,18 +558,16 @@ fn egl_locked_rotation_moves_like_the_desktop_over_a_neutral_matte() {
     {
         let client = panel.f.client(panel.client);
         let lock_surface = client.lock_surface(&lock);
-        assert_eq!(lock_surface.configures_received.last().unwrap().1, (192, 320));
+        assert_eq!(
+            lock_surface.configures_received.last().unwrap().1,
+            (192, 320)
+        );
         lock_surface.ack_last();
         lock_surface.attach_pattern(
             &shm,
             192,
             320,
-            [
-                (0, 255, 0),
-                (255, 255, 255),
-                (255, 255, 255),
-                (0, 255, 0),
-            ],
+            [(0, 255, 0), (255, 255, 255), (255, 255, 255), (0, 255, 0)],
         );
     }
     panel.f.double_roundtrip(panel.client);
@@ -590,7 +603,10 @@ fn egl_locked_rotation_moves_like_the_desktop_over_a_neutral_matte() {
     assert_eq!(blue(&after), 0);
     assert!(green(&after) > 5000);
     assert_eq!(rotation_matte(&after), 0);
-    assert_eq!(difference(&after, &panel.pixels(RenderTarget::ScreenCapture)), 0);
+    assert_eq!(
+        difference(&after, &panel.pixels(RenderTarget::ScreenCapture)),
+        0
+    );
 }
 
 #[test]

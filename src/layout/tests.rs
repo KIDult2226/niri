@@ -3465,9 +3465,8 @@ fn disabled_native_arrangement_restores_interactively_moved_window() {
         let mut out: Vec<_> = layout
             .workspaces()
             .flat_map(|(_, _, ws)| {
-                ws.tiles_with_ipc_layouts().map(|(tile, layout)| {
-                    (*tile.window().id(), layout.pos_in_scrolling_layout)
-                })
+                ws.tiles_with_ipc_layouts()
+                    .map(|(tile, layout)| (*tile.window().id(), layout.pos_in_scrolling_layout))
             })
             .collect();
         out.sort_by_key(|entry| entry.0);

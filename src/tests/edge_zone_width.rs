@@ -541,7 +541,10 @@ fn overlay_layer_owns_edge_touch_over_explicit_zone_and_dock_hot_zone() {
     assert!(!f.niri().layout.is_overview_open());
     touch_up(&mut f, slot(0), 20_000);
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
-    assert!(has_up(&events), "overlay layer must receive the up: {events:?}");
+    assert!(
+        has_up(&events),
+        "overlay layer must receive the up: {events:?}"
+    );
     assert!(f.niri().touch_edge_overview_output.is_none());
 
     // Normal touches elsewhere keep going to the layer as well.
@@ -569,10 +572,7 @@ fn explicit_width_still_owns_bottom_where_no_layer_surface_covers() {
         &mut f,
         layer_client,
         "test-overlay-top",
-        Rectangle::new(
-            Point::from((0, 0)),
-            ((W / 2) as i32, (H / 2) as i32).into(),
-        ),
+        Rectangle::new(Point::from((0, 0)), ((W / 2) as i32, (H / 2) as i32).into()),
     );
     f.niri_complete_animations();
 
