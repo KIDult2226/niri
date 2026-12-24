@@ -2,15 +2,15 @@
 > **Y900 / 8E (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
 >
 > **通用 / Universal**
-> - Touch gesture suite (edge/corner/bottom gestures, finger-count discretes, hold-swipe resize, touch-stream cancellation/latch); touch + pen + mouse + keyboard parity.
-> - Genie/OpenMorph window open/close/minimize animations, launch placeholders and launch hints, whole-screen rotation, HDR state sync, text-input-v3 retap, half-resolution blur.
-> - Smithay nested-output touch coordinate integration; screenshot/recording isolation; native minimize.
+> - Touch gesture suite (edge/corner/bottom gestures, finger-count discretes, hold-swipe resize, touch-stream cancellation/latch); fixed gesture table, live previews and edge rubber-band; touch + pen + mouse + keyboard parity.
+> - Genie/OpenMorph window open/close/minimize animations, launch placeholders and launch hints, whole-screen rotation, HDR/10-bit SDR and panel state sync, text-input-v3 retap, half-resolution blur, native minimize, corner grips, `scroll-column-*`.
+> - Touch drag-and-drop, nested-output touch coordinate integration, wlr output power management, screenshot/recording isolation and old-frame read protection.
 >
 > **Y900 / 8E (SM8750) 专用 / specific**
-> - Validated for Y900 3x HiDPI 3840x2560@120 dual-DSI panel; Dux launch-placeholder handoff and Y900 touch/pen gestures; panel HDR/SDR state handling.
-> - Y900 daily package name `niri-dux-touch`; gesture settings and rotation co-designed with Y900 Dux Shell.
+> - Validated for Y900 3x HiDPI 3840x2560@120Hz dual-DSI panel; Dux launch-placeholder handoff and Y900 touch/pen gestures; DSI handoff and gamma-ramp SDR shader tuning only on `lenovo,y900` / Y900 external DP.
+> - Package `niri-dux-touch-26.04.r3181.g04c58655-1` (aarch64/x86_64).
 >
-> **Branch**: `integration/desktop` · **Release**: [`y900-20261218`](https://github.com/KIDult2226/niri/releases/tag/y900-20261218) · Current package is `niri-dux-touch-26.04.r3226.g7cc02b16-11-aarch64`.
+> **Branch**: `main` (`04c58655`) · **Release**: [`desktop-2026.12.23.1`](https://github.com/KIDult2226/desktop-env-forks/releases/tag/desktop-2026.12.23.1) · `integration/desktop` and `y900-20261218` are historical.
 
 ---
 
@@ -18,7 +18,7 @@
 
 ![Y900 niri 多工作区概览](docs/assets/y900/overview.png)
 
-实机：Lenovo Y900 13"（TB522FU / SM8750）· Arch Linux ARM64 · niri 26.04 (`7cc02b16-max214-edge227`) · 3840×2560 @120Hz 3× HiDPI。
+实机：Lenovo Y900 13"（TB522FU / SM8750）· Arch Linux ARM64 · niri 26.04 (`04c58655`) · 3840×2560 @120Hz 3× HiDPI。
 
 ### 一眼看懂有什么改变 / At a glance
 
