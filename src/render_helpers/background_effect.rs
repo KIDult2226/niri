@@ -360,6 +360,28 @@ fn render_params_for_tile(
     // This corner radius is reset to self.corner_radius in render().
     let clip = clip.then_some((geometry, CornerRadius::default()));
 
+    // A client-requested blur region without geometry clipping is only visible
+    // inside the subregion. Keep the effect element's geometry bounded to it so
+    // damage tracking, framebuffer capture, and drawing do not cover the full
+    // transparent layer (e.g. a full-screen keyboard surface).
+    let effect_geometry = if clip.is_none() {
+        if let Some(subregion) = &subregion {
+            let bounds = subregion
+                .iter()
+                .map(|(a, b)| Rectangle::from_extremities(a, b))
+                .reduce(|a, b| a.merge(b))?
+                .intersection(effect_geometry)?;
+            let bounds = bounds.intersection(effect_geometry)?;
+            let bounds: Rectangle<i32, smithay::utils::Physical> = bounds.to_physical_precise_up(scale);
+            let bounds = bounds.to_f64().to_logical(scale).intersection(effect_geometry)?;
+            bounds
+        } else {
+            effect_geometry
+        }
+    } else {
+        effect_geometry
+    };
+
     Some(RenderParams {
         geometry: effect_geometry,
         subregion,
