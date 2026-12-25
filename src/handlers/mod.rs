@@ -513,20 +513,33 @@ impl WaylandDndGrabHandler for State {
             offset: Point::new(0, 0),
         });
 
-        match type_ {
+        let start_location = match type_ {
             dnd::GrabType::Pointer => {
                 let pointer = seat.get_pointer().unwrap();
                 let start_data = pointer.grab_start_data().unwrap();
+                let location = pointer.current_location();
                 let grab =
                     DnDGrab::new_pointer(&self.niri.display_handle, start_data, source, seat);
                 pointer.set_grab(self, grab, serial, Focus::Keep);
+                location
             }
             dnd::GrabType::Touch => {
                 let touch = seat.get_touch().unwrap();
                 let start_data = touch.grab_start_data().unwrap();
+                let location = start_data.location;
                 let grab = DnDGrab::new_touch(&self.niri.display_handle, start_data, source, seat);
                 touch.set_grab(self, grab, serial);
+                location
             }
+        };
+
+        // Render the DnD icon at the touch/pointer down position immediately.
+        // Touch motion normally drives dnd_update(); without this initial
+        // update a stationary long-press has no ghost until the finger moves.
+        if let Some((output, pos_within_output)) = self.niri.output_under(start_location) {
+            self.niri
+                .layout
+                .dnd_update(output.clone(), pos_within_output);
         }
 
         // FIXME: more granular
