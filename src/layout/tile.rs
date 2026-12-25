@@ -43,6 +43,9 @@ use crate::utils::{
 /// card reached the window rect, reveal the window instead of keeping it invisible forever.
 const PLACEHOLDER_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Focus border/ring color transition; respects the global animation slowdown and off switch.
+const FOCUS_ANIMATION_MS: u32 = 160;
+
 /// Toplevel window with decorations.
 #[derive(Debug)]
 pub struct Tile<W: LayoutElement> {
@@ -108,6 +111,12 @@ pub struct Tile<W: LayoutElement> {
 
     /// The animation of the tile's opacity.
     pub(super) alpha_animation: Option<AlphaAnimation>,
+
+    /// Whether this tile was active in the last update, and its transition progress.
+    focus_initialized: bool,
+    focus_active: bool,
+    focus_progress: f64,
+    focus_animation: Option<Animation>,
 
     /// Active touchscreen action preview (four-finger down / pinch).
     touch_gesture_preview: Option<TouchGesturePreviewKind>,
@@ -279,6 +288,10 @@ impl<W: LayoutElement> Tile<W> {
             move_x_animation: None,
             move_y_animation: None,
             alpha_animation: None,
+            focus_initialized: false,
+            focus_active: false,
+            focus_progress: 0.,
+            focus_animation: None,
             touch_gesture_preview: None,
             touch_gesture_progress: 0.,
             touch_gesture_alpha: 1.,
@@ -602,7 +615,9 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
-        self.are_transitions_ongoing() || self.window.rules().baba_is_float == Some(true)
+        self.are_transitions_ongoing()
+            || self.window.rules().baba_is_float == Some(true)
+            || self.window.are_popup_animations_ongoing()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
@@ -615,6 +630,10 @@ impl<W: LayoutElement> Tile<W> {
                 .alpha_animation
                 .as_ref()
                 .is_some_and(|alpha| !alpha.anim.is_done())
+            || self
+                .focus_animation
+                .as_ref()
+                .is_some_and(|anim| !anim.is_done())
             || self
                 .ssd
                 .as_ref()
@@ -632,7 +651,47 @@ impl<W: LayoutElement> Tile<W> {
                 .is_some_and(|anim| anim.is_between_workspaces)
     }
 
+    fn focus_progress_for(&mut self, is_active: bool) -> f64 {
+        if !self.focus_initialized {
+            self.focus_initialized = true;
+            self.focus_active = is_active;
+            self.focus_progress = if is_active { 1. } else { 0. };
+            return self.focus_progress;
+        }
+
+        if self.focus_active != is_active {
+            self.focus_active = is_active;
+            let to = if is_active { 1. } else { 0. };
+            let config = niri_config::Animation {
+                off: self.options.animations.off,
+                kind: niri_config::animations::Kind::Easing(
+                    niri_config::animations::EasingParams {
+                        duration_ms: FOCUS_ANIMATION_MS,
+                        curve: niri_config::animations::Curve::EaseOutCubic,
+                    },
+                ),
+            };
+            self.focus_animation = Some(Animation::new(
+                self.clock.clone(),
+                self.focus_progress,
+                to,
+                0.,
+                config,
+            ));
+        }
+
+        if let Some(anim) = &self.focus_animation {
+            self.focus_progress = anim.value().clamp(0., 1.);
+            if anim.is_done() {
+                self.focus_animation = None;
+                self.focus_progress = if self.focus_active { 1. } else { 0. };
+            }
+        }
+        self.focus_progress
+    }
+
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
+        let focus_progress = self.focus_progress_for(is_active) as f32;
         let rules = self.window.rules();
         let animated_tile_size = self.animated_tile_size();
         let expanded_progress = self.expanded_progress();
@@ -666,9 +725,9 @@ impl<W: LayoutElement> Tile<W> {
             .geometry_corner_radius()
             .expanded_by(border_width as f32)
             .scaled_by(1. - expanded_progress as f32);
-        self.border.update_render_elements(
+        self.border.update_render_elements_with_progress(
             border_window_size,
-            is_active,
+            focus_progress,
             !draw_border_with_background,
             self.window.is_urgent(),
             Rectangle::new(
@@ -701,9 +760,9 @@ impl<W: LayoutElement> Tile<W> {
             false
         };
         let radius = radius.expanded_by(self.focus_ring.width() as f32);
-        self.focus_ring.update_render_elements(
+        self.focus_ring.update_render_elements_with_progress(
             animated_tile_size,
-            is_active,
+            focus_progress,
             !draw_focus_ring_with_background,
             self.window.is_urgent(),
             view_rect,
@@ -1821,6 +1880,7 @@ impl<W: LayoutElement> Tile<W> {
                     error!("background effect clipping is unimplemented");
                     elem.into()
                 }
+                elem @ LayoutElementRenderElement::Popup(_) => elem.into(),
             };
 
             if clip_to_geometry && clip_shader.is_some() {

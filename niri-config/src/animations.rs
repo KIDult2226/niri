@@ -19,6 +19,7 @@ pub struct Animations {
     /// None selects the effect's preset; any explicit block keeps its own parse defaults.
     pub window_minimize: Option<WindowMinimizeAnim>,
     pub window_minimize_effect: MinimizeEffect,
+    pub popup: PopupAnim,
     pub horizontal_view_movement: HorizontalViewMovementAnim,
     pub window_movement: WindowMovementAnim,
     pub window_resize: WindowResizeAnim,
@@ -42,6 +43,7 @@ impl Default for Animations {
             window_close: Default::default(),
             window_minimize: Default::default(),
             window_minimize_effect: Default::default(),
+            popup: Default::default(),
             window_resize: Default::default(),
             config_notification_open_close: Default::default(),
             exit_confirmation_open_close: Default::default(),
@@ -88,6 +90,8 @@ pub struct AnimationsPart {
     #[knuffel(child, unwrap(argument))]
     pub window_minimize_effect: Option<MinimizeEffect>,
     #[knuffel(child)]
+    pub popup: Option<PopupAnim>,
+    #[knuffel(child)]
     pub horizontal_view_movement: Option<HorizontalViewMovementAnim>,
     #[knuffel(child)]
     pub window_movement: Option<WindowMovementAnim>,
@@ -125,6 +129,7 @@ impl MergeWith<AnimationsPart> for Animations {
             window_open,
             window_close,
             window_minimize_effect,
+            popup,
             horizontal_view_movement,
             window_movement,
             window_resize,
@@ -1005,6 +1010,37 @@ impl Default for WindowMinimizeAnim {
 }
 
 impl<S> knuffel::Decode<S> for WindowMinimizeAnim
+where
+    S: knuffel::traits::ErrorSpan,
+{
+    fn decode_node(
+        node: &knuffel::ast::SpannedNode<S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        let default = Self::default().0;
+        Ok(Self(Animation::decode_node(node, ctx, default, |_, _| {
+            Ok(false)
+        })?))
+    }
+}
+
+/// Popup position/size and appearance transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupAnim(pub Animation);
+
+impl Default for PopupAnim {
+    fn default() -> Self {
+        Self(Animation {
+            off: false,
+            kind: Kind::Easing(EasingParams {
+                duration_ms: 180,
+                curve: Curve::EaseOutCubic,
+            }),
+        })
+    }
+}
+
+impl<S> knuffel::Decode<S> for PopupAnim
 where
     S: knuffel::traits::ErrorSpan,
 {

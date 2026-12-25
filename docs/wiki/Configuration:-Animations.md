@@ -30,6 +30,11 @@ animations {
         curve "ease-out-quad"
     }
 
+    popup {
+        duration-ms 180
+        curve "ease-out-cubic"
+    }
+
     horizontal-view-movement {
         spring damping-ratio=1.0 stiffness=800 epsilon=0.0001
     }
@@ -304,6 +309,23 @@ animations {
                 return color * (1.0 - niri_clamped_progress);
             }
         "
+    }
+}
+```
+
+#### `popup`
+
+<sup>Since: next release</sup>
+
+Position and size transitions for xdg and input-method popups (context menus, tooltips, candidate windows).
+The popup's current surface tree is transformed between rectangles; clients are not resized or asked to redraw.
+With `animations { off; }` or `popup { off; }`, geometry changes snap.
+
+```kdl
+animations {
+    popup {
+        duration-ms 180
+        curve "ease-out-cubic"
     }
 }
 ```

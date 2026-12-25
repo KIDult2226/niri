@@ -2494,6 +2494,17 @@ mod tests {
                 },
                 window_minimize: None,
                 window_minimize_effect: Scale,
+                popup: PopupAnim(
+                    Animation {
+                        off: false,
+                        kind: Easing(
+                            EasingParams {
+                                duration_ms: 180,
+                                curve: EaseOutCubic,
+                            },
+                        ),
+                    },
+                ),
                 horizontal_view_movement: HorizontalViewMovementAnim(
                     Animation {
                         off: false,

@@ -40,6 +40,7 @@ pub mod framebuffer_effect;
 pub mod gradient_fade_texture;
 pub mod memory;
 pub mod offscreen;
+pub mod popup_animation;
 pub mod primary_gpu_texture;
 pub mod render_elements;
 pub mod renderer;

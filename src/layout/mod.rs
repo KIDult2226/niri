@@ -144,6 +144,7 @@ pub struct SizeFrac;
 niri_render_elements! {
     LayoutElementRenderElement<R> => {
         Wayland = BlendSurfaceRenderElement<R>,
+        Popup = crate::render_helpers::popup_animation::PopupRenderElement<R>,
         SolidColor = SolidColorRenderElement,
         BackgroundEffect = BackgroundEffectElement,
     }
@@ -229,6 +230,11 @@ pub trait LayoutElement {
         push: &mut dyn FnMut(LayoutElementRenderElement<R>),
     ) {
         let _ = (ctx, location, scale, alpha, xray_pos, push);
+    }
+
+    /// Whether any popup of the element is still animating its geometry.
+    fn are_popup_animations_ongoing(&self) -> bool {
+        false
     }
 
     /// Renders the background effect behind the main surface of the element.

@@ -1,6 +1,6 @@
 use std::iter::zip;
 
-use niri_config::{CornerRadius, Gradient, GradientRelativeTo};
+use niri_config::{Color, CornerRadius, Gradient, GradientRelativeTo};
 use smithay::backend::renderer::element::{Element as _, Kind};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -27,6 +27,41 @@ niri_render_elements! {
         SolidColor = SolidColorRenderElement,
         Gradient = BorderRenderElement,
     }
+}
+
+fn lerp_color(inactive: Color, active: Color, t: f32) -> Color {
+    Color::from_array_unpremul([
+        inactive.r + (active.r - inactive.r) * t,
+        inactive.g + (active.g - inactive.g) * t,
+        inactive.b + (active.b - inactive.b) * t,
+        inactive.a + (active.a - inactive.a) * t,
+    ])
+}
+
+fn blend_gradient(
+    inactive: Option<Gradient>,
+    active: Option<Gradient>,
+    inactive_color: Color,
+    active_color: Color,
+    t: f32,
+) -> Option<Gradient> {
+    if inactive.is_none() && active.is_none() {
+        return None;
+    }
+    let inactive = inactive.unwrap_or_else(|| Gradient::from(inactive_color));
+    let active = active.unwrap_or_else(|| Gradient::from(active_color));
+    let (angle, relative_to, interpolation) = if t < 0.5 {
+        (inactive.angle, inactive.relative_to, inactive.in_)
+    } else {
+        (active.angle, active.relative_to, active.in_)
+    };
+    Some(Gradient {
+        from: lerp_color(inactive.from, active.from, t),
+        to: lerp_color(inactive.to, active.to, t),
+        angle,
+        relative_to,
+        in_: interpolation,
+    })
 }
 
 impl FocusRing {
@@ -65,16 +100,42 @@ impl FocusRing {
         scale: f64,
         alpha: f32,
     ) {
+        self.update_render_elements_with_progress(
+            win_size,
+            if is_active { 1. } else { 0. },
+            is_border,
+            is_urgent,
+            view_rect,
+            radius,
+            scale,
+            alpha,
+        );
+    }
+
+    pub fn update_render_elements_with_progress(
+        &mut self,
+        win_size: Size<f64, Logical>,
+        active_progress: f32,
+        is_border: bool,
+        is_urgent: bool,
+        view_rect: Rectangle<f64, Logical>,
+        radius: CornerRadius,
+        scale: f64,
+        alpha: f32,
+    ) {
+        let active_progress = active_progress.clamp(0., 1.);
         let width = self.config.width;
         self.full_size = win_size + Size::from((width, width)).upscale(2.);
         self.is_border = is_border;
 
         let color = if is_urgent {
             self.config.urgent_color
-        } else if is_active {
-            self.config.active_color
         } else {
-            self.config.inactive_color
+            lerp_color(
+                self.config.inactive_color,
+                self.config.active_color,
+                active_progress,
+            )
         };
 
         for buf in &mut self.buffers {
@@ -85,10 +146,14 @@ impl FocusRing {
 
         let gradient = if is_urgent {
             self.config.urgent_gradient
-        } else if is_active {
-            self.config.active_gradient
         } else {
-            self.config.inactive_gradient
+            blend_gradient(
+                self.config.inactive_gradient,
+                self.config.active_gradient,
+                self.config.inactive_color,
+                self.config.active_color,
+                active_progress,
+            )
         };
 
         self.use_border_shader = radius != CornerRadius::default() || gradient.is_some();
@@ -271,5 +336,33 @@ impl FocusRing {
 
     pub fn config(&self) -> &niri_config::FocusRing {
         &self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_ring_colors_blend_between_inactive_and_active() {
+        let inactive = Color::new_unpremul(0.2, 0.4, 0.6, 1.);
+        let active = Color::new_unpremul(1., 0.8, 0.4, 0.5);
+        let mid = lerp_color(inactive, active, 0.5);
+        assert!((mid.r - 0.6).abs() < 1e-6);
+        assert!((mid.g - 0.6).abs() < 1e-6);
+        assert!((mid.b - 0.5).abs() < 1e-6);
+        assert!((mid.a - 0.75).abs() < 1e-6);
+
+        assert!(blend_gradient(None, None, inactive, active, 0.5).is_none());
+        let gradient = blend_gradient(
+            Some(Gradient::from(inactive)),
+            Some(Gradient::from(active)),
+            inactive,
+            active,
+            0.5,
+        )
+        .unwrap();
+        assert!((gradient.from.r - 0.6).abs() < 1e-6);
+        assert!((gradient.to.a - 0.75).abs() < 1e-6);
     }
 }

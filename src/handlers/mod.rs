@@ -25,6 +25,9 @@ use smithay::input::tablet::TabletSeatHandler;
 use smithay::input::{keyboard, Seat, SeatHandler, SeatState};
 use smithay::output::Output;
 use smithay::reexports::rustix::fs::{fcntl_setfl, OFlags};
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
+    ContentHint, ContentPurpose,
+};
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
@@ -67,9 +70,6 @@ use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
-use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
-    ContentHint, ContentPurpose,
-};
 use smithay::wayland::text_input::TextInputActivation;
 use smithay::wayland::virtual_pointer::{VirtualPointerBackend, VirtualPointerHandler};
 use smithay::wayland::xdg_activation::{
@@ -77,6 +77,7 @@ use smithay::wayland::xdg_activation::{
 };
 
 pub use crate::handlers::xdg_shell::KdeDecorationsModeState;
+use crate::render_helpers::popup_animation;
 use crate::input::click_grab::ClickGrab;
 use crate::input::has_bind_shadowing_xx_hotkey;
 use crate::layout::workspace::WorkspaceId;
@@ -391,15 +392,25 @@ impl InputMethodHandler for State {
         }
 
         self.unconstrain_popup(&popup);
+        popup_animation::ensure_popup(
+            &popup,
+            self.niri.clock.clone(),
+            self.niri.config.borrow().animations.popup.0,
+        );
 
         if let Err(err) = self.niri.popups.track_popup(popup) {
-            warn!("error tracking ime popup {err:?}");
+            warn!("error tracking ime popup: {err:?}");
         }
     }
 
     fn popup_repositioned(&mut self, surface: PopupSurface) {
         let popup = PopupKind::InputMethod(surface);
         self.unconstrain_popup(&popup);
+        popup_animation::ensure_popup(
+            &popup,
+            self.niri.clock.clone(),
+            self.niri.config.borrow().animations.popup.0,
+        );
 
         if let Some(output) = self.output_for_popup(&popup) {
             self.niri.queue_redraw(&output.clone());
