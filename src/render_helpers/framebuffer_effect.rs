@@ -17,7 +17,9 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::{blur_roi_bounds, RenderParams};
 use crate::render_helpers::blend::FrameBlendState;
-use crate::render_helpers::blur::{blur_roi_enabled, Blur, BlurOptions};
+use crate::render_helpers::blur::{
+    blur_roi_enabled, blur_source_roi, Blur, BlurOptions,
+};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::screen_rotation::RotationFrame;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -333,6 +335,12 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             // Only use the scissored blur when the captured texture maps
             // one-to-one onto the full unclipped destination with no rotation.
             let capture_roi = self.capture_roi(full_dst, clamped_dst, transform, size);
+            // Blit only the framebuffer region that the scissored blur will
+            // actually sample. Outside this region the reusable texture may
+            // contain stale pixels, which the scissored blur never reads.
+            let capture_blit_roi = capture_roi
+                .zip(blur_options)
+                .and_then(|(roi, options)| blur_source_roi(size, options, roi));
 
             // Recreate framebuffer if needed.
             if inner
@@ -391,15 +399,46 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     0,
                 );
 
+                let (src, dst_rect) = if let Some(roi) = capture_blit_roi {
+                    let scale_x = dst.size.w as f64 / size.w as f64;
+                    let scale_y = dst.size.h as f64 / size.h as f64;
+                    let map_x = |v: i32| {
+                        (dst.loc.x
+                            + (v as f64 * scale_x).round() as i32)
+                            .clamp(dst.loc.x, dst.loc.x + dst.size.w)
+                    };
+                    let map_y = |v: i32| {
+                        (dst.loc.y
+                            + (v as f64 * scale_y).round() as i32)
+                            .clamp(dst.loc.y, dst.loc.y + dst.size.h)
+                    };
+                    let src = (
+                        map_x(roi.loc.x),
+                        map_y(roi.loc.y),
+                        map_x(roi.loc.x + roi.size.w),
+                        map_y(roi.loc.y + roi.size.h),
+                    );
+                    let dst_rect = (
+                        roi.loc.x,
+                        roi.loc.y,
+                        roi.loc.x + roi.size.w,
+                        roi.loc.y + roi.size.h,
+                    );
+                    (src, dst_rect)
+                } else {
+                    (
+                        (
+                            dst.loc.x,
+                            dst.loc.y,
+                            dst.loc.x + dst.size.w,
+                            dst.loc.y + dst.size.h,
+                        ),
+                        (0, 0, size.w, size.h),
+                    )
+                };
+
                 gl.BlitFramebuffer(
-                    dst.loc.x,
-                    dst.loc.y,
-                    dst.loc.x + dst.size.w,
-                    dst.loc.y + dst.size.h,
-                    0,
-                    0,
-                    size.w,
-                    size.h,
+                    src.0, src.1, src.2, src.3, dst_rect.0, dst_rect.1, dst_rect.2, dst_rect.3,
                     ffi::COLOR_BUFFER_BIT,
                     ffi::LINEAR,
                 );
