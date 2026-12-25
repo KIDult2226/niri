@@ -12,12 +12,12 @@ use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Frame as _, FrameContext, Offscreen, Texture as _};
 use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
-use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform};
+use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::render_helpers::background_effect::RenderParams;
+use crate::render_helpers::background_effect::{blur_roi_bounds, RenderParams};
 use crate::render_helpers::blend::FrameBlendState;
-use crate::render_helpers::blur::{Blur, BlurOptions};
+use crate::render_helpers::blur::{blur_roi_enabled, Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::screen_rotation::RotationFrame;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -37,6 +37,8 @@ pub struct FramebufferEffectElement {
     clip_geo: Rectangle<f64, Logical>,
     corner_radius: CornerRadius,
     subregion: Option<TransformedRegion>,
+    /// Quantized logical output rect of the blur ROI, if scissoring is eligible.
+    roi_tiles: Option<Rectangle<f64, Logical>>,
     scale: f32,
     blur_options: Option<BlurOptions>,
     noise: f32,
@@ -76,6 +78,7 @@ impl FramebufferEffect {
         let (clip_geo, corner_radius) = params
             .clip
             .unwrap_or((params.geometry, CornerRadius::default()));
+        let roi_tiles = blur_roi_bounds(&params);
 
         let mut id = self.id.clone();
         if let Some(ns) = ns {
@@ -89,6 +92,7 @@ impl FramebufferEffect {
             clip_geo,
             corner_radius,
             subregion: params.subregion,
+            roi_tiles,
             scale: params.scale as f32,
             blur_options,
             noise,
@@ -130,6 +134,70 @@ impl FramebufferEffectElement {
             Uniform::new("saturation", self.saturation),
             Uniform::new("bg_color", [0f32, 0., 0., 0.]),
         ]
+    }
+
+    /// ROI in framebuffer texture pixel coordinates for the scissored blur passes.
+    ///
+    /// Conservative: only applies when the captured full geometry maps 1:1 to
+    /// the texture with Normal output transform and no screen-rotation element.
+    /// Otherwise returns None and the blur runs full-size as before.
+    fn capture_roi(
+        &self,
+        dst: Rectangle<i32, Physical>,
+        clamped_dst: Rectangle<i32, Physical>,
+        transform: Transform,
+        texture_size: Size<i32, Buffer>,
+    ) -> Option<Rectangle<i32, Buffer>> {
+        if !blur_roi_enabled() || self.rotation.is_some() || self.blur_options.is_none() {
+            return None;
+        }
+        let tiles = self.roi_tiles?;
+        if transform != Transform::Normal || clamped_dst != dst {
+            return None;
+        }
+        if texture_size.w <= 0
+            || texture_size.h <= 0
+            || texture_size.w != dst.size.w
+            || texture_size.h != dst.size.h
+        {
+            return None;
+        }
+        let gw = self.geometry.size.w;
+        let gh = self.geometry.size.h;
+        if !gw.is_finite() || !gh.is_finite() || gw <= 0. || gh <= 0. {
+            return None;
+        }
+        if !tiles.loc.x.is_finite()
+            || !tiles.loc.y.is_finite()
+            || !tiles.size.w.is_finite()
+            || !tiles.size.h.is_finite()
+            || tiles.size.w <= 0.
+            || tiles.size.h <= 0.
+        {
+            return None;
+        }
+        let sx = dst.size.w as f64 / gw;
+        let sy = dst.size.h as f64 / gh;
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0. || sy <= 0. {
+            return None;
+        }
+        // Pad by 2 physical pixels to cover fraction rounding and the fact
+        // draw filtering rounds subregion edges to nearest physical pixels.
+        let x0 = ((tiles.loc.x - self.geometry.loc.x) * sx).floor() as i64 - 2;
+        let y0 = ((tiles.loc.y - self.geometry.loc.y) * sy).floor() as i64 - 2;
+        let x1 = ((tiles.loc.x + tiles.size.w - self.geometry.loc.x) * sx).ceil() as i64 + 2;
+        let y1 = ((tiles.loc.y + tiles.size.h - self.geometry.loc.y) * sy).ceil() as i64 + 2;
+        let x0 = x0.clamp(0, texture_size.w as i64) as i32;
+        let y0 = y0.clamp(0, texture_size.h as i64) as i32;
+        let x1 = x1.clamp(0, texture_size.w as i64) as i32;
+        let y1 = y1.clamp(0, texture_size.h as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rectangle::new(
+            Point::new(x0, y0),
+            Size::from((x1 - x0, y1 - y0)),
+        ))
     }
 }
 
@@ -204,6 +272,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 Some(clamped) => clamped,
                 None => return Ok(()),
             };
+            let full_dst = dst;
             let clamp_scale = clamped_dst.size.to_f64() / dst.size.to_f64();
 
             let dst = transform.transform_rect_in(clamped_dst, &output_rect.size);
@@ -256,6 +325,10 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     options.passes = options.passes.min(31) - 1;
                 }
             }
+
+            // Only use the scissored blur when the captured texture maps
+            // one-to-one onto the full unclipped destination with no rotation.
+            let capture_roi = self.capture_roi(full_dst, clamped_dst, transform, size);
 
             // Recreate framebuffer if needed.
             if inner
@@ -349,7 +422,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             if let Some((blur, options)) = blur {
                 let mut guard = frame.renderer();
                 let renderer = guard.as_mut();
-                match blur.render(renderer, framebuffer, options) {
+                match blur.render_with_roi(renderer, framebuffer, options, capture_roi) {
                     Ok(blurred) => inner.intermediate = Some(blurred),
                     Err(err) => {
                         warn!("error rendering blur: {err:?}");
@@ -598,5 +671,106 @@ mod tests {
             }
             assert_eq!(samples.map(|row| row[2]), [0, 255]);
         });
+    }
+
+    #[test]
+    fn capture_roi_only_applies_to_normal_unclipped_exact_fit() {
+        use std::sync::Arc;
+
+        let scale = 3.0;
+        let geometry = Rectangle::new((0., 0.).into(), Size::from((1280., 853.)));
+        let subregion = Some(TransformedRegion {
+            rects: Arc::new(vec![
+                Rectangle::new((300, 200).into(), Size::from((90, 60))),
+                Rectangle::new((500, 380).into(), Size::from((100, 70))),
+            ]),
+            scale: Scale::from(1.),
+            offset: geometry.loc,
+        });
+        let params = RenderParams {
+            geometry,
+            subregion,
+            clip: None,
+            scale,
+        };
+        let blur = Some(BlurOptions {
+            passes: 3,
+            offset: 3.,
+        });
+        let elem = FramebufferEffect::new().render(None, params.clone(), blur, 0., 1.);
+        let dst = geometry.to_physical_precise_round(scale);
+        assert_eq!(dst.size, Size::from((3840, 2559)));
+        let tex_size: Size<i32, Buffer> = Size::from((3840, 2559));
+        // Tiles for [300..600) × [200..450) at 64 logical px are
+        // [256..640) × [192..512), scaled 3× and padded 2 physical px.
+        let expected = Rectangle::new((766, 574).into(), Size::from((1156, 964)));
+        let enabled_expected = blur_roi_enabled().then_some(expected);
+        assert_eq!(
+            elem.capture_roi(dst, dst, Transform::Normal, tex_size),
+            enabled_expected
+        );
+
+        for transform in [
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ] {
+            assert!(
+                elem.capture_roi(dst, dst, transform, tex_size).is_none(),
+                "rotated/flipped transform {transform:?} must fall back"
+            );
+        }
+
+        let clamped = Rectangle::new(dst.loc, Size::from((dst.size.w - 1, dst.size.h)));
+        assert!(
+            elem.capture_roi(dst, clamped, Transform::Normal, tex_size)
+                .is_none(),
+            "partially clamped dst must fall back"
+        );
+        assert!(
+            elem.capture_roi(dst, dst, Transform::Normal, Size::from((3840, 2558)))
+                .is_none(),
+            "mismatched texture size must fall back"
+        );
+        assert!(
+            elem.capture_roi(
+                Rectangle::from_size(Size::from((3840, 2558))),
+                Rectangle::from_size(Size::from((3840, 2558))),
+                Transform::Normal,
+                tex_size,
+            )
+            .is_none(),
+            "fractional geometry scale mismatch must fall back"
+        );
+
+        let no_blur = FramebufferEffect::new().render(None, params.clone(), None, 0., 1.);
+        assert!(no_blur
+            .capture_roi(dst, dst, Transform::Normal, tex_size)
+            .is_none());
+
+        let no_subregion = RenderParams {
+            subregion: None,
+            ..params.clone()
+        };
+        let no_sub_elem = FramebufferEffect::new().render(None, no_subregion, blur, 0., 1.);
+        assert!(no_sub_elem
+            .capture_roi(dst, dst, Transform::Normal, tex_size)
+            .is_none());
+
+        // An arbitrary/clipped final draw region does not change the captured ROI.
+        let clip_rect = Rectangle::new((260.5, 160.25).into(), Size::from((430.75, 340.5)));
+        let clipped = RenderParams {
+            clip: Some((clip_rect, CornerRadius::default())),
+            ..params
+        };
+        let clipped_elem = FramebufferEffect::new().render(None, clipped, blur, 0., 1.);
+        assert_eq!(
+            clipped_elem.capture_roi(dst, dst, Transform::Normal, tex_size),
+            enabled_expected
+        );
     }
 }

@@ -2,13 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use niri_config::CornerRadius;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Point, Rectangle, Scale};
+use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::{with_states, SurfaceData};
 use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::handlers::background_effect::get_cached_blur_region;
 use crate::niri_render_elements;
-use crate::render_helpers::blur::BlurOptions;
+use crate::render_helpers::blur::{blur_roi_enabled, BlurOptions, BLUR_ROI_TILE};
 use crate::render_helpers::damage::ExtraDamage;
 use crate::render_helpers::framebuffer_effect::{FramebufferEffect, FramebufferEffectElement};
 use crate::render_helpers::xray::{XrayElement, XrayPos};
@@ -32,6 +32,11 @@ struct TargetState {
     params: RenderParams,
     blur: Option<BlurOptions>,
     xray: Option<(Point<f64, Logical>, f64)>,
+    /// Quantized blur ROI tiles whose cached pixels are valid.
+    ///
+    /// Recapture when this changes: scissoring only writes this ROI into the
+    /// full-size blur texture, so moving outside it must not reuse stale pixels.
+    roi: Option<Rectangle<f64, Logical>>,
     noise: f32,
     saturation: f32,
 }
@@ -91,6 +96,59 @@ impl RenderParams {
             *radius = radius.fit_to(geo.size.w as f32, geo.size.h as f32);
         }
     }
+}
+
+/// Bounds of the fixed tile grid covering the actual blur subregion.
+///
+/// Used both as the scissor ROI for intermediate blur passes and as part of
+/// the framebuffer capture cache key. Quantizing to a fixed grid lets small
+/// moves inside the same tiles keep using the already rendered texture pixels;
+/// any move to different tiles invalidates and recaptures.
+pub(crate) fn blur_roi_bounds(params: &RenderParams) -> Option<Rectangle<f64, Logical>> {
+    if !blur_roi_enabled() {
+        return None;
+    }
+
+    let subregion = params.subregion.as_ref()?;
+    if subregion.rects.is_empty() {
+        return None;
+    }
+
+    let bounds = params.draw_bounds();
+    let geometry = params.geometry;
+    if !(bounds.loc.x.is_finite()
+        && bounds.loc.y.is_finite()
+        && bounds.size.w.is_finite()
+        && bounds.size.h.is_finite()
+        && geometry.loc.x.is_finite()
+        && geometry.loc.y.is_finite()
+        && geometry.size.w.is_finite()
+        && geometry.size.h.is_finite())
+        || bounds.size.w <= 0.
+        || bounds.size.h <= 0.
+        || geometry.size.w <= 0.
+        || geometry.size.h <= 0.
+    {
+        return None;
+    }
+
+    let xs = ((bounds.loc.x / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE).max(geometry.loc.x);
+    let ys = ((bounds.loc.y / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE).max(geometry.loc.y);
+    let xe = (((bounds.loc.x + bounds.size.w) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
+        .min(geometry.loc.x + geometry.size.w);
+    let ye = (((bounds.loc.y + bounds.size.h) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
+        .min(geometry.loc.y + geometry.size.h);
+    if !(xs.is_finite() && ys.is_finite() && xe.is_finite() && ye.is_finite())
+        || xe <= xs
+        || ye <= ys
+    {
+        return None;
+    }
+
+    Some(Rectangle::new(
+        (xs, ys).into(),
+        Size::from((xe - xs, ye - ys)),
+    ))
 }
 
 niri_render_elements! {
@@ -183,6 +241,11 @@ impl BackgroundEffect {
             .options
             .xray
             .then_some((xray_pos.pos_in_backdrop, xray_pos.zoom));
+        let roi_tiles = if !self.options.xray && blur_options.is_some() {
+            blur_roi_bounds(&params)
+        } else {
+            None
+        };
         let state = self.targets[ctx.target as usize].get_or_insert_with(|| {
             Box::new(TargetState {
                 framebuffer: FramebufferEffect::new(),
@@ -190,16 +253,20 @@ impl BackgroundEffect {
                 params: params.clone(),
                 blur: blur_options,
                 xray: position,
+                roi: roi_tiles,
                 noise,
                 saturation,
             })
         });
         // Smithay tracks changes below the effect. Do not invalidate the
         // framebuffer texture for changes to the client's mask or final shader.
+        // The scissored blur texture is only valid inside the quantized ROI,
+        // so moving to different ROI tiles must recapture.
         let recapture = state.params.geometry != params.geometry
             || state.params.scale != params.scale
             || state.blur != blur_options
-            || state.xray.is_some() != position.is_some();
+            || state.xray.is_some() != position.is_some()
+            || state.roi != roi_tiles;
         if recapture {
             state.framebuffer.damage();
             state.blur = blur_options;
@@ -216,6 +283,7 @@ impl BackgroundEffect {
             state.xray = position;
             state.noise = noise;
             state.saturation = saturation;
+            state.roi = roi_tiles;
         }
 
         if self.options.xray {
