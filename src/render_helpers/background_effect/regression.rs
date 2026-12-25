@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement};
+use smithay::backend::renderer::gles::{GlesFrame, GlesTexture};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::backend::renderer::{Bind as _, Color32F, ExportMem as _, Frame as _, Renderer as _};
 use smithay::utils::user_data::UserDataMap;
@@ -324,7 +326,10 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
         );
         assert!(!damage.is_empty(), "content damage still redraws");
 
-        // Frame 2: blur region moves (draw-only change); cached full-geometry blur is reused.
+        // Frame 2: blur region moves to different quantized ROI tiles.
+        // The scissored blur cache is only valid inside its tiles, so this
+        // must recapture (falling back to the old draw-only behavior when the
+        // optimization is disabled).
         content_commit.increment();
         let bg_elems = render_effect(
             &mut bg,
@@ -335,7 +340,18 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
             None,
         );
         let (_, extra_c2, _, fb_c2) = effect_ids(&bg_elems);
-        assert_eq!(fb_c2, fb_c0, "region move must not invalidate capture");
+        let roi_recaptures = blur_roi_enabled();
+        if roi_recaptures {
+            assert_ne!(
+                fb_c2, fb_c0,
+                "cross-tile region move must recapture scissored blur"
+            );
+        } else {
+            assert_eq!(
+                fb_c2, fb_c0,
+                "without ROI scissoring region move must keep capture"
+            );
+        }
         assert_ne!(extra_c2, extra_c1, "region move must damage draw");
         let elems = build_elements(
             MockElement {
@@ -353,7 +369,10 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
             },
         );
         let (captured, damage) = damage_frame(&mut tracker, &elems, &fb_id);
-        assert!(!captured, "region move must reuse capture");
+        assert_eq!(
+            captured, roi_recaptures,
+            "region move capture must match ROI invalidation"
+        );
         let phys = |p: (i32, i32)| Point::<i32, Physical>::from((p.0 * 5 / 2, p.1 * 5 / 2));
         assert!(
             covers(&damage, phys((200, 200))),
@@ -362,6 +381,48 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
         assert!(
             covers(&damage, phys((800, 600))),
             "new blur region must be damaged: {damage:?}"
+        );
+
+        // Frame 2b: move within the same 64-logical-pixel ROI tiles.
+        // The cached scissored blur stays valid, so capture is reused.
+        content_commit.increment();
+        let panel_b_same_tile = Rectangle::new((696, 504).into(), Size::from((210, 190)));
+        let bg_elems = render_effect(
+            &mut bg,
+            renderer,
+            RenderTarget::Output,
+            full,
+            Some(vec![panel_b_same_tile]),
+            None,
+        );
+        let (_, extra_c2b, _, fb_c2b) = effect_ids(&bg_elems);
+        assert_eq!(fb_c2b, fb_c2, "same-tile move must reuse scissored blur");
+        assert_ne!(extra_c2b, extra_c2, "same-tile move must damage draw");
+        let elems = build_elements(
+            MockElement {
+                id: content_id.clone(),
+                commit: content_commit,
+                geom: full,
+                damage: content_damage.clone(),
+            },
+            bg_elems,
+            MockElement {
+                id: lower_id.clone(),
+                commit: lower_commit,
+                geom: full,
+                damage: vec![],
+            },
+        );
+        let (captured, damage) = damage_frame(&mut tracker, &elems, &fb_id);
+        assert!(!captured, "same-tile move must reuse capture");
+        let phys = |p: (i32, i32)| Point::<i32, Physical>::from((p.0 * 5 / 2, p.1 * 5 / 2));
+        assert!(
+            covers(&damage, phys((700, 500))),
+            "previous same-tile region must be damaged: {damage:?}"
+        );
+        assert!(
+            covers(&damage, phys((905, 693))),
+            "moved same-tile region must be damaged: {damage:?}"
         );
 
         // Frame 3: draw-only option change (noise override) must not recapture.
@@ -376,8 +437,8 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
             None,
         );
         let (_, extra_c3, _, fb_c3) = effect_ids(&bg_elems);
-        assert_eq!(fb_c3, fb_c0, "noise change must not invalidate capture");
-        assert_ne!(extra_c3, extra_c2, "noise change must damage draw");
+        assert_eq!(fb_c3, fb_c2, "noise change must not invalidate capture");
+        assert_ne!(extra_c3, extra_c2b, "noise change must damage draw");
         let elems = build_elements(
             MockElement {
                 id: content_id.clone(),
@@ -407,7 +468,7 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
             Some((clip_rect, CornerRadius::default())),
         );
         let (_, extra_c_clip, _, fb_c_clip) = effect_ids(&bg_elems);
-        assert_eq!(fb_c_clip, fb_c0, "clip change must not invalidate capture");
+        assert_eq!(fb_c_clip, fb_c2, "clip change must not invalidate capture");
         assert_ne!(extra_c_clip, extra_c3, "clip change must damage draw");
         let elems = build_elements(
             MockElement {
@@ -446,7 +507,7 @@ fn nonxray_cache_reuses_capture_for_scroll_region_and_draw_changes() {
             None,
         );
         let (_, _, _, fb_c4) = effect_ids(&bg_elems);
-        assert_ne!(fb_c4, fb_c0, "blur config change bumps framebuffer commit");
+        assert_ne!(fb_c4, fb_c2, "blur config change bumps framebuffer commit");
         let elems = build_elements(
             MockElement {
                 id: content_id.clone(),
@@ -707,5 +768,402 @@ fn xray_draw_damage_tracks_region_changes() {
         assert_eq!(c0, c1, "identical xray params must not damage");
         let c2 = render(&mut bg, params(panel_b));
         assert_ne!(c2, c1, "changed xray region must damage draw");
+    });
+}
+
+fn roi_test_bg(corner: CornerRadius) -> BackgroundEffect {
+    let mut bg = BackgroundEffect::new();
+    bg.update_config(niri_config::Blur {
+        off: false,
+        passes: 3,
+        offset: 3.,
+        noise: 0.,
+        saturation: 1.,
+    });
+    bg.update_render_elements(corner, nonxray_rule(None), true);
+    bg
+}
+
+fn fill_roi_test_frame(frame: &mut GlesFrame<'_, '_>, size: Size<i32, Physical>, phase: u32) {
+    let p = (phase % 4) as f32;
+    let colors = [
+        Color32F::new(0.85, 0.1 + 0.15 * p, 0.1, 1.),
+        Color32F::new(0.1, 0.75, 0.1 + 0.15 * p, 1.),
+        Color32F::new(0.1 + 0.1 * p, 0.15, 0.8, 1.),
+        Color32F::new(0.7, 0.7 - 0.1 * p, 0.2, 1.),
+        Color32F::new(0.2, 0.6, 0.65, 1.),
+        Color32F::new(0.8, 0.3, 0.6, 1.),
+    ];
+    let w = size.w;
+    let h = size.h;
+    let rect = |x: i32, y: i32, w: i32, h: i32| {
+        Rectangle::<i32, Physical>::new((x, y).into(), Size::from((w.max(1), h.max(1))))
+    };
+    let bands = [
+        rect(0, 0, w / 3, h),
+        rect(w / 3, 0, w / 3, h),
+        rect(2 * w / 3, 0, w - 2 * w / 3, h),
+        rect(0, h / 4, w, h / 5),
+        rect(w / 7, h / 2, w / 4, h / 6),
+        rect(2 * w / 5, 3 * h / 7, w / 5, h / 5),
+    ];
+    frame
+        .clear(
+            Color32F::new(0.05, 0.1, 0.15, 1.),
+            &[Rectangle::from_size(size)],
+        )
+        .unwrap();
+    for (r, color) in bands.into_iter().zip(colors) {
+        frame.clear(color, &[r]).unwrap();
+    }
+}
+
+fn render_roi_test_pattern(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    phase: u32,
+) -> GlesTexture {
+    let mut texture = create_texture(renderer, size, Fourcc::Abgr8888).unwrap();
+    {
+        let mut target = renderer.bind(&mut texture).unwrap();
+        let mut frame = renderer
+            .render(&mut target, size, Transform::Normal)
+            .unwrap();
+        fill_roi_test_frame(&mut frame, size, phase);
+        let _ = frame.finish().unwrap();
+    }
+    texture
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_roi_test_effect(
+    renderer: &mut GlesRenderer,
+    bg: &mut BackgroundEffect,
+    params: RenderParams,
+    phys_size: Size<i32, Physical>,
+    phase: u32,
+    cache: &mut UserDataMap,
+    last_commit: &mut Option<CommitCounter>,
+    force_capture: bool,
+) -> (GlesTexture, CommitCounter, bool) {
+    let dst = params.geometry.to_physical_precise_round(params.scale);
+    let elems = {
+        let ctx = RenderCtx {
+            renderer,
+            target: RenderTarget::Output,
+            xray: None,
+        };
+        let mut elems = Vec::new();
+        bg.render(ctx, None, params, XrayPos::default(), &mut |e| {
+            elems.push(e)
+        });
+        elems
+    };
+    let fx = elems
+        .iter()
+        .find_map(|e| match e {
+            BackgroundEffectElement::FramebufferEffect(f) => Some(f),
+            _ => None,
+        })
+        .expect("framebuffer effect");
+    let commit = fx.current_commit();
+    let captured = *last_commit != Some(commit) || force_capture;
+
+    let mut texture = create_texture(renderer, phys_size, Fourcc::Abgr8888).unwrap();
+    {
+        let mut target = renderer.bind(&mut texture).unwrap();
+        let mut frame = renderer
+            .render(&mut target, phys_size, Transform::Normal)
+            .unwrap();
+        fill_roi_test_frame(&mut frame, phys_size, phase);
+        if captured {
+            RenderElement::<GlesRenderer>::capture_framebuffer(
+                fx,
+                &mut frame,
+                fx.src(),
+                dst,
+                cache,
+            )
+            .unwrap();
+        }
+        RenderElement::<GlesRenderer>::draw(
+            fx,
+            &mut frame,
+            fx.src(),
+            dst,
+            &[dst],
+            &[],
+            Some(&*cache),
+        )
+        .unwrap();
+        let _ = frame.finish().unwrap();
+    }
+    *last_commit = Some(commit);
+    (texture, commit, captured)
+}
+
+fn snapshot_roi_test(
+    renderer: &mut GlesRenderer,
+    texture: &GlesTexture,
+    rect: Rectangle<i32, Physical>,
+) -> Vec<u8> {
+    let region = Rectangle::<i32, Buffer>::new(
+        (rect.loc.x, rect.loc.y).into(),
+        Size::from((rect.size.w, rect.size.h)),
+    );
+    let map = renderer
+        .copy_texture(texture, region, Fourcc::Abgr8888)
+        .unwrap();
+    renderer.map_texture(&map).unwrap().to_vec()
+}
+
+fn logical_rect_to_physical(rect: Rectangle<i32, Logical>, scale: f64) -> Rectangle<i32, Physical> {
+    Rectangle::new(
+        (
+            (rect.loc.x as f64 * scale).round() as i32,
+            (rect.loc.y as f64 * scale).round() as i32,
+        )
+            .into(),
+        Size::from((
+            (rect.size.w as f64 * scale).round() as i32,
+            (rect.size.h as f64 * scale).round() as i32,
+        )),
+    )
+}
+
+#[test]
+fn blur_roi_bounds_quantizes_dual_regions_and_rejects_invalid() {
+    let geometry = Rectangle::new((0., 0.).into(), Size::from((1280., 853.)));
+    let make_params = |rects: Vec<Rectangle<i32, Logical>>, geometry, scale| RenderParams {
+        geometry,
+        subregion: Some(TransformedRegion {
+            rects: Arc::new(rects),
+            scale: Scale::from(1.),
+            offset: geometry.loc,
+        }),
+        clip: None,
+        scale,
+    };
+    let panels = vec![
+        Rectangle::new((300, 200).into(), Size::from((90, 60))),
+        Rectangle::new((500, 380).into(), Size::from((100, 70))),
+    ];
+    if !blur_roi_enabled() {
+        assert!(blur_roi_bounds(&make_params(panels, geometry, 3.)).is_none());
+        return;
+    }
+    let roi = blur_roi_bounds(&make_params(panels, geometry, 3.)).unwrap();
+    assert_eq!(
+        roi,
+        Rectangle::new((256., 192.).into(), Size::from((384., 320.)))
+    );
+
+    let offset_geo = Rectangle::new((13.5, 7.25).into(), Size::from((200., 100.)));
+    let outside = vec![Rectangle::new((-100, -100).into(), Size::from((500, 500)))];
+    let roi = blur_roi_bounds(&make_params(outside, offset_geo, 3.)).unwrap();
+    assert_eq!(roi, offset_geo);
+
+    let empty_params = RenderParams {
+        geometry,
+        subregion: Some(TransformedRegion {
+            rects: Arc::new(Vec::new()),
+            scale: Scale::from(1.),
+            offset: geometry.loc,
+        }),
+        clip: None,
+        scale: 3.,
+    };
+    assert!(blur_roi_bounds(&empty_params).is_none());
+    let no_sub = RenderParams {
+        geometry,
+        subregion: None,
+        clip: None,
+        scale: 3.,
+    };
+    assert!(blur_roi_bounds(&no_sub).is_none());
+    let zero_geo = RenderParams {
+        geometry: Rectangle::new((0., 0.).into(), Size::from((0., 100.))),
+        ..no_sub
+    };
+    assert!(blur_roi_bounds(&zero_geo).is_none());
+}
+
+#[test]
+fn nonxray_roi_blur_matches_full_reference_at_3x_odd_output() {
+    let mut headless = Headless::new();
+    headless.add_renderer().unwrap();
+    headless.with_primary_renderer(|renderer| {
+        let scale = 3.0;
+        let phys_size = Size::<i32, Physical>::from((3840, 2559));
+        let geometry = Rectangle::new((0., 0.).into(), Size::from((1280., 853.)));
+        let corner = CornerRadius::from(6.0);
+        let clip_rect = Rectangle::new((210.5, 160.25).into(), Size::from((739.75, 280.5)));
+
+        let params = |rects: Option<Vec<Rectangle<i32, Logical>>>| RenderParams {
+            geometry,
+            subregion: rects.map(|rects| TransformedRegion {
+                rects: Arc::new(rects),
+                scale: Scale::from(1.),
+                offset: geometry.loc,
+            }),
+            clip: Some((clip_rect, CornerRadius::default())),
+            scale,
+        };
+
+        let panel_a = Rectangle::new((300, 200).into(), Size::from((90, 60)));
+        let panel_b = Rectangle::new((500, 380).into(), Size::from((100, 70)));
+        let gap = Rectangle::new((420, 290).into(), Size::from((60, 60)));
+        // Cross-tile target region (tiles x 640..960, y 192..512).
+        let panel_c = Rectangle::new((640, 220).into(), Size::from((80, 50)));
+        let panel_d = Rectangle::new((820, 420).into(), Size::from((90, 60)));
+        // Same-tile move for panel_c (still ending in tile column 10 and row 3/4).
+        let panel_c2 = Rectangle::new((650, 230).into(), Size::from((80, 50)));
+
+        let mut bg = roi_test_bg(corner);
+        let mut cache = UserDataMap::new();
+        let mut last_commit = None;
+
+        // Frame 1: two disjoint regions with a gap at 3× odd 3840×2559.
+        let (opt_a, commit_a, captured_a) = render_roi_test_effect(
+            renderer,
+            &mut bg,
+            params(Some(vec![panel_a, panel_b])),
+            phys_size,
+            0,
+            &mut cache,
+            &mut last_commit,
+            false,
+        );
+        assert!(captured_a, "first frame must capture");
+
+        let mut ref_bg = roi_test_bg(corner);
+        let mut ref_cache = UserDataMap::new();
+        let mut ref_commit = None;
+        let (ref0, _, ref_captured) = render_roi_test_effect(
+            renderer,
+            &mut ref_bg,
+            params(None),
+            phys_size,
+            0,
+            &mut ref_cache,
+            &mut ref_commit,
+            false,
+        );
+        assert!(ref_captured);
+        for panel in [panel_a, panel_b] {
+            let rect = logical_rect_to_physical(panel, scale);
+            assert_eq!(
+                snapshot_roi_test(renderer, &opt_a, rect),
+                snapshot_roi_test(renderer, &ref0, rect),
+                "frame 1 panel {panel:?} must match full blur"
+            );
+        }
+        let gap_rect = logical_rect_to_physical(gap, scale);
+        let raw0 = render_roi_test_pattern(renderer, phys_size, 0);
+        assert_eq!(
+            snapshot_roi_test(renderer, &opt_a, gap_rect),
+            snapshot_roi_test(renderer, &raw0, gap_rect),
+            "gap between blur regions must stay unblurred"
+        );
+        drop(raw0);
+        drop(opt_a);
+
+        // Frame 2: move both regions to different ROI tiles -> must recapture.
+        let (opt_b, commit_b, captured_b) = render_roi_test_effect(
+            renderer,
+            &mut bg,
+            params(Some(vec![panel_c, panel_d])),
+            phys_size,
+            0,
+            &mut cache,
+            &mut last_commit,
+            false,
+        );
+        if blur_roi_enabled() {
+            assert!(captured_b, "cross-tile move must recapture");
+            assert_ne!(commit_b, commit_a, "cross-tile move must bump commit");
+        } else {
+            assert!(!captured_b, "opt-out move must reuse full capture");
+            assert_eq!(commit_b, commit_a, "opt-out move must keep commit");
+        }
+        for panel in [panel_c, panel_d] {
+            let rect = logical_rect_to_physical(panel, scale);
+            assert_eq!(
+                snapshot_roi_test(renderer, &opt_b, rect),
+                snapshot_roi_test(renderer, &ref0, rect),
+                "frame 2 panel {panel:?} must match full blur"
+            );
+        }
+        drop(opt_b);
+
+        // Frame 2b: move within the same ROI tiles -> capture is reused.
+        let (opt_c, commit_c, captured_c) = render_roi_test_effect(
+            renderer,
+            &mut bg,
+            params(Some(vec![panel_c2, panel_d])),
+            phys_size,
+            0,
+            &mut cache,
+            &mut last_commit,
+            false,
+        );
+        assert!(!captured_c, "same-tile move must reuse capture");
+        assert_eq!(commit_c, commit_b, "same-tile move must keep commit");
+        for panel in [panel_c2, panel_d] {
+            let rect = logical_rect_to_physical(panel, scale);
+            assert_eq!(
+                snapshot_roi_test(renderer, &opt_c, rect),
+                snapshot_roi_test(renderer, &ref0, rect),
+                "frame 2b panel {panel:?} must match full blur"
+            );
+        }
+        drop(opt_c);
+        drop(ref0);
+        drop(ref_bg);
+
+        // Frame 3: background changes below the same cached ROI.
+        let (opt_d, commit_d, captured_d) = render_roi_test_effect(
+            renderer,
+            &mut bg,
+            params(Some(vec![panel_c2, panel_d])),
+            phys_size,
+            1,
+            &mut cache,
+            &mut last_commit,
+            true,
+        );
+        assert!(captured_d, "background change must recapture");
+        assert_eq!(commit_d, commit_c, "background change keeps draw commit");
+
+        let mut ref_bg1 = roi_test_bg(corner);
+        let mut ref_cache1 = UserDataMap::new();
+        let mut ref_commit1 = None;
+        let (ref1, _, _) = render_roi_test_effect(
+            renderer,
+            &mut ref_bg1,
+            params(None),
+            phys_size,
+            1,
+            &mut ref_cache1,
+            &mut ref_commit1,
+            false,
+        );
+        for panel in [panel_c2, panel_d] {
+            let rect = logical_rect_to_physical(panel, scale);
+            assert_eq!(
+                snapshot_roi_test(renderer, &opt_d, rect),
+                snapshot_roi_test(renderer, &ref1, rect),
+                "frame 3 panel {panel:?} must match full blur after background change"
+            );
+        }
+        let raw1 = render_roi_test_pattern(renderer, phys_size, 1);
+        assert_eq!(
+            snapshot_roi_test(renderer, &opt_d, gap_rect),
+            snapshot_roi_test(renderer, &raw1, gap_rect),
+            "gap must remain unblurred after background change"
+        );
+        drop(raw1);
+        drop(opt_d);
+        drop(ref1);
     });
 }

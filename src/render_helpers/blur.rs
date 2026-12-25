@@ -1,13 +1,148 @@
 use std::cmp::max;
 use std::iter::{once, zip};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use anyhow::{ensure, Context as _};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::gles::{ffi, link_program, GlesError, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ContextId, Renderer as _, Texture as _};
 use smithay::gpu_span_location;
-use smithay::utils::{Buffer, Size};
+use smithay::utils::{Buffer, Rectangle, Size};
+
+/// Logical output pixels per quantized blur ROI tile.
+///
+/// The grid is fixed in output coordinates so small layer moves within the same
+/// tiles can reuse the previously rendered pixels. Power of two keeps the
+/// logical tile edges exact in f64.
+pub(crate) const BLUR_ROI_TILE: f64 = 64.0;
+
+/// Opt-out switch for A/B testing (`NIRI_BLUR_ROI=0` restores full passes).
+pub(crate) fn blur_roi_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("NIRI_BLUR_ROI").is_none_or(|v| v != "0"));
+    *ENABLED
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BlurPassScissors {
+    /// Scissor for each down pass, in execution order (destination levels 1..=passes).
+    down: Vec<Rectangle<i32, Buffer>>,
+    /// Scissor for each up pass, in execution order (destination levels passes-1..=0).
+    up: Vec<Rectangle<i32, Buffer>>,
+}
+
+fn map_axis_1d(
+    dst_start: i32,
+    dst_end: i32,
+    src_size: i32,
+    dst_size: i32,
+    delta_texels: f64,
+) -> Option<(i32, i32)> {
+    if dst_start >= dst_end || src_size <= 0 || dst_size <= 0 || !delta_texels.is_finite() {
+        return None;
+    }
+
+    // Pixel centers in source texel coordinates (texel i is centered at i).
+    let min = (dst_start as f64 + 0.5) * src_size as f64 / dst_size as f64 - 0.5 - delta_texels;
+    let max = (dst_end as f64 - 0.5) * src_size as f64 / dst_size as f64 - 0.5 + delta_texels;
+
+    // Bilinear taps use floor(coord) and floor(coord)+1. Keep a one-texel guard
+    // for floating point/u32->f32 uniform rounding on either side.
+    let lo = (min.floor() as i64 - 1).clamp(0, (src_size - 1) as i64) as i32;
+    let hi = (max.floor() as i64 + 2).clamp(1, src_size as i64) as i32;
+    if lo >= hi {
+        // Degenerate interval: conservatively use the full axis.
+        Some((0, src_size))
+    } else {
+        Some((lo, hi))
+    }
+}
+
+fn map_rect_to_source(
+    rect: Rectangle<i32, Buffer>,
+    src_size: (i32, i32),
+    dst_size: (i32, i32),
+    delta: (f64, f64),
+) -> Option<Rectangle<i32, Buffer>> {
+    let (x0, x1) = map_axis_1d(
+        rect.loc.x,
+        rect.loc.x + rect.size.w,
+        src_size.0,
+        dst_size.0,
+        delta.0,
+    )?;
+    let (y0, y1) = map_axis_1d(
+        rect.loc.y,
+        rect.loc.y + rect.size.h,
+        src_size.1,
+        dst_size.1,
+        delta.1,
+    )?;
+    Some(Rectangle::new(
+        (x0, y0).into(),
+        Size::from((x1 - x0, y1 - y0)),
+    ))
+}
+
+fn union_rect(a: Rectangle<i32, Buffer>, b: Rectangle<i32, Buffer>) -> Rectangle<i32, Buffer> {
+    let x0 = a.loc.x.min(b.loc.x);
+    let y0 = a.loc.y.min(b.loc.y);
+    let x1 = (a.loc.x + a.size.w).max(b.loc.x + b.size.w);
+    let y1 = (a.loc.y + a.size.h).max(b.loc.y + b.size.h);
+    Rectangle::new((x0, y0).into(), Size::from((x1 - x0, y1 - y0)))
+}
+
+/// Propagates a desired valid output region (level 0) through the existing
+/// full-size downsample/upsample pyramid. Only destination pixels needed for
+/// the ROI are written by each pass; all sizes and sample coordinates stay
+/// identical to the full-surface path, so pixels inside `roi` match exactly.
+fn compute_scissors(
+    levels: &[(i32, i32)],
+    offset: f64,
+    roi: Rectangle<i32, Buffer>,
+) -> Option<BlurPassScissors> {
+    let passes = levels.len().checked_sub(1)?;
+    if passes == 0
+        || !offset.is_finite()
+        || offset < 0.
+        || levels.iter().any(|&(w, h)| w <= 0 || h <= 0)
+    {
+        return None;
+    }
+
+    let level0: Rectangle<i32, Buffer> = Rectangle::from_size(Size::from(levels[0]));
+    let roi0 = roi.intersection(level0)?;
+    if roi0.size.w <= 0 || roi0.size.h <= 0 {
+        return None;
+    }
+
+    // Source region needed at each level for the up chain to produce roi0.
+    let mut up_needed = vec![roi0; levels.len()];
+    for i in 0..passes {
+        // Up pass writes level i sampling what is needed from source level i+1.
+        up_needed[i + 1] =
+            map_rect_to_source(up_needed[i], levels[i + 1], levels[i], (offset, offset))?;
+    }
+
+    // Down chain must compute U[i] for up plus source texels needed by the
+    // next down pass. Level 0 is the full captured framebuffer; only levels
+    // 1..=passes are written by down passes.
+    let mut down_needed = vec![roi0; levels.len()];
+    down_needed[passes] = up_needed[passes];
+    for i in (1..passes).rev() {
+        let src = levels[i];
+        let dst = levels[i + 1];
+        let dx = offset * src.0 as f64 / (2.0 * dst.0 as f64);
+        let dy = offset * src.1 as f64 / (2.0 * dst.1 as f64);
+        let needed = map_rect_to_source(down_needed[i + 1], src, dst, (dx, dy))?;
+        down_needed[i] = union_rect(up_needed[i], needed);
+    }
+
+    let down = (1..=passes).map(|i| down_needed[i]).collect();
+    let up = (0..passes).rev().map(|i| up_needed[i]).collect();
+    Some(BlurPassScissors { down, up })
+}
 
 use crate::render_helpers::shaders::Shaders;
 
@@ -169,6 +304,16 @@ impl Blur {
         source: &GlesTexture,
         options: BlurOptions,
     ) -> anyhow::Result<GlesTexture> {
+        self.render_with_roi(renderer, source, options, None)
+    }
+
+    pub(crate) fn render_with_roi(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        source: &GlesTexture,
+        options: BlurOptions,
+        roi: Option<Rectangle<i32, Buffer>>,
+    ) -> anyhow::Result<GlesTexture> {
         let _span = tracy_client::span!("Blur::render");
         trace!("rendering blur");
 
@@ -198,6 +343,18 @@ impl Blur {
             output.is_unique_reference(),
             "output texture has a non-unique reference"
         );
+
+        let scissors = roi.and_then(|roi| {
+            let levels: Vec<(i32, i32)> = self
+                .textures
+                .iter()
+                .map(|texture| {
+                    let size = texture.size();
+                    (size.w, size.h)
+                })
+                .collect();
+            compute_scissors(&levels, options.offset, roi)
+        });
 
         renderer.with_profiled_context(gpu_span_location!("Blur::render"), |gl| unsafe {
             while gl.GetError() != ffi::NO_ERROR {}
@@ -230,11 +387,16 @@ impl Blur {
 
             let src = once(source).chain(&self.textures[1..]);
             let dst = &self.textures[1..];
-            for (src, dst) in zip(src, dst) {
+            for (k, (src, dst)) in zip(src, dst).enumerate() {
                 let dst_size = dst.size();
                 let w = dst_size.w;
                 let h = dst_size.h;
                 gl.Viewport(0, 0, w, h);
+                if let Some(scissors) = scissors.as_ref() {
+                    let r = &scissors.down[k];
+                    gl.Enable(ffi::SCISSOR_TEST);
+                    gl.Scissor(r.loc.x, r.loc.y, r.size.w, r.size.h);
+                }
 
                 // During downsampling, half_pixel is half of the destination pixel.
                 gl.Uniform2f(program.uniform_half_pixel, 0.5 / w as f32, 0.5 / h as f32);
@@ -290,11 +452,16 @@ impl Blur {
 
             let src = self.textures.iter().rev();
             let dst = self.textures.iter().rev().skip(1);
-            for (src, dst) in zip(src, dst) {
+            for (k, (src, dst)) in zip(src, dst).enumerate() {
                 let dst_size = dst.size();
                 let w = dst_size.w;
                 let h = dst_size.h;
                 gl.Viewport(0, 0, w, h);
+                if let Some(scissors) = scissors.as_ref() {
+                    let r = &scissors.up[k];
+                    gl.Enable(ffi::SCISSOR_TEST);
+                    gl.Scissor(r.loc.x, r.loc.y, r.size.w, r.size.h);
+                }
 
                 // During upsampling, half_pixel is half of the source pixel.
                 let src_size = src.size();
@@ -333,10 +500,403 @@ impl Blur {
 
             gl.DisableVertexAttribArray(program.attrib_vert as u32);
 
+            gl.Disable(ffi::SCISSOR_TEST);
             gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
             gl.DeleteFramebuffers(fbos.len() as _, fbos.as_ptr());
         })?;
 
         Ok(self.textures[0].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pyramid(size: (i32, i32), passes: usize) -> Vec<(i32, i32)> {
+        let mut levels = Vec::with_capacity(passes + 1);
+        let (mut w, mut h) = size;
+        for _ in 0..=passes {
+            levels.push((w, h));
+            w = max(1, w / 2);
+            h = max(1, h / 2);
+        }
+        levels
+    }
+
+    fn check_axis(
+        dst_start: i32,
+        dst_end: i32,
+        src_size: i32,
+        dst_size: i32,
+        delta: f64,
+        factors: &[f64],
+        valid_start: i32,
+        valid_end: i32,
+        what: &str,
+    ) {
+        let valid_end = valid_end.min(src_size);
+        assert!(valid_start >= 0 && valid_end <= src_size && valid_start < valid_end);
+        for d in dst_start..dst_end {
+            let base = (d as f64 + 0.5) * src_size as f64 / dst_size as f64 - 0.5;
+            for &factor in factors {
+                let coord = base + factor * delta;
+                let floor = coord.floor() as i64;
+                let taps = [floor, floor + 1];
+                for tap in taps {
+                    let tap = tap.clamp(0, (src_size - 1) as i64) as i32;
+                    assert!(
+                        tap >= valid_start && tap < valid_end,
+                        "{what}: dst {d} coord {coord} taps texel {tap} outside [{valid_start}, {valid_end}) src {src_size} dst {dst_size} delta {delta}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_samples(
+        dst_rect: Rectangle<i32, Buffer>,
+        src: (i32, i32),
+        dst: (i32, i32),
+        delta: (f64, f64),
+        factors: &[f64],
+        valid: Rectangle<i32, Buffer>,
+        what: &str,
+    ) {
+        check_axis(
+            dst_rect.loc.x,
+            dst_rect.loc.x + dst_rect.size.w,
+            src.0,
+            dst.0,
+            delta.0,
+            factors,
+            valid.loc.x,
+            valid.loc.x + valid.size.w,
+            &format!("{what} x"),
+        );
+        check_axis(
+            dst_rect.loc.y,
+            dst_rect.loc.y + dst_rect.size.h,
+            src.1,
+            dst.1,
+            delta.1,
+            factors,
+            valid.loc.y,
+            valid.loc.y + valid.size.h,
+            &format!("{what} y"),
+        );
+    }
+
+    fn assert_rect_within(rect: Rectangle<i32, Buffer>, level: (i32, i32), what: &str) {
+        assert!(
+            rect.loc.x >= 0
+                && rect.loc.y >= 0
+                && rect.size.w > 0
+                && rect.size.h > 0
+                && rect.loc.x + rect.size.w <= level.0
+                && rect.loc.y + rect.size.h <= level.1,
+            "{what}: rect {rect:?} outside level {level:?}"
+        );
+    }
+
+    fn check_case(size: (i32, i32), passes: usize, offset: f64, roi: Rectangle<i32, Buffer>) {
+        let levels = pyramid(size, passes);
+        let scissors = compute_scissors(&levels, offset, roi)
+            .unwrap_or_else(|| panic!("no scissors for {size:?} p{passes} o{offset} roi{roi:?}"));
+        assert_eq!(scissors.down.len(), passes);
+        assert_eq!(scissors.up.len(), passes);
+
+        let full0 = Rectangle::from_size(Size::from(levels[0]));
+        let roi0 = roi
+            .intersection(full0)
+            .expect("test ROI must intersect level 0");
+        assert_eq!(scissors.up[passes - 1], roi0);
+
+        for (k, r) in scissors.down.iter().enumerate() {
+            assert_rect_within(*r, levels[k + 1], "down");
+        }
+        for (k, r) in scissors.up.iter().enumerate() {
+            let dst_level = passes - 1 - k;
+            assert_rect_within(*r, levels[dst_level], "up");
+        }
+
+        let down_factors = [-1., 0., 1.];
+        let up_factors = [-1., -0.5, 0., 0.5, 1.];
+        for k in 0..passes {
+            let src_level = k;
+            let dst_level = k + 1;
+            let valid = if k == 0 { full0 } else { scissors.down[k - 1] };
+            let src = (levels[src_level].0 as f64, levels[src_level].1 as f64);
+            let dst = (levels[dst_level].0 as f64, levels[dst_level].1 as f64);
+            let delta = (0.5 * offset * src.0 / dst.0, 0.5 * offset * src.1 / dst.1);
+            check_samples(
+                scissors.down[k],
+                levels[src_level],
+                levels[dst_level],
+                delta,
+                &down_factors,
+                valid,
+                &format!("down k{k} size{size:?} p{passes} o{offset}"),
+            );
+        }
+        for k in 0..passes {
+            let dst_level = passes - 1 - k;
+            let src_level = passes - k;
+            let valid = if k == 0 {
+                scissors.down[passes - 1]
+            } else {
+                scissors.up[k - 1]
+            };
+            check_samples(
+                scissors.up[k],
+                levels[src_level],
+                levels[dst_level],
+                (offset, offset),
+                &up_factors,
+                valid,
+                &format!("up k{k} size{size:?} p{passes} o{offset}"),
+            );
+        }
+    }
+
+    #[test]
+    fn compute_scissors_covers_all_sampling_taps_for_odd_and_large_levels() {
+        let large = (3840, 2559);
+        for &offset in &[0., 1.5, 3., 5.4] {
+            for &(x, y, w, h) in &[
+                (0, 0, 1, 1),
+                (120, 300, 180, 120),
+                (1201, 701, 400, 300),
+                (3779, 2558, 1, 1),
+                (0, 1200, 3840, 8),
+            ] {
+                let roi = Rectangle::new((x, y).into(), Size::from((w, h)));
+                check_case(large, 3, offset, roi);
+            }
+        }
+
+        // A small ROI must actually shrink every pass, not degrade to full size.
+        let levels = pyramid(large, 3);
+        let roi = Rectangle::new((1600, 1000).into(), Size::from((64, 64)));
+        let scissors = compute_scissors(&levels, 3.0, roi).unwrap();
+        assert!(scissors.down.iter().enumerate().all(|(k, r)| {
+            let full_area = levels[k + 1].0 as i64 * levels[k + 1].1 as i64;
+            (r.size.w as i64 * r.size.h as i64) * 8 < full_area
+        }));
+        assert!(scissors.up.iter().enumerate().all(|(k, r)| {
+            let level = levels[3 - 1 - k];
+            let full_area = level.0 as i64 * level.1 as i64;
+            (r.size.w as i64 * r.size.h as i64) * 8 < full_area
+        }));
+
+        for &(size, passes, offset) in &[
+            ((513, 127), 3, 3.6),
+            ((513, 127), 5, 1.25),
+            ((33, 17), 4, 2.25),
+            ((7, 5), 4, 1.0),
+            ((2, 1), 3, 3.0),
+            ((1, 1), 3, 1.0),
+        ] {
+            let levels = pyramid(size, passes);
+            for &offset in &[offset, 0.5, 8.25] {
+                let rois = [
+                    Rectangle::new((0, 0).into(), Size::from(size)),
+                    Rectangle::new((size.0 / 3, size.1 / 4).into(), Size::from((1, 1))),
+                    Rectangle::new(
+                        ((size.0 - 1).max(0), (size.1 - 1).max(0)).into(),
+                        Size::from((1, 1)),
+                    ),
+                ];
+                for roi in rois {
+                    if let Some(roi) = roi.intersection(Rectangle::from_size(Size::from(levels[0])))
+                    {
+                        if size.0 * size.1 <= 64 && roi.size.w * roi.size.h > 1000 {
+                            continue;
+                        }
+                        check_case(size, passes, offset, roi);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_scissors_rejects_unusable_inputs() {
+        let levels = pyramid((33, 17), 3);
+        let roi = Rectangle::new((4, 4).into(), Size::from((10, 8)));
+        assert!(compute_scissors(&levels, 3., roi).is_some());
+        assert!(compute_scissors(&levels[..1], 3., roi).is_none());
+        assert!(compute_scissors(&[], 3., roi).is_none());
+        assert!(compute_scissors(&levels, -1., roi).is_none());
+        assert!(compute_scissors(&levels, f64::NAN, roi).is_none());
+        assert!(compute_scissors(&levels, f64::INFINITY, roi).is_none());
+        assert!(compute_scissors(
+            &levels,
+            3.,
+            Rectangle::new((100, 100).into(), Size::from((4, 4)))
+        )
+        .is_none());
+        assert!(compute_scissors(
+            &levels,
+            3.,
+            Rectangle::new((4, 4).into(), Size::from((0, 4)))
+        )
+        .is_none());
+        assert!(compute_scissors(&[(0, 5), (0, 5)], 3., roi).is_none());
+    }
+
+    use smithay::backend::renderer::{
+        Bind as _, Color32F, ExportMem as _, Frame as _, Offscreen as _,
+    };
+    use smithay::utils::{Physical, Transform};
+
+    use crate::backend::Headless;
+    use crate::render_helpers::create_texture;
+
+    fn fill_pattern(
+        renderer: &mut GlesRenderer,
+        texture: &mut GlesTexture,
+        size: Size<i32, Physical>,
+        phase: u32,
+    ) {
+        let mut target = renderer.bind(texture).unwrap();
+        let mut frame = renderer
+            .render(&mut target, size, Transform::Normal)
+            .unwrap();
+        let p = (phase % 4) as f32;
+        let c = [
+            Color32F::new(0.85, 0.1 + 0.15 * p, 0.1, 1.),
+            Color32F::new(0.1, 0.75, 0.1 + 0.15 * p, 1.),
+            Color32F::new(0.1 + 0.1 * p, 0.15, 0.8, 1.),
+            Color32F::new(0.7, 0.7 - 0.1 * p, 0.2, 1.),
+            Color32F::new(0.2, 0.6, 0.65, 1.),
+            Color32F::new(0.8, 0.3, 0.6, 1.),
+        ];
+        let rect = |x: i32, y: i32, w: i32, h: i32| {
+            Rectangle::<i32, Physical>::new((x, y).into(), Size::from((w.max(1), h.max(1))))
+        };
+        let w = size.w;
+        let h = size.h;
+        let bands = [
+            rect(0, 0, w / 3, h),
+            rect(w / 3, 0, w / 3, h),
+            rect(2 * w / 3, 0, w - 2 * w / 3, h),
+            rect(0, h / 4, w, h / 5),
+            rect(w / 7, h / 2, w / 4, h / 6),
+            rect(2 * w / 5, 3 * h / 7, w / 5, h / 5),
+        ];
+        frame
+            .clear(
+                Color32F::new(0.05, 0.1, 0.15, 1.),
+                &[Rectangle::from_size(size)],
+            )
+            .unwrap();
+        for (r, color) in bands.into_iter().zip(c) {
+            frame.clear(color, &[r]).unwrap();
+        }
+        let _ = frame.finish().unwrap();
+    }
+
+    fn snapshot(
+        renderer: &mut GlesRenderer,
+        texture: &GlesTexture,
+        rect: Rectangle<i32, Buffer>,
+    ) -> Vec<u8> {
+        let map = renderer
+            .copy_texture(texture, rect, Fourcc::Abgr8888)
+            .unwrap();
+        renderer.map_texture(&map).unwrap().to_vec()
+    }
+
+    #[test]
+    fn scissored_blur_matches_full_on_odd_sizes_and_restores_gl_state() {
+        let mut headless = Headless::new();
+        headless.add_renderer().unwrap();
+        headless.with_primary_renderer(|renderer| {
+            for &(w, h) in &[(513, 127), (385, 147), (64, 33)] {
+                let size: Size<i32, Physical> = (w, h).into();
+                let format = Fourcc::Abgr8888;
+                let mut source = create_texture(renderer, size, format).unwrap();
+                let options = BlurOptions {
+                    passes: 3,
+                    offset: 3.6,
+                };
+                let roi = Rectangle::<i32, Buffer>::new(
+                    (w / 7, h / 5).into(),
+                    Size::from((w / 3, h / 2)),
+                );
+
+                let mut full_blur = Blur::new(renderer).unwrap();
+                let mut roi_blur = Blur::new(renderer).unwrap();
+                fill_pattern(renderer, &mut source, size, 2);
+                full_blur
+                    .prepare_textures(
+                        |fourcc, size| renderer.create_buffer(fourcc, size),
+                        &source,
+                        options,
+                    )
+                    .unwrap();
+                let full_out = full_blur.render(renderer, &source, options).unwrap();
+                let full_pixels = snapshot(renderer, &full_out, roi);
+                drop(full_out);
+
+                roi_blur
+                    .prepare_textures(
+                        |fourcc, size| renderer.create_buffer(fourcc, size),
+                        &source,
+                        options,
+                    )
+                    .unwrap();
+
+                // Leave different content in the cached textures outside the next ROI.
+                fill_pattern(renderer, &mut source, size, 1);
+                let seed_roi = Rectangle::<i32, Buffer>::new(
+                    ((w - w / 3).max(0), (h - h / 2).max(0)).into(),
+                    Size::from((w / 4, h / 3)),
+                );
+                let seed = roi_blur
+                    .render_with_roi(renderer, &source, options, Some(seed_roi))
+                    .unwrap();
+                drop(seed);
+
+                fill_pattern(renderer, &mut source, size, 2);
+                // Simulate a caller with the scissor test enabled, as GlesFrame does.
+                renderer
+                    .with_context(|gl| unsafe {
+                        gl.Enable(ffi::SCISSOR_TEST);
+                        gl.Scissor(0, 0, w, h);
+                    })
+                    .unwrap();
+                let out = roi_blur
+                    .render_with_roi(renderer, &source, options, Some(roi))
+                    .unwrap();
+                let (scissor, error, framebuffer) = renderer
+                    .with_context(|gl| unsafe {
+                        let scissor = gl.IsEnabled(ffi::SCISSOR_TEST);
+                        let mut framebuffer = 0i32;
+                        gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut framebuffer as *mut _);
+                        let error = gl.GetError();
+                        (scissor, error, framebuffer)
+                    })
+                    .unwrap();
+                assert_eq!(scissor, 0, "scissor test leaked after blur {w}x{h}");
+                assert_eq!(error, ffi::NO_ERROR, "GL error after blur {w}x{h}");
+                assert_eq!(framebuffer, 0, "framebuffer not restored for {w}x{h}");
+
+                let pixels = snapshot(renderer, &out, roi);
+                drop(out);
+                assert_eq!(pixels.len(), full_pixels.len());
+                if let Some(pos) = full_pixels
+                    .iter()
+                    .zip(pixels.iter())
+                    .position(|(a, b)| a != b)
+                {
+                    panic!(
+                        "scissored blur differs on {w}x{h} at byte {pos}: full {} roi {}",
+                        full_pixels[pos], pixels[pos]
+                    );
+                }
+            }
+        });
     }
 }
