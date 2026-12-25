@@ -144,6 +144,63 @@ fn compute_scissors(
     Some(BlurPassScissors { down, up })
 }
 
+/// Level-0 (captured framebuffer) region needed to produce `roi` in the
+/// scissored blur chain. Covers every source texel read by the first down pass
+/// (including bilinear taps), so the framebuffer capture can blit only this
+/// region instead of the full output.
+pub(crate) fn blur_source_roi(
+    base_size: Size<i32, Buffer>,
+    options: BlurOptions,
+    roi: Rectangle<i32, Buffer>,
+) -> Option<Rectangle<i32, Buffer>> {
+    let passes = options.passes.clamp(1, 31) as usize;
+    if base_size.w <= 0 || base_size.h <= 0 {
+        return None;
+    }
+    let mut levels = Vec::with_capacity(passes + 1);
+    let (mut w, mut h) = (base_size.w, base_size.h);
+    for _ in 0..=passes {
+        levels.push((w, h));
+        w = max(1, w / 2);
+        h = max(1, h / 2);
+    }
+    let scissors = compute_scissors(&levels, options.offset, roi)?;
+    let dest = scissors.down.first()?;
+    let (w0, h0) = levels[0];
+    let (w1, h1) = levels[1];
+    if w1 <= 0 || h1 <= 0 {
+        return None;
+    }
+    let axis = |start: i32, end: i32, src: i32, dst: i32| -> Option<(i32, i32)> {
+        if end <= start || src <= 0 || dst <= 0 {
+            return None;
+        }
+        let scale = src as f64 / dst as f64;
+        let offset = 0.5 * options.offset * scale;
+        let lo = (start as f64 * scale - 0.5 - offset).floor() as i64 - 2;
+        let hi = ((end as f64 * scale - 0.5 + offset).floor() as i64) + 3;
+        let lo = lo.clamp(0, (src - 1) as i64) as i32;
+        let hi = hi.clamp(1, src as i64) as i32;
+        (lo < hi).then_some((lo, hi))
+    };
+    let (x0, x1) = axis(
+        dest.loc.x,
+        dest.loc.x + dest.size.w,
+        w0,
+        w1,
+    )?;
+    let (y0, y1) = axis(
+        dest.loc.y,
+        dest.loc.y + dest.size.h,
+        h0,
+        h1,
+    )?;
+    Some(Rectangle::new(
+        (x0, y0).into(),
+        Size::from((x1 - x0, y1 - y0)),
+    ))
+}
+
 use crate::render_helpers::shaders::Shaders;
 
 #[derive(Debug)]
@@ -717,6 +774,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn blur_source_roi_covers_first_down_pass_taps() {
+        for &(size, passes, offset) in &[
+            ((1920, 1279), 2, 3.6),
+            ((3840, 2559), 3, 3.0),
+            ((960, 640), 2, 1.25),
+            ((513, 127), 3, 3.6),
+        ] {
+            let roi = Rectangle::new(
+                (size.0 / 5, size.1 / 3).into(),
+                Size::from((size.0 / 3, size.1 / 4)),
+            );
+            let options = BlurOptions {
+                passes: passes as u8,
+                offset,
+            };
+            let source = blur_source_roi(Size::from(size), options, roi)
+                .unwrap_or_else(|| panic!("no source ROI for {size:?} p{passes} o{offset}"));
+            let levels = pyramid(size, passes);
+            let scissors = compute_scissors(&levels, offset, roi).unwrap();
+            let delta = (
+                0.5 * offset * levels[0].0 as f64 / levels[1].0 as f64,
+                0.5 * offset * levels[0].1 as f64 / levels[1].1 as f64,
+            );
+            check_samples(
+                scissors.down[0],
+                levels[0],
+                levels[1],
+                delta,
+                &[-1., 0., 1.],
+                source,
+                &format!("capture source size{size:?} p{passes} o{offset}"),
+            );
+            assert!(source.size.w * source.size.h < size.0 * size.1);
         }
     }
 
