@@ -155,11 +155,15 @@ impl FramebufferEffectElement {
         if transform != Transform::Normal || clamped_dst != dst {
             return None;
         }
-        if texture_size.w <= 0
-            || texture_size.h <= 0
-            || texture_size.w != dst.size.w
-            || texture_size.h != dst.size.h
-        {
+        // HALF_RES_LIVE_BLUR halves the blur texture after `size` is computed,
+        // and the ROI is only valid for the texture that the blur actually
+        // samples. Accept both the full-size and the exact half-size texture;
+        // anything else is a genuine geometry/scale mismatch.
+        let half_w = dst.size.w / 2;
+        let half_h = dst.size.h / 2;
+        let full_size = texture_size.w == dst.size.w && texture_size.h == dst.size.h;
+        let half_size = texture_size.w == half_w && texture_size.h == half_h;
+        if !full_size && !half_size {
             return None;
         }
         let gw = self.geometry.size.w;
@@ -176,8 +180,8 @@ impl FramebufferEffectElement {
         {
             return None;
         }
-        let sx = dst.size.w as f64 / gw;
-        let sy = dst.size.h as f64 / gh;
+        let sx = texture_size.w as f64 / gw;
+        let sy = texture_size.h as f64 / gh;
         if !sx.is_finite() || !sy.is_finite() || sx <= 0. || sy <= 0. {
             return None;
         }
@@ -708,6 +712,15 @@ mod tests {
         assert_eq!(
             elem.capture_roi(dst, dst, Transform::Normal, tex_size),
             enabled_expected
+        );
+
+        // NIRI_HALF_RES_LIVE_BLUR=1 halves the blur texture before capture_roi
+        // is called. The ROI must stay in the half-res texture's coordinates.
+        let half_tex: Size<i32, Buffer> = Size::from((dst.size.w / 2, dst.size.h / 2));
+        let half_expected = Rectangle::new((382, 285).into(), Size::from((580, 485)));
+        assert_eq!(
+            elem.capture_roi(dst, dst, Transform::Normal, half_tex),
+            blur_roi_enabled().then_some(half_expected)
         );
 
         for transform in [
