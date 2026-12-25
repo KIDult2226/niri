@@ -1167,3 +1167,40 @@ fn nonxray_roi_blur_matches_full_reference_at_3x_odd_output() {
         drop(ref1);
     });
 }
+
+#[test]
+fn layer_blur_region_shrinks_effect_geometry() {
+    let geometry = Rectangle::new((0., 0.).into(), Size::from((1280., 853.)));
+    let rects = Arc::new(vec![
+        Rectangle::new((54, 528).into(), Size::from((373, 325))),
+        Rectangle::new((840, 528).into(), Size::from((373, 325))),
+    ]);
+    let params = render_params_for_tile(
+        geometry,
+        3.,
+        false,
+        false,
+        Some(rects.clone()),
+        geometry,
+        Scale::from(1.),
+    )
+    .unwrap();
+    assert_eq!(params.clip, None);
+    assert_eq!(
+        params.geometry,
+        Rectangle::new((54., 528.).into(), Size::from((1159., 325.)))
+    );
+
+    let clipped = render_params_for_tile(
+        geometry,
+        3.,
+        true,
+        false,
+        Some(rects),
+        geometry,
+        Scale::from(1.),
+    )
+    .unwrap();
+    assert!(clipped.clip.is_some());
+    assert_eq!(clipped.geometry, geometry);
+}
