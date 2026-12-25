@@ -432,6 +432,7 @@ impl Thumbnail {
                 error!("background effect clipping is unimplemented");
                 elem.into()
             }
+            elem @ LayoutElementRenderElement::Popup(_) => elem.into(),
         };
 
         let downscale = move |elem| {

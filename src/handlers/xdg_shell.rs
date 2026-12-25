@@ -48,6 +48,7 @@ use crate::input::resize_grab::ResizeGrab;
 use crate::input::{AnyStartData, DOUBLE_CLICK_TIME};
 use crate::layout::ActivateWindow;
 use crate::niri::{CastTarget, PopupGrabState, State};
+use crate::render_helpers::popup_animation;
 use crate::utils::transaction::Transaction;
 use crate::utils::{
     get_credentials_for_surface, get_monotonic_time, output_matches_name, send_scale_transform,
@@ -89,6 +90,11 @@ impl XdgShellHandler for State {
             }
         }
         self.unconstrain_popup(&popup);
+        popup_animation::ensure_popup(
+            &popup,
+            self.niri.clock.clone(),
+            self.niri.config.borrow().animations.popup.0,
+        );
 
         if let Err(err) = self.niri.popups.track_popup(popup) {
             warn!("error tracking popup: {err:?}");
@@ -1683,6 +1689,11 @@ impl State {
         self.niri.popups.commit(surface);
 
         if let Some(popup) = self.niri.popups.find_popup(surface) {
+            popup_animation::ensure_popup(
+                &popup,
+                self.niri.clock.clone(),
+                self.niri.config.borrow().animations.popup.0,
+            );
             match popup {
                 PopupKind::Xdg(ref popup) => {
                     if !popup.is_initial_configure_sent() {

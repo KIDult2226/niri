@@ -35,6 +35,7 @@ use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::blend::BlendSurfaceRenderElement;
 use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::offscreen::OffscreenData;
+use crate::render_helpers::popup_animation::{self, PopupRenderElement};
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
@@ -365,6 +366,10 @@ impl Mapped {
 
     pub fn toplevel(&self) -> &ToplevelSurface {
         self.window.toplevel().expect("no X11 support")
+    }
+
+    pub fn are_popup_animations_ongoing(&self) -> bool {
+        popup_animation::any_popup_animating(self.toplevel().wl_surface())
     }
 
     /// Recomputes the resolved window rules and returns whether they changed.
@@ -834,7 +839,12 @@ impl LayoutElement for Mapped {
 
             let surface = popup.wl_surface();
             let popup_geo = popup.geometry();
-            let surface_loc = location + (offset - popup.geometry().loc).to_f64();
+            let local_surface_loc = (offset - popup_geo.loc).to_f64();
+            let surface_loc = location + local_surface_loc;
+            let target_local = popup_animation::popup_content_rect(surface, local_surface_loc);
+            let current_local = popup_animation::update_popup_rect(surface, target_local);
+            let target = Rectangle::new(location + target_local.loc, target_local.size);
+            let current = Rectangle::new(location + current_local.loc, current_local.size);
 
             push_elements_from_surface_tree(
                 ctx.renderer,
@@ -843,18 +853,20 @@ impl LayoutElement for Mapped {
                 scale,
                 alpha,
                 Kind::ScanoutCandidate,
-                &mut |elem| push(elem.into()),
+                &mut |elem| {
+                    push(PopupRenderElement::new(elem, target, current).into());
+                },
             );
 
-            let geometry = Rectangle::new(location + offset.to_f64(), popup_geo.size.to_f64());
-            let surface_off = popup_geo.loc.upscale(-1).to_f64();
+            let geometry = current;
+            let surface_off = local_surface_loc - target_local.loc;
             let surface_anim_scale = Scale::from(1.);
             let mut effect = popup_rules.background_effect;
             // Default xray to false for pop-ups since they're always on top of something.
             if effect.xray.is_none() {
                 effect.xray = Some(false);
             }
-            let xray_pos = xray_pos.offset(offset.to_f64());
+            let xray_pos = xray_pos.offset(current_local.loc);
             background_effect::render_for_tile(
                 ctx.as_gles(),
                 None,
@@ -872,6 +884,10 @@ impl LayoutElement for Mapped {
                 &mut |elem| push(elem.into()),
             );
         }
+    }
+
+    fn are_popup_animations_ongoing(&self) -> bool {
+        popup_animation::any_popup_animating(self.toplevel().wl_surface())
     }
 
     fn render_background_effect(

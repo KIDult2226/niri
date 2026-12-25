@@ -7470,6 +7470,26 @@ impl Niri {
 
             // Render.
             res = backend.render(self, output, target_presentation_time);
+            // A popup geometry change starts its animation during render, after the
+            // initial check above. Keep the next frame queued while it is running.
+            if res == RenderResult::Submitted
+                && !self
+                    .output_state
+                    .get(output)
+                    .is_some_and(|state| state.unfinished_animations_remain)
+            {
+                let ongoing = self.layout.are_animations_ongoing(Some(output))
+                    || layer_map_for_output(output)
+                        .layers()
+                        .filter_map(|surface| self.mapped_layer_surfaces.get(surface))
+                        .any(|mapped| mapped.are_animations_ongoing());
+                if ongoing {
+                    self.output_state
+                        .get_mut(output)
+                        .unwrap()
+                        .unfinished_animations_remain = true;
+                }
+            }
         } else {
             // Keep estimated VBlank timer from queueing unnecessary redraws during animations.
             let state = self.output_state.get_mut(output).unwrap();
