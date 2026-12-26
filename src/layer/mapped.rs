@@ -313,7 +313,7 @@ impl MappedLayer {
                 alpha,
                 Kind::ScanoutCandidate,
                 &mut |elem| {
-                    push(PopupRenderElement::new(elem, target, current).into());
+                    push(PopupRenderElement::new(elem, target, current, scale).into());
                 },
             );
 

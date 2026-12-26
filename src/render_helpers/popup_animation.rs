@@ -6,7 +6,7 @@ use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions}
 use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::desktop::{PopupKind, PopupManager};
 use smithay::utils::user_data::UserDataMap;
-use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::with_states;
 use wayland_server::protocol::wl_surface::WlSurface;
 
@@ -172,13 +172,80 @@ pub fn any_popup_animating(surface: &WlSurface) -> bool {
     })
 }
 
-/// Maps one surface-tree element from the popup's target rectangle to its
-/// interpolated rectangle. Content is stretched only while the size animates;
-/// the client surface itself is never laid out or re-rendered.
+/// Maps one surface-tree element at its target size: position follows the
+/// animated top-left, and size changes are revealed by clipping instead of
+/// stretching the texture. Glyphs and bitmaps stay 1:1.
 pub struct PopupRenderElement<R: NiriRenderer> {
     inner: BlendSurfaceRenderElement<R>,
     target: Rectangle<f64, Logical>,
     current: Rectangle<f64, Logical>,
+    full: Rectangle<i32, Physical>,
+    visible: Rectangle<i32, Physical>,
+    moved: bool,
+    clipped: bool,
+}
+
+/// Returns the element at the target's pixel size (translated with the animated
+/// top-left) and the portion visible inside the animated popup rectangle.
+fn popup_render_rects(
+    target: Rectangle<f64, Logical>,
+    current: Rectangle<f64, Logical>,
+    scale: Scale<f64>,
+    inner_geometry: Rectangle<i32, Physical>,
+) -> (Rectangle<i32, Physical>, Rectangle<i32, Physical>) {
+    let target_phys = target.to_physical_precise_round(scale);
+    let current_phys = current.to_physical_precise_round(scale);
+    let translation = current_phys.loc - target_phys.loc;
+    let full = Rectangle::new(inner_geometry.loc + translation, inner_geometry.size);
+    let visible = full
+        .intersection(current_phys)
+        .unwrap_or_else(|| Rectangle::new(current_phys.loc, Size::from((0, 0))));
+    (full, visible)
+}
+
+/// Crops the buffer source to the visible sub-rectangle of `full`, preserving
+/// the full texture's one-to-one pixel mapping (never a scale-to-fit).
+fn crop_src_to_visible(
+    src: Rectangle<f64, Buffer>,
+    transform: Transform,
+    full: Rectangle<i32, Physical>,
+    visible: Rectangle<i32, Physical>,
+) -> Rectangle<f64, Buffer> {
+    if visible == full {
+        return src;
+    }
+    if visible.size.w <= 0 || visible.size.h <= 0 || full.size.w <= 0 || full.size.h <= 0 {
+        return Rectangle::new(src.loc, Size::from((0., 0.)));
+    }
+    let transformed_src = transform.transform_size(src.size);
+    if transformed_src.w <= 0. || transformed_src.h <= 0. {
+        return src;
+    }
+    let full_size = full.size.to_f64();
+    let rel: Rectangle<f64, Physical> = Rectangle::new(
+        Point::new(
+            (visible.loc.x - full.loc.x) as f64,
+            (visible.loc.y - full.loc.y) as f64,
+        ),
+        Size::from((visible.size.w as f64, visible.size.h as f64)),
+    );
+    let rel_src_units: Rectangle<f64, Buffer> = Rectangle::new(
+        Point::new(
+            rel.loc.x * transformed_src.w / full_size.w,
+            rel.loc.y * transformed_src.h / full_size.h,
+        ),
+        Size::from((
+            rel.size.w * transformed_src.w / full_size.w,
+            rel.size.h * transformed_src.h / full_size.h,
+        )),
+    );
+    let src_rel = transform
+        .invert()
+        .transform_rect_in(rel_src_units, &transformed_src);
+    Rectangle::new(
+        Point::new(src.loc.x + src_rel.loc.x, src.loc.y + src_rel.loc.y),
+        src_rel.size,
+    )
 }
 
 impl<R: NiriRenderer> PopupRenderElement<R> {
@@ -186,63 +253,34 @@ impl<R: NiriRenderer> PopupRenderElement<R> {
         inner: BlendSurfaceRenderElement<R>,
         target: Rectangle<f64, Logical>,
         current: Rectangle<f64, Logical>,
+        scale: Scale<f64>,
     ) -> Self {
+        let inner_geometry = inner.geometry(scale);
+        let (full, visible) = popup_render_rects(target, current, scale, inner_geometry);
+        let moved = full.loc != inner_geometry.loc;
+        let clipped = visible != full;
         Self {
             inner,
             target,
             current,
+            full,
+            visible,
+            moved,
+            clipped,
         }
     }
 
     fn is_transformed(&self) -> bool {
-        self.target != self.current
+        self.moved || self.clipped
     }
 
-    fn scale_rect(
+    fn relative_rect(
         &self,
-        rect: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
-    ) -> Rectangle<i32, Physical> {
-        let target: Rectangle<i32, Physical> = self.target.to_physical_precise_round(scale);
-        let current: Rectangle<i32, Physical> = self.current.to_physical_precise_round(scale);
-        if target.size.w <= 0 || target.size.h <= 0 {
-            return rect;
-        }
-        let sx = current.size.w as f64 / target.size.w as f64;
-        let sy = current.size.h as f64 / target.size.h as f64;
-        let loc = Point::new(
-            (rect.loc.x as f64 * sx).round() as i32,
-            (rect.loc.y as f64 * sy).round() as i32,
-        );
-        let size = Size::from((
-            (rect.size.w as f64 * sx).round().max(0.) as i32,
-            (rect.size.h as f64 * sy).round().max(0.) as i32,
-        ));
-        Rectangle::new(loc, size)
-    }
-
-    fn map_rect(
-        &self,
-        rect: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
-    ) -> Rectangle<i32, Physical> {
-        let target: Rectangle<i32, Physical> = self.target.to_physical_precise_round(scale);
-        let current: Rectangle<i32, Physical> = self.current.to_physical_precise_round(scale);
-        if target.size.w <= 0 || target.size.h <= 0 || current.size.w <= 0 || current.size.h <= 0 {
-            return current;
-        }
-
-        let sx = current.size.w as f64 / target.size.w as f64;
-        let sy = current.size.h as f64 / target.size.h as f64;
-        let loc = Point::new(
-            current.loc.x + ((rect.loc.x - target.loc.x) as f64 * sx).round() as i32,
-            current.loc.y + ((rect.loc.y - target.loc.y) as f64 * sy).round() as i32,
-        );
-        let size = Size::from((
-            (rect.size.w as f64 * sx).round().max(0.) as i32,
-            (rect.size.h as f64 * sy).round().max(0.) as i32,
-        ));
-        Rectangle::new(loc, size)
+        mut rect: Rectangle<i32, Physical>,
+    ) -> Option<Rectangle<i32, Physical>> {
+        let bounds = Rectangle::from_size(self.visible.size);
+        rect.loc += self.full.loc - self.visible.loc;
+        rect.intersection(bounds)
     }
 }
 
@@ -262,17 +300,12 @@ where
         self.inner.src()
     }
 
-    fn transform(&self) -> smithay::utils::Transform {
+    fn transform(&self) -> Transform {
         self.inner.transform()
     }
 
-    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
-        let rect = self.inner.geometry(scale);
-        if self.is_transformed() {
-            self.map_rect(rect, scale)
-        } else {
-            rect
-        }
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.visible
     }
 
     fn damage_since(
@@ -281,23 +314,23 @@ where
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
         let damage = self.inner.damage_since(scale, commit);
-        if !self.is_transformed() {
+        if !self.clipped {
             return damage;
         }
         damage
             .into_iter()
-            .map(|rect| self.scale_rect(rect, scale))
+            .filter_map(|rect| self.relative_rect(rect))
             .collect()
     }
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         let regions = self.inner.opaque_regions(scale);
-        if !self.is_transformed() {
+        if !self.clipped {
             return regions;
         }
         regions
             .into_iter()
-            .map(|rect| self.scale_rect(rect, scale))
+            .filter_map(|rect| self.relative_rect(rect))
             .collect()
     }
 
@@ -322,12 +355,18 @@ where
     fn draw(
         &self,
         frame: &mut R::Frame<'_, '_>,
-        src: Rectangle<f64, Buffer>,
+        _src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
+        let src = crop_src_to_visible(
+            self.inner.src(),
+            self.inner.transform(),
+            self.full,
+            self.visible,
+        );
         self.inner
             .draw(frame, src, dst, damage, opaque_regions, cache)
     }
@@ -416,5 +455,78 @@ mod tests {
         clock.set_unadjusted(Duration::from_millis(10));
         assert_eq!(state.update(b), b);
         assert!(!state.is_animating());
+    }
+    #[test]
+    fn popup_render_keeps_target_size_and_clips_growth() {
+        let scale = Scale::from(1.0);
+        let target = rect(0., 0., 200., 40.);
+        let current = rect(0., 0., 120., 40.);
+        let inner = Rectangle::new(Point::from((0, 0)), Size::from((200, 40)));
+        let (full, visible) = popup_render_rects(target, current, scale, inner);
+        assert_eq!(full.size, Size::from((200, 40)), "content must not scale");
+        assert_eq!(
+            visible,
+            Rectangle::new(Point::from((0, 0)), Size::from((120, 40)))
+        );
+
+        let target = rect(0., 0., 120., 40.);
+        let current = rect(20., 10., 120., 40.);
+        let inner = Rectangle::new(Point::from((0, 0)), Size::from((120, 40)));
+        let (full, visible) = popup_render_rects(target, current, scale, inner);
+        assert_eq!(
+            full,
+            Rectangle::new(Point::from((20, 10)), Size::from((120, 40)))
+        );
+        assert_eq!(visible, full, "position-only motion stays fully visible");
+
+        // Shrinking snaps content to its smaller target size; it is never
+        // scaled down from the old larger texture.
+        let target = rect(0., 0., 120., 40.);
+        let current = rect(0., 0., 200., 40.);
+        let inner = Rectangle::new(Point::from((0, 0)), Size::from((120, 40)));
+        let (full, visible) = popup_render_rects(target, current, scale, inner);
+        assert_eq!(full, Rectangle::from_size(Size::from((120, 40))));
+        assert_eq!(visible, full);
+    }
+
+    #[test]
+    fn popup_clip_crops_source_without_scaling() {
+        let src = Rectangle::new(Point::from((0., 0.)), Size::from((600., 120.)));
+        let full = Rectangle::new(Point::from((100, 50)), Size::from((600, 120)));
+        let visible = Rectangle::new(Point::from((100, 50)), Size::from((360, 120)));
+        let cropped = crop_src_to_visible(src, Transform::Normal, full, visible);
+        assert_eq!(
+            cropped,
+            Rectangle::new(Point::from((0., 0.)), Size::from((360., 120.)))
+        );
+
+        let visible = Rectangle::new(Point::from((340, 50)), Size::from((360, 120)));
+        let cropped = crop_src_to_visible(src, Transform::Normal, full, visible);
+        assert_eq!(
+            cropped,
+            Rectangle::new(Point::from((240., 0.)), Size::from((360., 120.)))
+        );
+
+        // Buffer scale 3: physical crop maps to the corresponding 3x buffer pixels.
+        let scaled_src = Rectangle::new(Point::from((0., 0.)), Size::from((900., 120.)));
+        let scaled = crop_src_to_visible(
+            scaled_src,
+            Transform::Normal,
+            Rectangle::new(Point::from((100, 50)), Size::from((300, 40))),
+            Rectangle::new(Point::from((100, 50)), Size::from((180, 40))),
+        );
+        assert_eq!(
+            scaled,
+            Rectangle::new(Point::from((0., 0.)), Size::from((540., 120.)))
+        );
+
+        // A 90-degree rotated buffer: output crop maps back to buffer coordinates.
+        let rotated = crop_src_to_visible(
+            src,
+            Transform::_90,
+            Rectangle::new(Point::from((100, 50)), Size::from((120, 600))),
+            Rectangle::new(Point::from((100, 50)), Size::from((120, 300))),
+        );
+        assert_eq!(rotated.size, Size::from((300., 120.)));
     }
 }
