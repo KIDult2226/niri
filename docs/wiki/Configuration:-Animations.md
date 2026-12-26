@@ -318,7 +318,7 @@ animations {
 <sup>Since: next release</sup>
 
 Position and size transitions for xdg and input-method popups (context menus, tooltips, candidate windows).
-The popup's current surface tree is transformed between rectangles; clients are not resized or asked to redraw.
+The popup content keeps its target pixel size: position is tweened, and size changes are revealed by clipping instead of scaling the surface texture, so glyphs and bitmaps stay undistorted. Shrinking content snaps to the new size. Clients are not resized or asked to redraw.
 With `animations { off; }` or `popup { off; }`, geometry changes snap.
 
 ```kdl
