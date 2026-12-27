@@ -83,7 +83,7 @@ use crate::input::click_grab::ClickGrab;
 use crate::input::has_bind_shadowing_xx_hotkey;
 use crate::layout::workspace::WorkspaceId;
 use crate::layout::{ActivateWindow, LayoutElement};
-use crate::niri::{ClientState, DndIcon, LockState, NewClient, State};
+use crate::niri::{pid_is_trusted_desktop_shell, ClientState, DndIcon, LockState, NewClient, State};
 use crate::protocols::ext_workspace::{self, ExtWorkspaceHandler, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{
     self, ForeignToplevelHandler, ForeignToplevelManagerState,
@@ -101,7 +101,7 @@ use crate::protocols::output_power_management::{
 };
 use crate::protocols::screencopy::{Screencopy, ScreencopyHandler, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::{XxHotkeyHandler, XxHotkeyManagerState};
-use crate::utils::{output_size, send_scale_transform};
+use crate::utils::{get_credentials_for_surface, output_size, send_scale_transform};
 
 // The blanket delegate_dispatch2!(State) lives in src/niri.rs (upstream) and
 // covers every Dispatch2/GlobalDispatch2 user-data type, including the
@@ -520,6 +520,22 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         type_: dnd::GrabType,
     ) {
+        // Announce every non-shell Wayland drag source (including Chromium,
+        // Electron, Flutter, GTK and the xwayland-satellite X11 bridge) to
+        // Transfer Shelf so its edge peek/input mask is ready before the
+        // pointer reaches the edge. The shell's own drags (Transfer Shelf
+        // entries, Files, etc.) already handle their own notification.
+        let source_is_shell = icon
+            .as_ref()
+            .and_then(get_credentials_for_surface)
+            .is_some_and(|credentials| {
+                credentials.pid > 0 && pid_is_trusted_desktop_shell(credentials.pid as u32)
+            });
+        self.niri.dnd_shelf_notified = !source_is_shell;
+        if self.niri.dnd_shelf_notified {
+            self.spawner.spawn(transfer_shelf_drag_command(true), None);
+        }
+
         self.niri.dnd_icon = icon.map(|surface| DndIcon {
             surface,
             offset: Point::new(0, 0),
@@ -572,6 +588,7 @@ impl DndGrabHandler for State {
 
         // End DnD before activating a specific window below so that it takes precedence.
         self.niri.on_maybe_dnd_ended();
+        self.notify_transfer_shelf_drag_end();
 
         // Activate the target output, since that's how Firefox drag-tab-into-new-window works for
         // example. On successful drop, additionally activate the target window.
@@ -599,6 +616,27 @@ impl DndGrabHandler for State {
         trace!("dnd cancelled");
 
         self.niri.on_maybe_dnd_ended();
+        self.notify_transfer_shelf_drag_end();
+    }
+}
+
+fn transfer_shelf_drag_command(active: bool) -> Vec<String> {
+    vec![
+        String::from("/usr/bin/dms"),
+        String::from("ipc"),
+        String::from("call"),
+        String::from("transferShelf"),
+        String::from(if active { "dragBegin" } else { "dragEnd" }),
+    ]
+}
+
+impl State {
+    fn notify_transfer_shelf_drag_end(&mut self) {
+        if !self.niri.dnd_shelf_notified {
+            return;
+        }
+        self.niri.dnd_shelf_notified = false;
+        self.spawner.spawn(transfer_shelf_drag_command(false), None);
     }
 }
 
@@ -1186,5 +1224,22 @@ impl XxHotkeyHandler for State {
             mod_key,
             key,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_shelf_drag_commands_use_ipc_begin_end() {
+        assert_eq!(
+            transfer_shelf_drag_command(true),
+            ["/usr/bin/dms", "ipc", "call", "transferShelf", "dragBegin"]
+        );
+        assert_eq!(
+            transfer_shelf_drag_command(false),
+            ["/usr/bin/dms", "ipc", "call", "transferShelf", "dragEnd"]
+        );
     }
 }

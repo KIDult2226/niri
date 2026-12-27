@@ -645,6 +645,9 @@ pub struct Niri {
     pub cursor_texture_cache: CursorTextureCache,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub dnd_icon: Option<DndIcon>,
+    /// Whether the current drag was announced to Transfer Shelf through
+    /// `dms ipc call transferShelf dragBegin`.
+    pub dnd_shelf_notified: bool,
     /// Outputs that the pointer (along with its DnD icon) overlaps.
     pub outputs_overlapping_pointer: Vec<Output>,
     /// Contents under pointer.
@@ -4991,6 +4994,7 @@ impl Niri {
             cursor_texture_cache: Default::default(),
             cursor_shape_manager_state,
             dnd_icon: None,
+            dnd_shelf_notified: false,
             outputs_overlapping_pointer: Vec::new(),
             pointer_contents: PointContents::default(),
             pointer_visibility: PointerVisibility::Visible,
