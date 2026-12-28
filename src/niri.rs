@@ -4491,6 +4491,9 @@ impl Niri {
         for output in &outputs {
             let blend = self.output_blend_description(output);
             for layer in layer_map_for_output(output).layers() {
+                if !is_mapped(layer.wl_surface()) {
+                    continue;
+                }
                 updates.push((layer.wl_surface().clone(), blend));
             }
         }
@@ -7859,6 +7862,9 @@ impl Niri {
         let xray_bd = xray.backdrop[RenderTarget::Output as usize].borrow();
 
         for layer in layer_map_for_output(output).layers() {
+            if !is_mapped(layer.wl_surface()) {
+                continue;
+            }
             let surface = layer.wl_surface();
             let is_background = layer.layer() == Layer::Background;
 
@@ -7981,6 +7987,9 @@ impl Niri {
         }
 
         for surface in layer_map_for_output(output).layers() {
+            if !is_mapped(surface.wl_surface()) {
+                continue;
+            }
             surface.send_dmabuf_feedback(
                 output,
                 |_, _| Some(output.clone()),
@@ -8142,6 +8151,9 @@ impl Niri {
         }
 
         for surface in layer_map_for_output(output).layers() {
+            if !is_mapped(surface.wl_surface()) {
+                continue;
+            }
             surface.send_frame(output, frame_callback_time, None, should_send);
         }
 
@@ -8292,6 +8304,9 @@ impl Niri {
         }
 
         for surface in layer_map_for_output(output).layers() {
+            if !is_mapped(surface.wl_surface()) {
+                continue;
+            }
             surface.take_presentation_feedback(
                 &mut feedback,
                 surface_primary_scanout_output,
