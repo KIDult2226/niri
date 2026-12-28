@@ -692,6 +692,9 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 for output in state.niri.global_space.outputs() {
                     let name = output.name();
                     for surface in layer_map_for_output(output).layers() {
+                        if !crate::utils::is_mapped(surface.wl_surface()) {
+                            continue;
+                        }
                         let layer = match surface.layer() {
                             Layer::Background => niri_ipc::Layer::Background,
                             Layer::Bottom => niri_ipc::Layer::Bottom,
