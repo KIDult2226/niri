@@ -144,6 +144,7 @@ use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospe
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
 use crate::frame_clock::FrameClock;
+use crate::uclamp::FrameHint;
 use crate::handlers::image_copy_capture::{
     self as image_copy_capture_impl, CursorCaptureGeometry, ImageCopyCursorSession,
     ImageCopySession,
@@ -452,6 +453,9 @@ pub struct Niri {
     pub socket_name: Option<OsString>,
 
     pub start_time: Instant,
+
+    /// Frame-budget uclamp.min and LPM-bias hints for the compositor thread.
+    pub frame_hint: FrameHint,
 
     /// Last pointer or touch press, used to anchor window-open animations.
     pub last_pointer_press: Cell<Option<(Point<f64, Logical>, Instant)>>,
@@ -1239,7 +1243,11 @@ impl State {
         // build up (the 1 second frame callback timer will call this line).
         self.niri.advance_animations();
 
+        self.niri.prepare_frame_hint();
+        let frame_hint_start = std::time::Instant::now();
         self.niri.redraw_queued_outputs(&mut self.backend);
+        self.niri
+            .finish_frame_hint(frame_hint_start.elapsed());
 
         {
             let _span = tracy_client::span!("flush_clients");
@@ -4891,6 +4899,7 @@ impl Niri {
             display_handle,
             is_session_instance,
             start_time: Instant::now(),
+            frame_hint: FrameHint::new(),
             last_pointer_press: Cell::new(None),
             // Tests set this explicitly; reading the session's hint directory
             // from a test process would consume the user's real launch hints.
@@ -6276,6 +6285,44 @@ impl Niri {
     pub fn queue_redraw(&mut self, output: &Output) {
         let state = self.output_state.get_mut(output).unwrap();
         state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+    }
+
+    pub(crate) fn frame_activity_pending(&self) -> bool {
+        self.output_state.values().any(|state| {
+            state.unfinished_animations_remain
+                || matches!(
+                    state.redraw_state,
+                    RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+                )
+                || matches!(
+                    state.redraw_state,
+                    RedrawState::WaitingForVBlank {
+                        redraw_needed: true,
+                        ..
+                    }
+                )
+        })
+    }
+
+    pub(crate) fn frame_budget(&self) -> Option<std::time::Duration> {
+        self.output_state
+            .values()
+            .filter_map(|state| state.frame_clock.refresh_interval())
+            .min()
+    }
+
+    pub(crate) fn prepare_frame_hint(&mut self) {
+        let active = self.frame_activity_pending();
+        self.frame_hint.update(active, false);
+    }
+
+    pub(crate) fn finish_frame_hint(&mut self, elapsed: std::time::Duration) {
+        let active = self.frame_activity_pending();
+        let over_budget = self
+            .frame_budget()
+            .is_some_and(|budget| elapsed > budget.mul_f64(0.70))
+            || elapsed > std::time::Duration::from_millis(6);
+        self.frame_hint.update(active, over_budget);
     }
 
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {

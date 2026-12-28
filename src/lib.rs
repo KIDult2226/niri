@@ -22,6 +22,7 @@ pub mod render_helpers;
 pub mod rubber_band;
 #[cfg(feature = "xdp-gnome-screencast")]
 pub mod screencasting;
+pub mod uclamp;
 pub mod ui;
 pub mod utils;
 pub mod window;
