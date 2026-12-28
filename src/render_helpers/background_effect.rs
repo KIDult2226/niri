@@ -372,8 +372,38 @@ fn render_params_for_tile(
                 .reduce(|a, b| a.merge(b))?
                 .intersection(effect_geometry)?;
             let bounds = bounds.intersection(effect_geometry)?;
-            let bounds: Rectangle<i32, smithay::utils::Physical> = bounds.to_physical_precise_up(scale);
-            let bounds = bounds.to_f64().to_logical(scale).intersection(effect_geometry)?;
+            // Quantize the cached blur bounds to the same fixed tiles as the
+            // blur ROI. Then moving the region within a tile keeps geometry and
+            // cache valid instead of recapturing on every pixel of motion.
+            let bounds = if blur_roi_enabled() {
+                let x0 = ((bounds.loc.x / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)
+                    .max(effect_geometry.loc.x);
+                let y0 = ((bounds.loc.y / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)
+                    .max(effect_geometry.loc.y);
+                let x1 = (((bounds.loc.x + bounds.size.w) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
+                    .min(effect_geometry.loc.x + effect_geometry.size.w);
+                let y1 = (((bounds.loc.y + bounds.size.h) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
+                    .min(effect_geometry.loc.y + effect_geometry.size.h);
+                if x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && x1 > x0
+                    && y1 > y0
+                {
+                    Rectangle::new((x0, y0).into(), Size::from((x1 - x0, y1 - y0)))
+                } else {
+                    bounds
+                }
+            } else {
+                bounds
+            };
+            let bounds: Rectangle<i32, smithay::utils::Physical> =
+                bounds.to_physical_precise_up(scale);
+            let bounds = bounds
+                .to_f64()
+                .to_logical(scale)
+                .intersection(effect_geometry)?;
             bounds
         } else {
             effect_geometry

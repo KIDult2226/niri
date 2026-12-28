@@ -1186,10 +1186,39 @@ fn layer_blur_region_shrinks_effect_geometry() {
     )
     .unwrap();
     assert_eq!(params.clip, None);
-    assert_eq!(
-        params.geometry,
-        Rectangle::new((54., 528.).into(), Size::from((1159., 325.)))
-    );
+    if blur_roi_enabled() {
+        assert_eq!(
+            params.geometry,
+            Rectangle::new((0., 512.).into(), Size::from((1216., 341.)))
+        );
+    } else {
+        assert_eq!(
+            params.geometry,
+            Rectangle::new((54., 528.).into(), Size::from((1159., 325.)))
+        );
+    }
+
+    // Moving within the same 64 logical pixel tiles keeps the cached effect
+    // geometry, so the ROI and framebuffer cache remain valid.
+    let moved_rects = Arc::new(vec![
+        Rectangle::new((56, 530).into(), Size::from((373, 325))),
+        Rectangle::new((842, 530).into(), Size::from((373, 325))),
+    ]);
+    let moved = render_params_for_tile(
+        geometry,
+        3.,
+        false,
+        false,
+        Some(moved_rects),
+        geometry,
+        Scale::from(1.),
+    )
+    .unwrap();
+    if blur_roi_enabled() {
+        assert_eq!(moved.geometry, params.geometry);
+    } else {
+        assert_ne!(moved.geometry, params.geometry);
+    }
 
     let clipped = render_params_for_tile(
         geometry,
