@@ -1169,6 +1169,45 @@ fn nonxray_roi_blur_matches_full_reference_at_3x_odd_output() {
 }
 
 #[test]
+fn compact_layer_blur_keeps_surface_sized_cache_across_moves() {
+    let surface = Rectangle::new((0., 0.).into(), Size::from((600., 360.)));
+    let first = Arc::new(vec![Rectangle::new(
+        (20, 60).into(),
+        Size::from((560, 274)),
+    )]);
+    let moved = Arc::new(vec![Rectangle::new(
+        (20, 140).into(),
+        Size::from((560, 274)),
+    )]);
+    let a = render_params_for_tile(
+        surface,
+        2.5,
+        false,
+        false,
+        Some(first),
+        surface,
+        Scale::from(1.),
+    )
+    .unwrap();
+    let b = render_params_for_tile(
+        surface,
+        2.5,
+        false,
+        false,
+        Some(moved),
+        surface,
+        Scale::from(1.),
+    )
+    .unwrap();
+    if blur_roi_enabled() {
+        assert_eq!(a.geometry, surface);
+        assert_eq!(b.geometry, surface);
+        assert_eq!(blur_roi_bounds(&a), Some(surface));
+        assert_eq!(blur_roi_bounds(&b), Some(surface));
+    }
+}
+
+#[test]
 fn layer_blur_region_shrinks_effect_geometry() {
     let geometry = Rectangle::new((0., 0.).into(), Size::from((1280., 853.)));
     let rects = Arc::new(vec![

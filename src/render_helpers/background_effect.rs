@@ -132,6 +132,15 @@ pub(crate) fn blur_roi_bounds(params: &RenderParams) -> Option<Rectangle<f64, Lo
         return None;
     }
 
+    // Compact surfaces (keyboard card, popup envelope) keep their full size
+    // as cache bounds, so animating the subregion inside them never changes
+    // the capture key or re-blurs the same backdrop.
+    let geometry_area = geometry.size.w * geometry.size.h;
+    let bounds_area = bounds.size.w * bounds.size.h;
+    if geometry_area <= bounds_area * 2.0 {
+        return Some(geometry);
+    }
+
     let xs = ((bounds.loc.x / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE).max(geometry.loc.x);
     let ys = ((bounds.loc.y / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE).max(geometry.loc.y);
     let xe = (((bounds.loc.x + bounds.size.w) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
@@ -372,18 +381,24 @@ fn render_params_for_tile(
                 .reduce(|a, b| a.merge(b))?
                 .intersection(effect_geometry)?;
             let bounds = bounds.intersection(effect_geometry)?;
-            // Quantize the cached blur bounds to the same fixed tiles as the
-            // blur ROI. Then moving the region within a tile keeps geometry and
-            // cache valid instead of recapturing on every pixel of motion.
-            let bounds = if blur_roi_enabled() {
+            let surface_geometry = effect_geometry;
+            let surface_area = surface_geometry.size.w * surface_geometry.size.h;
+            let bounds_area = bounds.size.w * bounds.size.h;
+            // Compact surfaces keep the whole surface as the cached effect
+            // geometry; subregion motion inside it then reuses the same blur
+            // texture. Only large transparent surfaces shrink to quantized
+            // subregion tiles.
+            let bounds = if blur_roi_enabled() && surface_area <= bounds_area * 2.0 {
+                surface_geometry
+            } else if blur_roi_enabled() {
                 let x0 = ((bounds.loc.x / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)
-                    .max(effect_geometry.loc.x);
+                    .max(surface_geometry.loc.x);
                 let y0 = ((bounds.loc.y / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)
-                    .max(effect_geometry.loc.y);
+                    .max(surface_geometry.loc.y);
                 let x1 = (((bounds.loc.x + bounds.size.w) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
-                    .min(effect_geometry.loc.x + effect_geometry.size.w);
+                    .min(surface_geometry.loc.x + surface_geometry.size.w);
                 let y1 = (((bounds.loc.y + bounds.size.h) / BLUR_ROI_TILE).ceil() * BLUR_ROI_TILE)
-                    .min(effect_geometry.loc.y + effect_geometry.size.h);
+                    .min(surface_geometry.loc.y + surface_geometry.size.h);
                 if x0.is_finite()
                     && y0.is_finite()
                     && x1.is_finite()
@@ -403,7 +418,7 @@ fn render_params_for_tile(
             let bounds = bounds
                 .to_f64()
                 .to_logical(scale)
-                .intersection(effect_geometry)?;
+                .intersection(surface_geometry)?;
             bounds
         } else {
             effect_geometry
