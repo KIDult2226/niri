@@ -26,7 +26,7 @@ const SCHED_CAPACITY_SCALE: u32 = 1024;
 
 const DEFAULT_ACTIVE_MIN: u32 = 300;
 const DEFAULT_RISK_MIN: u32 = 400;
-const LPM_SOCKET_PATH: &str = "/run/y900-lpm-bias.sock";
+const LPM_SOCKET_PATH: &str = "/run/y900-lpm-bias/sock";
 const LPM_SEND_INTERVAL: Duration = Duration::from_millis(4);
 
 #[repr(C)]

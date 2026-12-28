@@ -50,4 +50,4 @@ git clone -b integration/desktop https://github.com/KIDult2226/niri.git
 ## Frame-budget uclamp 与 LPM bias（2026-12-28）
 
 - 合成器在每次渲染前/后根据是否有排队重绘或进行中的动画，为自身线程设置 `sched_setattr(SCHED_FLAG_UTIL_CLAMP_MIN)`：活跃帧 `NIRI_FRAME_UCLAMP_ACTIVE`（默认 300），渲染耗时超过刷新预算 70% 或 6ms 时提高到 `NIRI_FRAME_UCLAMP_RISK`（默认 400）；静止时立即归 0。可在环境变量中覆盖或设 `NIRI_LPM_BIAS=0` 关闭 LPM bias 通知。
-- 活跃渲染期间按不超过 4ms 间隔向 `/run/y900-lpm-bias.sock` 发送小数据报，配合 y900-porting-services 的 `y900-lpm-bias` root helper 在短尾窗（默认 50ms）内保持 10us `/dev/cpu_dma_latency` 约束，静止即释放恢复整簇 `cluster-sleep-0`。
+- 活跃渲染期间按不超过 4ms 间隔向 `/run/y900-lpm-bias/sock` 发送小数据报，配合 y900-porting-services 的 `y900-lpm-bias` root helper 在短尾窗（默认 50ms）内保持 10us `/dev/cpu_dma_latency` 约束，静止即释放恢复整簇 `cluster-sleep-0`。
