@@ -2310,15 +2310,23 @@ impl Tty {
             }
         }
 
+        let mut missed_vblank = None;
         if let Some(last_sequence) = output_state.last_drm_sequence {
             let delta = meta.sequence as f64 - last_sequence as f64;
             tracy_client::Client::running()
                 .unwrap()
                 .plot(surface.sequence_delta_plot_name, delta);
+            let sequence_delta = meta.sequence.saturating_sub(last_sequence);
+            if sequence_delta > 1 {
+                missed_vblank = Some(sequence_delta);
+            }
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
         output_state.frame_clock.presented(presentation_time);
+        if let Some(sequence_delta) = missed_vblank {
+            niri.frame_hint.note_vblank(sequence_delta);
+        }
 
         if redraw_needed || output_state.unfinished_animations_remain {
             let vblank_frame = tracy_client::Client::running()

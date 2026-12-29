@@ -3,9 +3,12 @@
 //!
 //! While niri is rendering an interactive frame (queued redraw or ongoing
 //! animation), the compositor thread raises its own util_clamp.min so EAS and
-//! schedutil keep the UI off the lowest small-core OPPs. When the frame is
-//! near or over its refresh budget the floor steps up once more. When no
-//! redraw or animation remains, the clamp is reset to 0 immediately.
+//! schedutil keep the UI off the lowest small-core OPPs. When a rendered frame
+//! is near or over its refresh budget, or a DRM vblank sequence is missed, the
+//! floor steps up to the risk level and holds there for a few subsequent
+//! rendered frames so the next frame does not start before the hint is applied.
+//! When frames stop, the active floor is held for a short trailing window to
+//! absorb 120 Hz frame gaps, then reset to 0.
 //!
 //! The same active window sends a datagram to the optional y900-lpm-bias root
 //! helper, which holds a 10 us /dev/cpu_dma_latency constraint for a short
@@ -28,6 +31,11 @@ const DEFAULT_ACTIVE_MIN: u32 = 300;
 const DEFAULT_RISK_MIN: u32 = 400;
 const LPM_SOCKET_PATH: &str = "/run/y900-lpm-bias/sock";
 const LPM_SEND_INTERVAL: Duration = Duration::from_millis(4);
+/// Keep the active clamp across short gaps between 120 Hz scroll frames.
+const ACTIVE_HOLD: Duration = Duration::from_millis(32);
+/// Keep the risk floor for this many rendered frames after an over-budget
+/// frame or a missed vblank.
+const RISK_HOLD_FRAMES: u8 = 4;
 
 #[repr(C)]
 struct SchedAttr {
@@ -103,6 +111,8 @@ pub struct FrameHint {
     current_min: u32,
     active_min: u32,
     risk_min: u32,
+    risk_frames_left: u8,
+    last_active: Option<Instant>,
     last_lpm_send: Option<Instant>,
     lpm_enabled: bool,
     lpm_socket: Option<UnixDatagram>,
@@ -117,22 +127,147 @@ impl FrameHint {
             current_min: 0,
             active_min,
             risk_min,
+            risk_frames_left: 0,
+            last_active: None,
             last_lpm_send: None,
             lpm_enabled,
             lpm_socket: UnixDatagram::unbound().ok(),
         }
     }
 
-    pub fn update(&mut self, active: bool, over_budget: bool) {
-        let target = clamp_target(active, over_budget, self.active_min, self.risk_min);
-        if target != self.current_min {
-            if set_uclamp_min(target) {
-                debug!(target, "frame uclamp.min updated");
-                self.current_min = target;
+    fn is_active_held(&self, active: bool, now: Instant) -> bool {
+        active
+            || self.last_active.is_some_and(|last| {
+                now.checked_duration_since(last)
+                    .is_some_and(|elapsed| elapsed < ACTIVE_HOLD)
+            })
+    }
+
+    fn level_target(&self, held: bool) -> u32 {
+        if !held {
+            return 0;
+        }
+        clamp_target(true, self.risk_frames_left > 0, self.active_min, self.risk_min)
+    }
+
+    /// Apply the clamp level for a frame that is about to be rendered.
+    fn prepare_at(&mut self, active: bool, now: Instant) -> u32 {
+        if active {
+            self.last_active = Some(now);
+        }
+        let held = self.is_active_held(active, now);
+        if !held {
+            self.risk_frames_left = 0;
+        }
+        self.level_target(held)
+    }
+
+    /// Update the clamp level after rendering, optionally arming/decaying the
+    /// risk hold based on the actual rendered frame.
+    fn finish_at(
+        &mut self,
+        active: bool,
+        over_budget: bool,
+        rendered: bool,
+        now: Instant,
+    ) -> u32 {
+        if rendered {
+            self.last_active = Some(now);
+            if over_budget {
+                self.risk_frames_left = RISK_HOLD_FRAMES;
+            } else if self.risk_frames_left > 0 {
+                self.risk_frames_left -= 1;
             }
         }
+        let held = self.is_active_held(active, now);
+        if !held {
+            self.risk_frames_left = 0;
+        }
+        self.level_target(held)
+    }
+
+    /// Expire the trailing hold once no active frame has arrived for
+    /// ACTIVE_HOLD.
+    fn expire_at(&mut self, now: Instant) -> u32 {
+        let held = self.last_active.is_some_and(|last| {
+            now.checked_duration_since(last)
+                .is_some_and(|elapsed| elapsed < ACTIVE_HOLD)
+        });
+        if held {
+            self.level_target(true)
+        } else {
+            self.last_active = None;
+            self.risk_frames_left = 0;
+            0
+        }
+    }
+
+    /// A DRM vblank sequence jumped by more than one: the GPU missed frame
+    /// deadline(s). Raise the risk floor now if active, and keep it armed for
+    /// the next few rendered frames.
+    fn note_vblank_at(&mut self, sequence_delta: u32, now: Instant) -> Option<u32> {
+        if sequence_delta <= 1 {
+            return None;
+        }
+        self.risk_frames_left = self.risk_frames_left.max(RISK_HOLD_FRAMES);
+        if self.current_min != 0 && self.is_active_held(false, now) {
+            Some(self.risk_min.min(SCHED_CAPACITY_SCALE))
+        } else {
+            None
+        }
+    }
+
+    pub fn prepare(&mut self, active: bool) {
+        let now = Instant::now();
+        let target = self.prepare_at(active, now);
+        self.apply_target(target);
         if active {
             self.notify_lpm_bias();
+        }
+    }
+
+    pub fn finish(&mut self, active: bool, over_budget: bool, rendered: bool) {
+        let now = Instant::now();
+        let target = self.finish_at(active, over_budget, rendered, now);
+        self.apply_target(target);
+        if active {
+            self.notify_lpm_bias();
+        }
+    }
+
+    pub fn expire(&mut self) {
+        let now = Instant::now();
+        let target = self.expire_at(now);
+        self.apply_target(target);
+    }
+
+    pub fn note_vblank(&mut self, sequence_delta: u32) {
+        let now = Instant::now();
+        if let Some(target) = self.note_vblank_at(sequence_delta, now) {
+            self.apply_target(target);
+        }
+    }
+
+    /// How long until the trailing active hold expires, if a release timer is
+    /// needed.
+    pub fn release_in(&self) -> Option<Duration> {
+        if self.current_min == 0 {
+            return None;
+        }
+        let last = self.last_active?;
+        let elapsed = Instant::now()
+            .checked_duration_since(last)
+            .unwrap_or(Duration::ZERO);
+        Some(ACTIVE_HOLD.checked_sub(elapsed).unwrap_or(Duration::ZERO))
+    }
+
+    fn apply_target(&mut self, target: u32) {
+        if target == self.current_min {
+            return;
+        }
+        if set_uclamp_min(target) {
+            debug!(target, "frame uclamp.min updated");
+            self.current_min = target;
         }
     }
 
@@ -163,11 +298,111 @@ impl Default for FrameHint {
 mod tests {
     use super::*;
 
+    fn test_hint() -> FrameHint {
+        FrameHint {
+            current_min: 0,
+            active_min: DEFAULT_ACTIVE_MIN,
+            risk_min: DEFAULT_RISK_MIN,
+            risk_frames_left: 0,
+            last_active: None,
+            last_lpm_send: None,
+            lpm_enabled: false,
+            lpm_socket: None,
+        }
+    }
+
     #[test]
     fn clamp_levels() {
         assert_eq!(clamp_target(false, false, 300, 400), 0);
         assert_eq!(clamp_target(false, true, 300, 400), 0);
         assert_eq!(clamp_target(true, false, 300, 400), 300);
         assert_eq!(clamp_target(true, true, 300, 400), 400);
+    }
+
+    #[test]
+    fn risk_hold_survives_prepare_and_decays_per_rendered_frame() {
+        let t0 = Instant::now();
+        let mut h = test_hint();
+        assert_eq!(h.prepare_at(true, t0), 300);
+        assert_eq!(
+            h.finish_at(true, true, true, t0 + Duration::from_millis(1)),
+            400
+        );
+        assert_eq!(h.risk_frames_left, RISK_HOLD_FRAMES);
+
+        for i in 1..=RISK_HOLD_FRAMES {
+            let t = t0 + Duration::from_millis(8 * u64::from(i));
+            assert_eq!(h.prepare_at(true, t), 400, "frame {i} prepare");
+            let expected = if i < RISK_HOLD_FRAMES { 400 } else { 300 };
+            assert_eq!(
+                h.finish_at(true, false, true, t + Duration::from_millis(1)),
+                expected,
+                "frame {i} finish"
+            );
+        }
+        let t = t0 + Duration::from_millis(8 * u64::from(RISK_HOLD_FRAMES) + 2);
+        assert_eq!(h.prepare_at(true, t), 300);
+    }
+
+    #[test]
+    fn trailing_hold_spans_120hz_frame_gaps_then_releases() {
+        let t0 = Instant::now();
+        let mut h = test_hint();
+        assert_eq!(h.prepare_at(true, t0), 300);
+        assert_eq!(
+            h.finish_at(true, false, true, t0 + Duration::from_millis(1)),
+            300
+        );
+        // Last activity is at t0 + 1 ms; gaps below 32 ms stay active.
+        for ms in [8u64, 16, 24, 31] {
+            assert_eq!(
+                h.prepare_at(false, t0 + Duration::from_millis(ms)),
+                300,
+                "at {ms} ms"
+            );
+        }
+        assert_eq!(
+            h.prepare_at(false, t0 + Duration::from_millis(34)),
+            0
+        );
+    }
+
+    #[test]
+    fn missed_vblank_arms_risk_hold() {
+        let t0 = Instant::now();
+        let mut h = test_hint();
+        assert_eq!(h.prepare_at(true, t0), 300);
+        assert_eq!(
+            h.finish_at(true, false, true, t0 + Duration::from_millis(1)),
+            300
+        );
+        // A normal vblank sequence delta is ignored.
+        assert_eq!(h.note_vblank_at(1, t0 + Duration::from_millis(2)), None);
+        assert_eq!(h.risk_frames_left, 0);
+        // Delta > 1 arms the hold for the following rendered frames.
+        assert_eq!(h.note_vblank_at(2, t0 + Duration::from_millis(2)), None);
+        assert_eq!(h.risk_frames_left, RISK_HOLD_FRAMES);
+        assert_eq!(h.prepare_at(true, t0 + Duration::from_millis(8)), 400);
+
+        // If the clamp is already active, raise it immediately.
+        h.current_min = 300;
+        assert_eq!(
+            h.note_vblank_at(2, t0 + Duration::from_millis(9)),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn expire_releases_after_active_hold() {
+        let t0 = Instant::now();
+        let mut h = test_hint();
+        assert_eq!(h.prepare_at(true, t0), 300);
+        assert_eq!(
+            h.finish_at(true, false, true, t0 + Duration::from_millis(1)),
+            300
+        );
+        assert_eq!(h.expire_at(t0 + Duration::from_millis(10)), 300);
+        assert_eq!(h.expire_at(t0 + Duration::from_millis(40)), 0);
+        assert_eq!(h.risk_frames_left, 0);
     }
 }

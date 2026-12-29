@@ -456,6 +456,9 @@ pub struct Niri {
 
     /// Frame-budget uclamp.min and LPM-bias hints for the compositor thread.
     pub frame_hint: FrameHint,
+    /// One-shot trailing timer used to release the frame uclamp.min after
+    /// activity stops (see FrameHint::ACTIVE_HOLD).
+    pub frame_hint_timer: Option<RegistrationToken>,
 
     /// Last pointer or touch press, used to anchor window-open animations.
     pub last_pointer_press: Cell<Option<(Point<f64, Logical>, Instant)>>,
@@ -1245,9 +1248,9 @@ impl State {
 
         self.niri.prepare_frame_hint();
         let frame_hint_start = std::time::Instant::now();
-        self.niri.redraw_queued_outputs(&mut self.backend);
+        let frame_hint_rendered = self.niri.redraw_queued_outputs(&mut self.backend);
         self.niri
-            .finish_frame_hint(frame_hint_start.elapsed());
+            .finish_frame_hint(frame_hint_start.elapsed(), frame_hint_rendered);
 
         {
             let _span = tracy_client::span!("flush_clients");
@@ -4900,6 +4903,7 @@ impl Niri {
             is_session_instance,
             start_time: Instant::now(),
             frame_hint: FrameHint::new(),
+            frame_hint_timer: None,
             last_pointer_press: Cell::new(None),
             // Tests set this explicitly; reading the session's hint directory
             // from a test process would consume the user's real launch hints.
@@ -6313,21 +6317,56 @@ impl Niri {
 
     pub(crate) fn prepare_frame_hint(&mut self) {
         let active = self.frame_activity_pending();
-        self.frame_hint.update(active, false);
+        self.frame_hint.prepare(active);
+        self.update_frame_hint_timer();
     }
 
-    pub(crate) fn finish_frame_hint(&mut self, elapsed: std::time::Duration) {
+    pub(crate) fn finish_frame_hint(&mut self, elapsed: std::time::Duration, rendered: bool) {
         let active = self.frame_activity_pending();
-        let over_budget = self
-            .frame_budget()
-            .is_some_and(|budget| elapsed > budget.mul_f64(0.70))
-            || elapsed > std::time::Duration::from_millis(6);
-        self.frame_hint.update(active, over_budget);
+        let over_budget = rendered
+            && (self
+                .frame_budget()
+                .is_some_and(|budget| elapsed > budget.mul_f64(0.70))
+                || elapsed > std::time::Duration::from_millis(6));
+        self.frame_hint.finish(active, over_budget, rendered);
+        self.update_frame_hint_timer();
     }
 
-    pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
+    fn update_frame_hint_timer(&mut self) {
+        match self.frame_hint.release_in() {
+            Some(delay) => {
+                if self.frame_hint_timer.is_none() {
+                    let timer =
+                        Timer::from_duration(delay.max(std::time::Duration::from_millis(1)));
+                    match self.event_loop.insert_source(timer, |_, _, state| {
+                        state.niri.frame_hint_timer = None;
+                        state.niri.on_frame_hint_timer();
+                        TimeoutAction::Drop
+                    }) {
+                        Ok(token) => self.frame_hint_timer = Some(token),
+                        Err(err) => {
+                            warn!("error scheduling frame hint release timer: {err:?}");
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(token) = self.frame_hint_timer.take() {
+                    self.event_loop.remove(token);
+                }
+            }
+        }
+    }
+
+    fn on_frame_hint_timer(&mut self) {
+        self.frame_hint.expire();
+        self.update_frame_hint_timer();
+    }
+
+    pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) -> bool {
         let _span = tracy_client::span!("Niri::redraw_queued_outputs");
 
+        let mut rendered = false;
         let allow_ahead =
             self.monitors_active && backend.is_active() && !self.is_locking_or_locked();
         while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
@@ -6338,7 +6377,9 @@ impl Niri {
             trace!("redrawing output");
             let output = output.clone();
             self.redraw(backend, &output);
+            rendered = true;
         }
+        rendered
     }
 
     pub fn render_pointer<R: NiriRenderer>(
