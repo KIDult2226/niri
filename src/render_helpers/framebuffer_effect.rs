@@ -25,6 +25,15 @@ use crate::render_helpers::screen_rotation::RotationFrame;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
 
+fn half_res_live_blur(scale: f32) -> bool {
+    static OVERRIDE: LazyLock<Option<bool>> = LazyLock::new(|| match std::env::var("NIRI_HALF_RES_LIVE_BLUR") {
+        Ok(value) if value == "0" => Some(false),
+        Ok(value) if value == "1" => Some(true),
+        _ => None,
+    });
+    OVERRIDE.unwrap_or(scale > 1.0)
+}
+
 #[derive(Debug)]
 pub struct FramebufferEffect {
     id: Id,
@@ -229,6 +238,14 @@ impl Element for FramebufferEffectElement {
     fn is_framebuffer_effect(&self) -> bool {
         true
     }
+
+    fn framebuffer_effect_padding(&self) -> i32 {
+        let Some(options) = self.blur_options else {
+            return 0;
+        };
+        let radius = options.offset * f64::from(options.passes) * f64::from(self.scale);
+        radius.ceil() as i32 + 2
+    }
 }
 
 impl RenderElement<GlesRenderer> for FramebufferEffectElement {
@@ -315,16 +332,14 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             // then let the final composite upscale. Keep all deeper levels at their
             // original sizes so the blur radius doesn't double. Only the intermediate
             // texture changes size: clipping, damage and rotation stay in output pixels.
-            static HALF_RES_LIVE_BLUR: LazyLock<bool> = LazyLock::new(|| {
-                std::env::var_os("NIRI_HALF_RES_LIVE_BLUR").is_some_and(|v| v == "1")
-            });
+            // HiDPI defaults this on; NIRI_HALF_RES_LIVE_BLUR=0/1 overrides.
             let mut blur_options = self.blur_options;
             if let Some(options) = &mut blur_options {
                 if options.passes >= 3
                     && options.offset >= 1.
                     && size.w >= 8
                     && size.h >= 8
-                    && *HALF_RES_LIVE_BLUR
+                    && half_res_live_blur(self.scale)
                 {
                     size.w /= 2;
                     size.h /= 2;
@@ -341,6 +356,16 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             let capture_blit_roi = capture_roi
                 .zip(blur_options)
                 .and_then(|(roi, options)| blur_source_roi(size, options, roi));
+
+            // A sliding drawer changes this by a pixel a frame. Reallocating the
+            // capture texture plus the blur pyramid (five textures) every frame is
+            // the stall. Keep the previous size while the difference stays small;
+            // the blit already scales into that texture.
+            if let Some(existing) = inner.framebuffer.as_ref().map(|fb| fb.size()) {
+                if (existing.w - size.w).abs() <= 32 && (existing.h - size.h).abs() <= 32 {
+                    size = existing;
+                }
+            }
 
             // Recreate framebuffer if needed.
             if inner
