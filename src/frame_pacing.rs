@@ -10,8 +10,11 @@ use calloop::RegistrationToken;
 
 /// Minimum composition lead before the next VBlank (SurfaceFlinger-style sfOffset).
 pub const SF_OFFSET_MIN: Duration = Duration::from_micros(2_500);
-/// Maximum composition lead before the next VBlank.
-pub const SF_OFFSET_MAX: Duration = Duration::from_micros(3_500);
+/// Upper end of the nominal SurfaceFlinger-style base offset range.
+///
+/// The effective lead may grow past this when the measured composition duration needs it; the
+/// hard upper bound is the output's refresh interval (see `AdaptiveSfOffset::new`).
+pub const SF_OFFSET_BASE_MAX: Duration = Duration::from_micros(3_500);
 /// Initial composition lead.
 pub const SF_OFFSET_INITIAL: Duration = Duration::from_micros(3_000);
 /// Step used when relaxing or reacting to missed VBlanks.
@@ -36,29 +39,39 @@ pub enum DeadlinePlan {
     Immediate,
 }
 
-/// Adaptive deadline lead clamped to [2.5 ms, 3.5 ms].
+/// Adaptive deadline lead.
+///
+/// Starts at 3.0 ms, never goes below 2.5 ms, and grows above the nominal 3.5 ms ceiling up to
+/// the output's refresh interval whenever measured composition time requires more lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveSfOffset {
     offset: Duration,
+    max_offset: Duration,
     stable_frames: u8,
 }
 
 impl Default for AdaptiveSfOffset {
     fn default() -> Self {
-        Self::new()
+        Self::new(Duration::from_micros(8_333))
     }
 }
 
 impl AdaptiveSfOffset {
-    pub fn new() -> Self {
+    pub fn new(refresh_interval: Duration) -> Self {
+        let max_offset = refresh_interval.max(SF_OFFSET_MIN);
         Self {
-            offset: SF_OFFSET_INITIAL,
+            offset: SF_OFFSET_INITIAL.clamp(SF_OFFSET_MIN, max_offset),
+            max_offset,
             stable_frames: 0,
         }
     }
 
     pub fn offset(&self) -> Duration {
         self.offset
+    }
+
+    pub fn max_offset(&self) -> Duration {
+        self.max_offset
     }
 
     /// Composition start deadline for a frame that should scan out at `next_vblank`.
@@ -80,7 +93,7 @@ impl AdaptiveSfOffset {
     pub fn record_composition(&mut self, compose_time: Duration) {
         let required = compose_time.saturating_add(COMPOSE_SAFETY_MARGIN);
         if required > self.offset {
-            self.offset = required.clamp(SF_OFFSET_MIN, SF_OFFSET_MAX);
+            self.offset = required.clamp(SF_OFFSET_MIN, self.max_offset);
             self.stable_frames = 0;
         } else if required.saturating_add(OFFSET_RELAX_MARGIN) <= self.offset {
             self.stable_frames = self.stable_frames.saturating_add(1);
@@ -88,7 +101,7 @@ impl AdaptiveSfOffset {
                 self.offset = self
                     .offset
                     .saturating_sub(SF_OFFSET_STEP)
-                    .clamp(SF_OFFSET_MIN, SF_OFFSET_MAX);
+                    .clamp(SF_OFFSET_MIN, self.max_offset);
                 self.stable_frames = 0;
             }
         } else {
@@ -101,7 +114,7 @@ impl AdaptiveSfOffset {
         self.offset = self
             .offset
             .saturating_add(SF_OFFSET_STEP)
-            .clamp(SF_OFFSET_MIN, SF_OFFSET_MAX);
+            .clamp(SF_OFFSET_MIN, self.max_offset);
         self.stable_frames = 0;
     }
 }
@@ -115,10 +128,11 @@ pub struct FramePacing {
 }
 
 impl FramePacing {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool, refresh_interval: Option<Duration>) -> Self {
+        let refresh_interval = refresh_interval.unwrap_or(Duration::from_micros(16_667));
         Self {
             enabled,
-            offset: AdaptiveSfOffset::new(),
+            offset: AdaptiveSfOffset::new(refresh_interval),
             deadline_timer: None,
         }
     }
@@ -225,12 +239,13 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const REFRESH_120: Duration = Duration::from_nanos(8_333_333);
 
     #[test]
     fn offset_bounds_and_deadline_planning() {
-        let mut offset = AdaptiveSfOffset::new();
+        let mut offset = AdaptiveSfOffset::new(REFRESH_120);
         assert_eq!(offset.offset(), SF_OFFSET_INITIAL);
-        assert!(offset.offset() >= SF_OFFSET_MIN && offset.offset() <= SF_OFFSET_MAX);
+        assert!(offset.offset() >= SF_OFFSET_MIN && offset.offset() <= SF_OFFSET_BASE_MAX);
 
         let next_vblank = 100 * MS;
         assert_eq!(offset.deadline(next_vblank), 97 * MS);
@@ -248,19 +263,25 @@ mod tests {
             DeadlinePlan::Immediate
         );
 
-        // Even an absurd composition time cannot push the offset outside the SurfaceFlinger range.
+        // The hard upper bound is one refresh interval, not the nominal 3.5 ms sfOffset ceiling.
         offset.record_composition(Duration::from_millis(50));
-        assert_eq!(offset.offset(), SF_OFFSET_MAX);
-        offset.record_composition(Duration::ZERO);
-        for _ in 0..100 {
+        assert_eq!(offset.offset(), REFRESH_120);
+        assert_eq!(offset.max_offset(), REFRESH_120);
+        // At the full-interval lead the deadline lands on the VBlank itself and is already in the
+        // past when the VBlank callback runs: the output falls back to composing immediately.
+        assert_eq!(offset.deadline(REFRESH_120), Duration::ZERO);
+        assert_eq!(offset.plan_redraw(REFRESH_120, MS), DeadlinePlan::Immediate);
+
+        // Cheap frames still relax all the way down to the 2.5 ms minimum.
+        for _ in 0..400 {
             offset.record_composition(Duration::ZERO);
         }
         assert_eq!(offset.offset(), SF_OFFSET_MIN);
     }
 
     #[test]
-    fn composition_pressure_raises_quickly_and_relaxes_slowly_with_clamp() {
-        let mut offset = AdaptiveSfOffset::new();
+    fn composition_pressure_raises_above_base_range_and_relaxes_slowly() {
+        let mut offset = AdaptiveSfOffset::new(REFRESH_120);
 
         // 1.2 ms compose + 0.5 ms margin = 1.7 ms, comfortably below the 3.0 ms offset.
         for _ in 0..(OFFSET_RELAX_AFTER - 1) {
@@ -274,25 +295,35 @@ mod tests {
         offset.record_composition(Duration::from_micros(2_800));
         assert_eq!(offset.offset(), Duration::from_micros(3_300));
 
-        // Never exceeds the upper bound.
+        // Regression test for B2: a composition longer than the 3.5 ms sfOffset ceiling must
+        // expand the effective lead instead of clamping and missing every VBlank.
         offset.record_composition(Duration::from_micros(3_400));
-        assert_eq!(offset.offset(), SF_OFFSET_MAX);
+        assert_eq!(offset.offset(), Duration::from_micros(3_900));
+        offset.record_composition(Duration::from_micros(5_000));
+        assert_eq!(offset.offset(), Duration::from_micros(5_500));
+        assert!(offset.offset() > SF_OFFSET_BASE_MAX);
+        assert!(offset.offset() <= REFRESH_120);
 
-        // A frame right at the neutral band does not advance relaxation.
+        // A frame right at the neutral band does not advance relaxation or lower the lead.
         let before = offset.offset();
-        offset.record_composition(Duration::from_micros(1_500));
+        offset.record_composition(Duration::from_micros(4_500));
         assert_eq!(offset.offset(), before);
 
-        // A missed VBlank bumps the offset one step, then clamps at the upper bound.
+        // A missed VBlank bumps the offset one step, then clamps at one refresh interval.
         offset.note_vblank_missed();
-        assert_eq!(offset.offset(), SF_OFFSET_MAX);
-        let mut low = AdaptiveSfOffset::new();
+        assert_eq!(offset.offset(), Duration::from_micros(5_750));
+        for _ in 0..20 {
+            offset.note_vblank_missed();
+        }
+        assert_eq!(offset.offset(), REFRESH_120);
+
+        let mut low = AdaptiveSfOffset::new(REFRESH_120);
         low.note_vblank_missed();
         assert_eq!(low.offset(), SF_OFFSET_INITIAL + SF_OFFSET_STEP);
-        for _ in 0..20 {
+        for _ in 0..30 {
             low.note_vblank_missed();
         }
-        assert_eq!(low.offset(), SF_OFFSET_MAX);
+        assert_eq!(low.offset(), REFRESH_120);
     }
 
     #[test]
