@@ -129,14 +129,13 @@ impl Animation {
                 let spring = Spring {
                     from,
                     to,
-                    initial_velocity: self.initial_velocity,
+                    initial_velocity,
                     params: spring.params,
                 };
                 Self::spring(self.clock.clone(), spring)
             }
             Kind::Deceleration {
-                initial_velocity,
-                deceleration_rate,
+                deceleration_rate, ..
             } => {
                 let threshold = 0.001; // FIXME
                 Self::decelerate(
@@ -297,6 +296,60 @@ impl Animation {
         self.value_at(self.clock.now())
     }
 
+    /// Returns the animation velocity at `at`, in value units per adjusted clock second.
+    ///
+    /// This is the derivative of [`Self::value_at`] with respect to `at`.
+    pub fn velocity_at(&self, at: Duration) -> f64 {
+        if self.is_off || self.clock.should_complete_instantly() {
+            return 0.;
+        }
+
+        let passed = if at <= self.start_time {
+            Duration::ZERO
+        } else if self.start_time + self.duration <= at {
+            return 0.;
+        } else {
+            at.saturating_sub(self.start_time)
+        };
+
+        match self.kind {
+            Kind::Easing { curve } => {
+                let duration = self.duration.as_secs_f64();
+                if duration <= 0. {
+                    return 0.;
+                }
+                let x = (passed.as_secs_f64() / duration).clamp(0., 1.);
+                // Curves have no analytic derivative exposed by keyframe, so use a
+                // small finite difference, one-sided at the end point.
+                const H: f64 = 1e-4;
+                let (x0, x1) = if x + H <= 1. {
+                    (x, x + H)
+                } else {
+                    ((x - H).max(0.), x)
+                };
+                let dy = curve.y(x1) - curve.y(x0);
+                dy / (x1 - x0) * (self.to - self.from) / duration
+            }
+            Kind::Spring(spring) => spring.velocity_at(passed),
+            Kind::Deceleration {
+                initial_velocity,
+                deceleration_rate,
+            } => {
+                let passed = passed.as_secs_f64();
+                initial_velocity * deceleration_rate.powf(1000. * passed)
+            }
+        }
+    }
+
+    /// Returns the current animation velocity in the same units as the
+    /// `initial_velocity` argument passed to [`Self::new`] and [`Self::restarted`].
+    ///
+    /// Unlike [`Self::velocity_at`], this accounts for the clock rate.
+    pub fn velocity(&self) -> f64 {
+        let velocity = self.velocity_at(self.clock.now());
+        velocity * self.clock.rate().max(0.001)
+    }
+
     /// Returns a value that stops at the target value after first reaching it.
     ///
     /// Best effort; not always exactly precise.
@@ -455,5 +508,74 @@ mod tests {
         };
         let off_anim = Animation::new(clock.clone(), 0., 1., 0., off_cfg);
         assert_eq!(off_anim.morph_progress(), (1., 1.));
+    }
+
+    #[test]
+    fn restarted_preserves_passed_initial_velocity() {
+        let mut clock = Clock::with_time(Duration::from_millis(1000));
+        let spring_cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Spring(niri_config::animations::SpringParams {
+                damping_ratio: 0.8,
+                stiffness: 400,
+                epsilon: 0.0001,
+            }),
+        };
+        let anim = Animation::new(clock.clone(), 0., 1., 0., spring_cfg);
+        let restarted = anim.restarted(0., 2., 3.);
+        let Kind::Spring(spring) = restarted.kind else {
+            panic!("expected spring");
+        };
+        assert_eq!(spring.initial_velocity, 3.);
+        assert!((restarted.velocity_at(Duration::from_millis(1000)) - 3.).abs() < 1e-6);
+
+        // Easing animations also keep the passed velocity as their stored initial_velocity.
+        let easing_cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                duration_ms: 200,
+                curve: niri_config::animations::Curve::EaseOutCubic,
+            }),
+        };
+        let anim = Animation::new(clock.clone(), 0., 1., 0., easing_cfg);
+        let mut restarted = anim.restarted(0., 2., 4.);
+        assert_eq!(restarted.initial_velocity, 4.);
+        // With clock rate 2, the constructor scales velocity by 1/rate, and
+        // velocity() reports it back in wall-clock units.
+        clock.set_rate(2.);
+        restarted = anim.restarted(0., 2., 4.);
+        assert_eq!(restarted.initial_velocity, 2.);
+    }
+
+    #[test]
+    fn velocity_at_tracks_spring_and_easing_kinds() {
+        let mut clock = Clock::with_time(Duration::from_millis(1000));
+        let spring_cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Spring(niri_config::animations::SpringParams {
+                damping_ratio: 0.7,
+                stiffness: 600,
+                epsilon: 0.0001,
+            }),
+        };
+        let anim = Animation::new(clock.clone(), 0., 1., 2., spring_cfg);
+        assert!((anim.velocity_at(Duration::from_millis(1000)) - 2.).abs() < 1e-6);
+        clock.set_unadjusted(Duration::from_millis(1050));
+        let v = anim.velocity();
+        assert!(v.is_finite());
+        // Spring with positive initial velocity is still moving towards the target.
+        assert!(v > 0.);
+
+        let easing_cfg = niri_config::Animation {
+            off: false,
+            kind: niri_config::animations::Kind::Easing(niri_config::animations::EasingParams {
+                duration_ms: 100,
+                curve: niri_config::animations::Curve::Linear,
+            }),
+        };
+        let easing = Animation::new(clock.clone(), 0., 1., 0., easing_cfg);
+        assert!((easing.velocity_at(Duration::from_millis(1000)) - 10.).abs() < 1e-6);
+        clock.set_unadjusted(Duration::from_millis(1020));
+        assert!((easing.velocity() - 10.).abs() < 1e-6);
     }
 }

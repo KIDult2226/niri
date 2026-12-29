@@ -40,6 +40,12 @@ impl Spring {
         self.oscillate(t.as_secs_f64())
     }
 
+    /// Returns the spring velocity (first derivative of `value_at`) at a given time, in
+    /// value units per second.
+    pub fn velocity_at(&self, t: Duration) -> f64 {
+        self.velocity(t.as_secs_f64())
+    }
+
     // Based on libadwaita (LGPL-2.1-or-later):
     // https://gitlab.gnome.org/GNOME/libadwaita/-/blob/1.4.4/src/adw-spring-animation.c,
     // which itself is based on (MIT):
@@ -137,6 +143,45 @@ impl Spring {
         Some(Duration::from_millis(u64::from(i)))
     }
 
+    /// Returns the spring velocity at a given time in seconds.
+    fn velocity(&self, t: f64) -> f64 {
+        let b = self.params.damping;
+        let m = self.params.mass;
+        let k = self.params.stiffness;
+        let v0 = self.initial_velocity;
+
+        let beta = b / (2. * m);
+        let omega0 = (k / m).sqrt();
+
+        let x0 = self.from - self.to;
+        let envelope = (-beta * t).exp();
+
+        // Derivative of the corresponding oscillate() branch.
+        // f64::EPSILON is too small here, same as in oscillate().
+        if (beta - omega0).abs() <= f64::from(f32::EPSILON) {
+            // Critically damped:
+            // x(t) = e^(-beta t) * (x0 + (beta x0 + v0) * t)
+            let b_term = beta * x0 + v0;
+            envelope * (b_term - beta * (x0 + b_term * t))
+        } else if beta < omega0 {
+            // Underdamped:
+            // x(t) = e^(-beta t) * (x0 cos(w1 t) + C sin(w1 t)), C = (beta x0 + v0) / w1
+            let omega1 = ((omega0 * omega0) - (beta * beta)).sqrt();
+            let c = (beta * x0 + v0) / omega1;
+            envelope
+                * ((-beta * x0 + c * omega1) * (omega1 * t).cos()
+                    + (-beta * c - x0 * omega1) * (omega1 * t).sin())
+        } else {
+            // Overdamped:
+            // x(t) = e^(-beta t) * (x0 cosh(w2 t) + C sinh(w2 t)), C = (beta x0 + v0) / w2
+            let omega2 = ((beta * beta) - (omega0 * omega0)).sqrt();
+            let c = (beta * x0 + v0) / omega2;
+            envelope
+                * ((-beta * x0 + c * omega2) * (omega2 * t).cosh()
+                    + (-beta * c + x0 * omega2) * (omega2 * t).sinh())
+        }
+    }
+
     /// Returns the spring position at a given time in seconds.
     fn oscillate(&self, t: f64) -> f64 {
         let b = self.params.damping;
@@ -205,5 +250,51 @@ mod tests {
         let _ = spring.duration();
         let _ = spring.clamped_duration();
         let _ = spring.value_at(Duration::ZERO);
+    }
+
+    #[test]
+    fn velocity_at_matches_finite_difference() {
+        let springs = [
+            Spring {
+                from: 0.,
+                to: 1.,
+                initial_velocity: 3.5,
+                params: SpringParams::new(0.65, 600., 0.0001),
+            },
+            Spring {
+                from: 1.,
+                to: 0.,
+                initial_velocity: -2.,
+                params: SpringParams::new(1., 400., 0.0001),
+            },
+            Spring {
+                from: 0.25,
+                to: -0.5,
+                initial_velocity: 1.25,
+                params: SpringParams::new(1.6, 300., 0.0001),
+            },
+        ];
+
+        for spring in springs {
+            for ms in [0u64, 4, 16, 64, 160, 400] {
+                let t = Duration::from_millis(ms);
+                let eps = Duration::from_micros(1);
+                let dt = eps.as_secs_f64();
+                let tv = t + eps;
+                let finite = if t.is_zero() {
+                    (spring.value_at(tv) - spring.value_at(t)) / dt
+                } else {
+                    (spring.value_at(tv) - spring.value_at(t - eps)) / (2. * dt)
+                };
+                let analytic = spring.velocity_at(t);
+                assert!(
+                    (analytic - finite).abs() < 1e-3,
+                    "damping={} t={ms}ms analytic={analytic} finite={finite}",
+                    spring.params.damping
+                );
+            }
+            // At t = 0 the velocity is exactly the initial velocity.
+            assert!((spring.velocity_at(Duration::ZERO) - spring.initial_velocity).abs() < 1e-9);
+        }
     }
 }

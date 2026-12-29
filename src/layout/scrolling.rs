@@ -321,6 +321,13 @@ struct MoveAnimation {
     is_between_workspaces: bool,
 }
 
+fn edge_view_rubber_band(working_area_width: f64) -> RubberBand {
+    RubberBand {
+        stiffness: 0.55,
+        limit: (working_area_width * 0.18).max(48.),
+    }
+}
+
 impl<W: LayoutElement> ScrollingSpace<W> {
     pub fn new(
         view_size: Size<f64, Logical>,
@@ -763,12 +770,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
                 gesture.animate_from(-offset_delta, self.clock.clone(), config);
             }
             _ => {
-                // FIXME: also compute and use current velocity.
+                let velocity = self.view_offset.velocity();
                 self.view_offset = ViewOffset::Animation(Animation::new(
                     self.clock.clone(),
                     self.view_offset.current(),
                     new_view_offset,
-                    0.,
+                    velocity,
                     config,
                 ));
             }
@@ -3480,6 +3487,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         timestamp: Duration,
         is_touchpad: bool,
     ) -> Option<bool> {
+        let edge_band = edge_view_rubber_band(self.working_area.size.w);
         let ViewOffset::Gesture(gesture) = &mut self.view_offset else {
             return None;
         };
@@ -3505,12 +3513,8 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             let at_right = self.active_column_idx + 1 >= self.columns.len()
                 && raw_offset > gesture.stationary_view_offset;
             if at_left || at_right {
-                let band = RubberBand {
-                    stiffness: 0.55,
-                    limit: (self.working_area.size.w * 0.18).max(48.),
-                };
                 let excess = (raw_offset - gesture.stationary_view_offset).abs();
-                let banded = band.band(excess);
+                let banded = edge_band.band(excess);
                 view_offset = gesture.stationary_view_offset
                     + (raw_offset - gesture.stationary_view_offset).signum() * banded;
             }
@@ -3596,6 +3600,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     }
 
     pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
+        let edge_band = edge_view_rubber_band(self.working_area.size.w);
         let ViewOffset::Gesture(gesture) = &mut self.view_offset else {
             return false;
         };
@@ -3629,13 +3634,15 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         // At the first/last column an outward edge drag is a rubber band: the
         // window nudges with the finger, then springs back instead of wrapping
-        // or swapping windows. Fast swipes also rebound quickly (velocity 0).
+        // or swapping windows. Keep the release velocity scaled by the rubber
+        // band derivative so an inward flick carries into the spring-back.
         let boundary_outward = gesture.edge_rubber_band
             && ((self.active_column_idx == 0 && raw_current < gesture.stationary_view_offset)
                 || (self.active_column_idx + 1 >= self.columns.len()
                     && raw_current > gesture.stationary_view_offset));
         let current_view_offset = if boundary_outward {
-            velocity = 0.;
+            let excess = (raw_current - gesture.stationary_view_offset).abs();
+            velocity *= edge_band.derivative(excess);
             gesture.current_view_offset
         } else {
             raw_current
@@ -4243,6 +4250,17 @@ impl ViewOffset {
         }
     }
 
+    /// Returns the current view offset velocity, in view offset units per second.
+    pub fn velocity(&self) -> f64 {
+        match self {
+            ViewOffset::Static(_) => 0.,
+            ViewOffset::Animation(anim) => anim.velocity(),
+            ViewOffset::Gesture(gesture) => {
+                gesture.animation.as_ref().map_or(0., Animation::velocity)
+            }
+        }
+    }
+
     /// Returns the target view offset suitable for computing the new view offset.
     pub fn target(&self) -> f64 {
         match self {
@@ -4310,8 +4328,11 @@ impl ViewOffset {
 
 impl ViewGesture {
     fn animate_from(&mut self, from: f64, clock: Clock, config: niri_config::Animation) {
-        let current = self.animation.as_ref().map_or(0., Animation::value);
-        self.animation = Some(Animation::new(clock, from + current, 0., 0., config));
+        let (current, velocity) = self
+            .animation
+            .as_ref()
+            .map_or((0., 0.), |anim| (anim.value(), anim.velocity()));
+        self.animation = Some(Animation::new(clock, from + current, 0., velocity, config));
     }
 }
 

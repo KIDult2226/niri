@@ -4393,7 +4393,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(OverviewProgress::Gesture(gesture)) = &self.overview_progress else {
             return 0.;
         };
-        gesture.tracker.velocity() / OVERVIEW_GESTURE_MOVEMENT
+        gesture.tracker.velocity_at(self.clock.now_unadjusted()) / OVERVIEW_GESTURE_MOVEMENT
     }
 
     pub fn overview_gesture_begin(&mut self) {
@@ -5671,14 +5671,23 @@ impl<W: LayoutElement> Layout<W> {
     pub fn toggle_overview(&mut self) {
         self.overview_open = !self.overview_open;
 
-        let from = self.overview_progress.take().map_or(0., |p| p.value());
+        let (from, velocity) = match self.overview_progress.take() {
+            Some(OverviewProgress::Animation(anim)) => (anim.value(), anim.velocity()),
+            Some(OverviewProgress::Gesture(gesture)) => (
+                gesture.value,
+                gesture.tracker.velocity_at(self.clock.now_unadjusted())
+                    / OVERVIEW_GESTURE_MOVEMENT,
+            ),
+            Some(OverviewProgress::Open) => (1., 0.),
+            None => (0., 0.),
+        };
         let to = if self.overview_open { 1. } else { 0. };
 
         self.overview_progress = Some(OverviewProgress::Animation(Animation::new(
             self.clock.clone(),
             from,
             to,
-            0.,
+            velocity,
             self.options.animations.overview_open_close.0,
         )));
 
