@@ -2336,16 +2336,18 @@ impl Tty {
         output_state.frame_clock.presented(presentation_time);
         if let Some(sequence_delta) = vblank_delta {
             output_state.ahead_policy.note_vblank(sequence_delta);
-            if output_state.frame_pacing.enabled && sequence_delta > 1 {
-                output_state.frame_pacing.offset.note_vblank_missed();
-            }
+            output_state.frame_pacing.note_vblank(sequence_delta);
         }
         if let Some(sequence_delta) = missed_vblank {
             niri.frame_hint.note_vblank(sequence_delta);
         }
 
-        let pacing_enabled = output_state.frame_pacing.enabled;
-        if pacing_enabled {
+        // Was the frame that just completed queued under the VBlank callback cadence? A
+        // fallback to legacy cadence may have happened during its redraw, so use the per-frame
+        // flag instead of the current output mode.
+        let paced_frame = output_state.frame_pacing.pending_vblank_callbacks;
+        output_state.frame_pacing.pending_vblank_callbacks = false;
+        if paced_frame {
             // New frame cycle: release wl_surface.frame callbacks right at VBlank so clients
             // get the full refresh interval. Frame submission no longer increments the sequence
             // for paced outputs.
@@ -2356,7 +2358,7 @@ impl Tty {
         let need_redraw = redraw_needed || output_state.unfinished_animations_remain;
         let monitors_active = niri.monitors_active && tty_active;
 
-        if pacing_enabled {
+        if paced_frame {
             niri.send_frame_callbacks(&output, monitors_active);
         }
 
@@ -2366,10 +2368,10 @@ impl Tty {
                 .non_continuous_frame(surface.vblank_frame_name);
             surface.vblank_frame = Some(vblank_frame);
 
-            // For paced outputs this arms the late-lock timer for T_next_vblank - sfOffset
+            // For paced outputs this arms the late-lock timer for T_next_vblank - lead
             // when the output is idle, or marks redraw_needed if an ahead frame is pending.
             niri.queue_redraw(&output);
-        } else if !pacing_enabled {
+        } else if !paced_frame {
             niri.send_frame_callbacks(&output, monitors_active);
         }
     }
@@ -2821,8 +2823,11 @@ impl Tty {
 
                             // Legacy cadence: advance the callback sequence on submission and
                             // let Niri::redraw release callbacks after queueing. Paced outputs
-                            // increment the sequence and release callbacks in Tty::on_vblank.
-                            if !output_state.frame_pacing.enabled {
+                            // mark the frame so Tty::on_vblank releases its callbacks.
+                            if output_state.frame_pacing.uses_late_lock() {
+                                output_state.frame_pacing.pending_vblank_callbacks = true;
+                            } else {
+                                output_state.frame_pacing.pending_vblank_callbacks = false;
                                 output_state.frame_callback_sequence =
                                     output_state.frame_callback_sequence.wrapping_add(1);
                             }

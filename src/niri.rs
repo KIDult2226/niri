@@ -6327,7 +6327,7 @@ impl Niri {
         let state = self.output_state.get_mut(output).unwrap();
 
         if matches!(state.redraw_state, RedrawState::Idle)
-            && state.frame_pacing.enabled
+            && state.frame_pacing.uses_late_lock()
             && !state.ahead_policy.allows_ahead()
         {
             let next_presentation_time = state.frame_clock.next_presentation_time();
@@ -7708,11 +7708,11 @@ impl Niri {
 
         let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
-        let frame_callbacks_at_vblank = state.frame_pacing.enabled;
+        let frame_callbacks_at_vblank = state.frame_pacing.uses_late_lock();
 
         if state.frame_pacing.enabled && res == RenderResult::Submitted {
             if let (Some(elapsed), Some(slack)) = (compose_elapsed, submit_slack) {
-                state.frame_pacing.offset.record_submission(elapsed, slack);
+                state.frame_pacing.record_submission(elapsed, slack);
             }
         }
 
@@ -7883,7 +7883,7 @@ impl Niri {
             }
         }
 
-        let paced = output_state.frame_pacing.enabled;
+        let paced = output_state.frame_pacing.uses_late_lock();
         let unfinished = output_state.unfinished_animations_remain;
         if paced {
             // Paced outputs release callbacks at the VBlank boundary even when no frame was
