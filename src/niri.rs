@@ -7640,6 +7640,7 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         let mut compose_elapsed = None;
+        let mut submit_slack = None;
         if monitors_active {
             let touch_points_mode = self.config.borrow().gestures.show_touch_points;
             let state = self.output_state.get_mut(output).unwrap();
@@ -7670,7 +7671,9 @@ impl Niri {
             // Render.
             let compose_started = get_monotonic_time();
             res = backend.render(self, output, target_presentation_time);
-            compose_elapsed = Some(get_monotonic_time().saturating_sub(compose_started));
+            let render_finished = get_monotonic_time();
+            compose_elapsed = Some(render_finished.saturating_sub(compose_started));
+            submit_slack = Some(target_presentation_time.saturating_sub(render_finished));
             // A popup geometry change starts its animation during render, after the
             // initial check above. Keep the next frame queued while it is running.
             if res == RenderResult::Submitted
@@ -7708,8 +7711,8 @@ impl Niri {
         let frame_callbacks_at_vblank = state.frame_pacing.enabled;
 
         if state.frame_pacing.enabled && res == RenderResult::Submitted {
-            if let Some(elapsed) = compose_elapsed {
-                state.frame_pacing.offset.record_composition(elapsed);
+            if let (Some(elapsed), Some(slack)) = (compose_elapsed, submit_slack) {
+                state.frame_pacing.offset.record_submission(elapsed, slack);
             }
         }
 
