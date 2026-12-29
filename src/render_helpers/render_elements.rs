@@ -99,6 +99,12 @@ macro_rules! niri_render_elements {
                     $($name::$variant(elem) => elem.is_framebuffer_effect()),+
                 }
             }
+
+            fn framebuffer_effect_padding(&self) -> i32 {
+                match self {
+                    $($name::$variant(elem) => elem.framebuffer_effect_padding()),+
+                }
+            }
         }
 
         impl smithay::backend::renderer::element::RenderElement<smithay::backend::renderer::gles::GlesRenderer>

@@ -345,6 +345,10 @@ where
     fn is_framebuffer_effect(&self) -> bool {
         self.inner.is_framebuffer_effect()
     }
+
+    fn framebuffer_effect_padding(&self) -> i32 {
+        self.inner.framebuffer_effect_padding()
+    }
 }
 
 impl<R> RenderElement<R> for PopupRenderElement<R>

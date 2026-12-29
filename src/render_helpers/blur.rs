@@ -5,7 +5,6 @@ use std::sync::LazyLock;
 
 use anyhow::{ensure, Context as _};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::egl::get_proc_address;
 use smithay::backend::renderer::gles::{ffi, link_program, GlesError, GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ContextId, Renderer as _, Texture as _};
 use smithay::gpu_span_location;
@@ -184,18 +183,8 @@ pub(crate) fn blur_source_roi(
         let hi = hi.clamp(1, src as i64) as i32;
         (lo < hi).then_some((lo, hi))
     };
-    let (x0, x1) = axis(
-        dest.loc.x,
-        dest.loc.x + dest.size.w,
-        w0,
-        w1,
-    )?;
-    let (y0, y1) = axis(
-        dest.loc.y,
-        dest.loc.y + dest.size.h,
-        h0,
-        h1,
-    )?;
+    let (x0, x1) = axis(dest.loc.x, dest.loc.x + dest.size.w, w0, w1)?;
+    let (y0, y1) = axis(dest.loc.y, dest.loc.y + dest.size.h, h0, h1)?;
     Some(Rectangle::new(
         (x0, y0).into(),
         Size::from((x1 - x0, y1 - y0)),
@@ -213,9 +202,6 @@ pub struct Blur {
     ///
     /// Created lazily and stored here to avoid recreating blur textures frequently.
     textures: Vec<GlesTexture>,
-    /// Reused across passes. Zero until the first render on this context.
-    fbo: u32,
-    vbo: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -240,6 +226,8 @@ pub struct BlurProgram(Rc<BlurProgramInner>);
 struct BlurProgramInner {
     down: BlurProgramInternal,
     up: BlurProgramInternal,
+    fbo: u32,
+    vbo: u32,
 }
 
 #[derive(Debug)]
@@ -276,34 +264,33 @@ impl BlurProgram {
                     .context("error compiling blur_down shader")?;
                 let up = compile_program(gl, include_str!("shaders/blur_up.frag"))
                     .context("error compiling blur_up shader")?;
-                Ok(Self(Rc::new(BlurProgramInner { down, up })))
+                // Draw objects belong to the renderer, not to each transient blur.
+                let mut fbo = 0;
+                let mut vbo = 0;
+                let vertices: [f32; 12] =
+                    [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+                gl.GenFramebuffers(1, &mut fbo);
+                gl.GenBuffers(1, &mut vbo);
+                gl.BindBuffer(ffi::ARRAY_BUFFER, vbo);
+                gl.BufferData(
+                    ffi::ARRAY_BUFFER,
+                    std::mem::size_of_val(&vertices) as isize,
+                    vertices.as_ptr().cast(),
+                    ffi::STATIC_DRAW,
+                );
+                gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+                Ok(Self(Rc::new(BlurProgramInner { down, up, fbo, vbo })))
             })
             .context("error making GL context current")?
     }
 
     pub fn destroy(self, renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         renderer.with_context(move |gl| unsafe {
+            gl.DeleteFramebuffers(1, &self.0.fbo);
+            gl.DeleteBuffers(1, &self.0.vbo);
             gl.DeleteProgram(self.0.down.program);
             gl.DeleteProgram(self.0.up.program);
         })
-    }
-}
-
-fn invalidate_color_attachment() {
-    type Invalidate = unsafe extern "C" fn(ffi::types::GLenum, i32, *const ffi::types::GLenum);
-    static FP: std::sync::OnceLock<Option<Invalidate>> = std::sync::OnceLock::new();
-    let fp = FP.get_or_init(|| {
-        for name in ["glInvalidateFramebuffer", "glDiscardFramebufferEXT"] {
-            let ptr = unsafe { get_proc_address(name) };
-            if !ptr.is_null() {
-                return Some(unsafe { std::mem::transmute(ptr) });
-            }
-        }
-        None
-    });
-    if let Some(fp) = *fp {
-        let attachment = ffi::COLOR_ATTACHMENT0;
-        unsafe { fp(ffi::FRAMEBUFFER, 1, &attachment) };
     }
 }
 
@@ -314,36 +301,11 @@ impl Blur {
             program,
             renderer_context_id: renderer.context_id(),
             textures: Vec::new(),
-            fbo: 0,
-            vbo: 0,
         })
     }
 
     pub fn context_id(&self) -> ContextId<GlesTexture> {
         self.renderer_context_id.clone()
-    }
-
-    /// One FBO and one static quad for every down/up pass. Creating them per frame
-    /// showed up as five texture rebuilds plus driver allocation on a sliding drawer.
-    fn ensure_draw_objects(&mut self, gl: &ffi::Gles2) {
-        unsafe {
-            if self.fbo == 0 {
-                gl.GenFramebuffers(1, &mut self.fbo);
-            }
-            if self.vbo == 0 {
-                let vertices: [f32; 12] =
-                    [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
-                gl.GenBuffers(1, &mut self.vbo);
-                gl.BindBuffer(ffi::ARRAY_BUFFER, self.vbo);
-                gl.BufferData(
-                    ffi::ARRAY_BUFFER,
-                    (vertices.len() * std::mem::size_of::<f32>()) as isize,
-                    vertices.as_ptr().cast(),
-                    ffi::STATIC_DRAW,
-                );
-                gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-            }
-        }
     }
 
     pub fn prepare_textures(
@@ -468,9 +430,8 @@ impl Blur {
 
             gl.ActiveTexture(ffi::TEXTURE0);
 
-            self.ensure_draw_objects(gl);
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.fbo);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, self.vbo);
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.program.0.fbo);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, self.program.0.vbo);
 
             let program = &self.program.0.down;
             gl.UseProgram(program.program);
@@ -529,7 +490,6 @@ impl Blur {
                 );
 
                 gl.DrawArrays(ffi::TRIANGLES, 0, 6);
-                invalidate_color_attachment();
             }
 
             gl.DisableVertexAttribArray(program.attrib_vert as u32);
@@ -540,7 +500,7 @@ impl Blur {
             gl.Uniform1i(program.uniform_tex, 0);
             gl.Uniform1f(program.uniform_offset, options.offset as f32);
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, self.vbo);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, self.program.0.vbo);
             gl.VertexAttribPointer(
                 program.attrib_vert as u32,
                 2,
@@ -596,13 +556,20 @@ impl Blur {
                 );
 
                 gl.DrawArrays(ffi::TRIANGLES, 0, 6);
-                invalidate_color_attachment();
             }
 
             gl.DisableVertexAttribArray(program.attrib_vert as u32);
             gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
 
             gl.Disable(ffi::SCISSOR_TEST);
+            // Do not pin the last output or discard color needed by the next pass.
+            gl.FramebufferTexture2D(
+                ffi::FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                0,
+                0,
+            );
             gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
         })?;
 

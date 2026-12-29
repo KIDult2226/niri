@@ -135,6 +135,13 @@ impl Element for TestElement {
             Self::Bg(e) => e.is_framebuffer_effect(),
         }
     }
+
+    fn framebuffer_effect_padding(&self) -> i32 {
+        match self {
+            Self::Mock(e) => e.framebuffer_effect_padding(),
+            Self::Bg(e) => e.framebuffer_effect_padding(),
+        }
+    }
 }
 
 fn blur_config() -> niri_config::Blur {
@@ -241,6 +248,32 @@ fn covers(damage: &[Rectangle<i32, Physical>], p: Point<i32, Physical>) -> bool 
     damage
         .iter()
         .any(|r| Rectangle::from_size(r.size).contains(p - r.loc))
+}
+
+#[test]
+fn removed_surface_only_invalidates_nearby_blur() {
+    let mut headless = Headless::new();
+    headless.add_renderer().unwrap();
+    headless.with_primary_renderer(|renderer| {
+        for (x, expected) in [(20, false), (98, true)] {
+            let mut bg = make_effect();
+            let mut tracker = OutputDamageTracker::new((1000, 1000), 2.5, Transform::Normal);
+            let panel = Rectangle::new((100., 100.).into(), Size::from((200., 200.)));
+            let effects = render_effect(&mut bg, renderer, RenderTarget::Output, panel, None, None);
+            let (_, _, id, _) = effect_ids(&effects);
+            let mut elems: Vec<_> = effects.into_iter().map(TestElement::Bg).collect();
+            elems.push(TestElement::Mock(MockElement {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                geom: Rectangle::new((x as f64, 110.).into(), Size::from((1., 1.))),
+                damage: vec![],
+            }));
+            assert!(damage_frame(&mut tracker, &elems, &id).0);
+            assert!(!damage_frame(&mut tracker, &elems, &id).0);
+            elems.pop();
+            assert_eq!(damage_frame(&mut tracker, &elems, &id).0, expected, "x={x}");
+        }
+    });
 }
 
 #[test]

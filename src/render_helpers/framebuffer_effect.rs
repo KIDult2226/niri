@@ -17,20 +17,19 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::{blur_roi_bounds, RenderParams};
 use crate::render_helpers::blend::FrameBlendState;
-use crate::render_helpers::blur::{
-    blur_roi_enabled, blur_source_roi, Blur, BlurOptions,
-};
+use crate::render_helpers::blur::{blur_roi_enabled, blur_source_roi, Blur, BlurOptions};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::screen_rotation::RotationFrame;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
 
 fn half_res_live_blur(scale: f32) -> bool {
-    static OVERRIDE: LazyLock<Option<bool>> = LazyLock::new(|| match std::env::var("NIRI_HALF_RES_LIVE_BLUR") {
-        Ok(value) if value == "0" => Some(false),
-        Ok(value) if value == "1" => Some(true),
-        _ => None,
-    });
+    static OVERRIDE: LazyLock<Option<bool>> =
+        LazyLock::new(|| match std::env::var("NIRI_HALF_RES_LIVE_BLUR") {
+            Ok(value) if value == "0" => Some(false),
+            Ok(value) if value == "1" => Some(true),
+            _ => None,
+        });
     OVERRIDE.unwrap_or(scale > 1.0)
 }
 
@@ -149,7 +148,7 @@ impl FramebufferEffectElement {
 
     /// ROI in framebuffer texture pixel coordinates for the scissored blur passes.
     ///
-    /// Conservative: only applies when the captured full geometry maps 1:1 to
+    /// Only applies when the full or halved geometry maps exactly to
     /// the texture with Normal output transform and no screen-rotation element.
     /// Otherwise returns None and the blur runs full-size as before.
     fn capture_roi(
@@ -244,7 +243,7 @@ impl Element for FramebufferEffectElement {
             return 0;
         };
         let radius = options.offset * f64::from(options.passes) * f64::from(self.scale);
-        radius.ceil() as i32 + 2
+        (radius.ceil() as i32).saturating_add(2)
     }
 }
 
@@ -347,8 +346,19 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 }
             }
 
-            // Only use the scissored blur when the captured texture maps
-            // one-to-one onto the full unclipped destination with no rotation.
+            // A sliding drawer changes this by a pixel a frame. Reallocating the
+            // capture texture plus the blur pyramid (five textures) every frame is
+            // the stall. Keep the previous size while the difference stays small;
+            // the blit already scales into that texture.
+            if let (Some(fb), Some(_)) = (&inner.framebuffer, blur_options) {
+                let existing = fb.size();
+                let close = |a: i32, b: i32| (a - b).abs() <= 32.min(b / 8);
+                if close(existing.w, size.w) && close(existing.h, size.h) {
+                    size = existing;
+                }
+            }
+
+            // Validate ROI against the actual texture, including any size retained above.
             let capture_roi = self.capture_roi(full_dst, clamped_dst, transform, size);
             // Blit only the framebuffer region that the scissored blur will
             // actually sample. Outside this region the reusable texture may
@@ -356,16 +366,6 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             let capture_blit_roi = capture_roi
                 .zip(blur_options)
                 .and_then(|(roi, options)| blur_source_roi(size, options, roi));
-
-            // A sliding drawer changes this by a pixel a frame. Reallocating the
-            // capture texture plus the blur pyramid (five textures) every frame is
-            // the stall. Keep the previous size while the difference stays small;
-            // the blit already scales into that texture.
-            if let Some(existing) = inner.framebuffer.as_ref().map(|fb| fb.size()) {
-                if (existing.w - size.w).abs() <= 32 && (existing.h - size.h).abs() <= 32 {
-                    size = existing;
-                }
-            }
 
             // Recreate framebuffer if needed.
             if inner
@@ -409,7 +409,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 let mut current_fbo = 0i32;
                 gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut current_fbo as *mut _);
 
-                // BlitFramebuffer is affected by the scissor test, we don't want that.
+                // Ignore the caller's scissor; the blit has its own texture-space ROI.
                 gl.Disable(ffi::SCISSOR_TEST);
 
                 let mut fbo = 0;
@@ -424,50 +424,25 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     0,
                 );
 
-                let (src, dst_rect) = if let Some(roi) = capture_blit_roi {
-                    let scale_x = dst.size.w as f64 / size.w as f64;
-                    let scale_y = dst.size.h as f64 / size.h as f64;
-                    let map_x = |v: i32| {
-                        (dst.loc.x
-                            + (v as f64 * scale_x).round() as i32)
-                            .clamp(dst.loc.x, dst.loc.x + dst.size.w)
-                    };
-                    let map_y = |v: i32| {
-                        (dst.loc.y
-                            + (v as f64 * scale_y).round() as i32)
-                            .clamp(dst.loc.y, dst.loc.y + dst.size.h)
-                    };
-                    let src = (
-                        map_x(roi.loc.x),
-                        map_y(roi.loc.y),
-                        map_x(roi.loc.x + roi.size.w),
-                        map_y(roi.loc.y + roi.size.h),
-                    );
-                    let dst_rect = (
-                        roi.loc.x,
-                        roi.loc.y,
-                        roi.loc.x + roi.size.w,
-                        roi.loc.y + roi.size.h,
-                    );
-                    (src, dst_rect)
-                } else {
-                    (
-                        (
-                            dst.loc.x,
-                            dst.loc.y,
-                            dst.loc.x + dst.size.w,
-                            dst.loc.y + dst.size.h,
-                        ),
-                        (0, 0, size.w, size.h),
-                    )
-                };
-
+                // Keep the full-frame sampling grid. Cropping and rounding the source
+                // endpoints shifts every sample when an odd extent is halved.
+                let mut old_scissor = [0; 4];
+                if let Some(roi) = capture_blit_roi {
+                    gl.GetIntegerv(ffi::SCISSOR_BOX, old_scissor.as_mut_ptr());
+                    gl.Scissor(roi.loc.x, roi.loc.y, roi.size.w, roi.size.h);
+                    gl.Enable(ffi::SCISSOR_TEST);
+                }
                 gl.BlitFramebuffer(
-                    src.0, src.1, src.2, src.3, dst_rect.0, dst_rect.1, dst_rect.2, dst_rect.3,
+                    dst.loc.x, dst.loc.y, dst.loc.x + dst.size.w, dst.loc.y + dst.size.h,
+                    0, 0, size.w, size.h,
                     ffi::COLOR_BUFFER_BIT,
                     ffi::LINEAR,
                 );
 
+                if capture_blit_roi.is_some() {
+                    let [x, y, w, h] = old_scissor;
+                    gl.Scissor(x, y, w, h);
+                }
                 // Restore state set by GlesFrame that we just modified.
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.Enable(ffi::SCISSOR_TEST);
