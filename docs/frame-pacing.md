@@ -99,6 +99,22 @@ deadline = T_next_vblank - lead
    margin; sfOffset (2.5–3.5 ms) must be preserved **after** composition, not before it.
    Adaptive `NIRI_RENDER_AHEAD` also bypasses the deadline when active so triple buffering can
    take effect instead of waiting for a deadline timer.
+3. The third version (`a623095e`) used `lead = compose + submit_margin`, but Y900's full-screen
+   blur composition is ~6.8 ms and `compose + 3.0 ms submit margin >= 8.33 ms refresh`. In the
+   canonical late-lock order (VBlank callbacks → client draw → compose → queue flip → VBlank)
+   client draw, compose and the post-compose KMS submit margin are serialized, so one frame
+   cannot fit in a refresh interval and the display still drops to one frame per two VBlanks.
+   Legacy cadence fits because its client draw for the next frame overlaps the post-compose KMS
+   flip wait (compose starts at VBlank using a buffer committed during the previous wait).
+   A window/frame clock, client draw time and KMS submit margin cannot be reduced by changing
+   the deadline timer alone. `FramePacing` therefore now **falls back to legacy cadence** per
+   output when `compose_estimate + submit_margin >= refresh_interval` (before the next frame
+   is scheduled) or after two consecutive missed VBlanks. The transition is tracked per frame
+   with `pending_vblank_callbacks`, so the frame already queued under late-lock still releases
+   its `wl_surface.frame` callbacks at VBlank, while subsequent frames increment the sequence
+   and send callbacks after `queue_frame()` like the B1 cadence. The fallback is logged as
+   `late-lock_over_budget` / `late-lock_missed_vblank` and stays in effect until the output is
+   recreated; `NIRI_LATE_LOCK_FRAME=0` still starts directly in legacy cadence.
 
 ### 4. Dynamic `NIRI_RENDER_AHEAD` (adaptive triple buffering)
 

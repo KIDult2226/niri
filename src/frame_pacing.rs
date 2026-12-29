@@ -167,6 +167,13 @@ pub struct FramePacing {
     pub enabled: bool,
     pub offset: AdaptiveSfOffset,
     pub deadline_timer: Option<RegistrationToken>,
+    /// Set when the frame just queued relies on the VBlank callback release (render skipped
+    /// incrementing the sequence and sending callbacks). Cleared in `Tty::on_vblank`.
+    pub pending_vblank_callbacks: bool,
+    /// Once late-lock cannot fit this output's real workload, stay on the legacy
+    /// callback-after-submit cadence until the output is recreated.
+    legacy_fallback: bool,
+    missed_vblank_streak: u8,
 }
 
 impl FramePacing {
@@ -176,6 +183,69 @@ impl FramePacing {
             enabled,
             offset: AdaptiveSfOffset::new(refresh_interval),
             deadline_timer: None,
+            pending_vblank_callbacks: false,
+            legacy_fallback: false,
+            missed_vblank_streak: 0,
+        }
+    }
+
+    /// Whether this output should currently use VBlank frame callbacks + the late-lock deadline.
+    pub fn uses_late_lock(&self) -> bool {
+        self.enabled && !self.legacy_fallback
+    }
+
+    pub fn uses_legacy_cadence(&self) -> bool {
+        !self.uses_late_lock()
+    }
+
+    pub fn is_in_legacy_fallback(&self) -> bool {
+        self.enabled && self.legacy_fallback
+    }
+
+    fn fallback_to_legacy(&mut self, reason: &'static str) {
+        if !self.legacy_fallback {
+            self.legacy_fallback = true;
+            // Frame callbacks for a frame already queued under late-lock are still released
+            // in on_vblank via pending_vblank_callbacks.
+            tracing::debug!(
+                reason,
+                "late-lock frame pacing exceeded the refresh budget; falling back to legacy cadence"
+            );
+        }
+    }
+
+    /// Feed one submitted frame. Falls back to legacy cadence as soon as the measured compose
+    /// cost plus the sfOffset submit margin cannot fit inside one refresh interval; late-lock
+    /// then cannot overlap client rendering with the post-compose KMS flip wait and would drop
+    /// to one frame per two VBlanks.
+    pub fn record_submission(&mut self, compose_time: Duration, submit_slack: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.offset.record_submission(compose_time, submit_slack);
+        let required = self
+            .offset
+            .compose_estimate()
+            .saturating_add(self.offset.submit_margin());
+        if required >= self.offset.max_offset() {
+            self.fallback_to_legacy("late_lock_over_budget");
+        }
+    }
+
+    /// Feed one DRM VBlank sequence delta. Two consecutive missed VBlanks also indicate that
+    /// the late-lock schedule is losing flips, so fall back rather than stay at 60 fps.
+    pub fn note_vblank(&mut self, sequence_delta: u32) {
+        if !self.enabled || self.legacy_fallback {
+            return;
+        }
+        if sequence_delta > 1 {
+            self.missed_vblank_streak = self.missed_vblank_streak.saturating_add(1);
+            self.offset.note_vblank_missed();
+            if self.missed_vblank_streak >= 2 {
+                self.fallback_to_legacy("late_lock_missed_vblank");
+            }
+        } else if sequence_delta == 1 {
+            self.missed_vblank_streak = 0;
         }
     }
 }
@@ -424,6 +494,50 @@ mod tests {
         offset.record_composition(Duration::from_millis(4));
         assert_eq!(offset.submit_margin(), SF_OFFSET_MAX);
         assert_eq!(offset.offset(), Duration::from_millis(4) + SF_OFFSET_MAX);
+    }
+
+    #[test]
+    fn late_lock_falls_back_to_legacy_when_budget_cannot_fit() {
+        let mut pacing = FramePacing::new(true, Some(REFRESH_120));
+        assert!(pacing.uses_late_lock());
+        assert!(!pacing.uses_legacy_cadence());
+
+        // A 6.76 ms Y900 GPU compose + 3.0 ms submit margin exceeds the 8.33 ms refresh
+        // interval: late-lock cannot overlap client rendering with the KMS flip wait, so it
+        // must fall back to the legacy callback-after-submit cadence.
+        pacing.record_submission(Duration::from_micros(6_760), Duration::ZERO);
+        assert!(pacing.is_in_legacy_fallback());
+        assert!(pacing.uses_legacy_cadence());
+        assert!(!pacing.uses_late_lock());
+
+        // Disabled env switch starts directly in legacy cadence.
+        let disabled = FramePacing::new(false, Some(REFRESH_120));
+        assert!(disabled.uses_legacy_cadence());
+        assert!(!disabled.uses_late_lock());
+        assert!(!disabled.is_in_legacy_fallback());
+    }
+
+    #[test]
+    fn late_lock_falls_back_after_consecutive_missed_vblanks() {
+        let mut pacing = FramePacing::new(true, Some(REFRESH_120));
+        // Light frames stay on late-lock.
+        pacing.record_submission(Duration::from_millis(1), Duration::from_millis(3));
+        assert!(pacing.uses_late_lock());
+
+        // One missed VBlank bumps the submit margin but does not fall back yet.
+        pacing.note_vblank(2);
+        assert!(pacing.uses_late_lock());
+        assert_eq!(pacing.offset.submit_margin(), Duration::from_micros(3_250));
+
+        // A normal VBlank resets the streak.
+        pacing.note_vblank(1);
+        pacing.note_vblank(2);
+        assert!(pacing.uses_late_lock());
+
+        // Two consecutive missed VBlanks trigger the legacy cadence fallback.
+        pacing.note_vblank(2);
+        assert!(pacing.is_in_legacy_fallback());
+        assert!(pacing.uses_legacy_cadence());
     }
 
     #[test]
