@@ -62,19 +62,31 @@ T_next_vblank (VBlank -> frame presented, callbacks released)
   VBlank. For paced outputs it also releases callbacks when animations remain before it
   re-queues the next redraw.
 
-### 3. Adaptive sfOffset (2.5–3.5 ms)
+### 3. Adaptive deadline lead (nominal sfOffset 2.5–3.5 ms, extended by measured cost)
 
-The deadline lead `sfOffset` (SurfaceFlinger-style composer offset) starts at 3.0 ms and is
-clamped to **[2.5 ms, 3.5 ms]**:
+The deadline lead starts at the SurfaceFlinger-style 3.0 ms base offset and never goes below
+2.5 ms. The nominal base range is 2.5–3.5 ms, but the **effective lead may grow above 3.5 ms up
+to the output's refresh interval** when measured composition time requires it:
 
-* `record_composition(duration)`: if `duration + 0.5 ms safety margin > offset`, raise the
-  offset immediately to cover it (clamped to 3.5 ms) and reset the stability counter. If the
-  margin is comfortably covered (`required + 1.0 ms <= offset`) for 8 consecutive compositions,
-  lower the offset by 0.25 ms towards 2.5 ms, giving clients slightly more time. Otherwise
-  hold and reset the counter. This is asymmetric (fast reaction to pressure, slow relaxation)
-  to avoid oscillation.
-* `note_vblank_missed()`: a DRM sequence gap bumps the offset by 0.25 ms (clamped to 3.5 ms)
-  as extra headroom and resets stability.
+* `record_composition(duration)`: if `duration + 0.5 ms safety margin > lead`, raise the lead
+  immediately to cover it (clamped to [2.5 ms, refresh interval]) and reset the stability
+  counter. If the margin is comfortably covered (`required + 1.0 ms <= lead`) for 8 consecutive
+  submitted frames, lower the lead by 0.25 ms towards 2.5 ms, giving clients slightly more
+  time. Otherwise hold and reset the counter. This is asymmetric (fast reaction to pressure,
+  slow relaxation) to avoid oscillation.
+* `note_vblank_missed()`: a DRM sequence gap bumps the lead by 0.25 ms (clamped to the refresh
+  interval) as extra headroom and resets stability.
+* If composition is so heavy that the lead reaches a full refresh interval, the deadline lands
+  on the VBlank itself and `plan_redraw` returns immediate, which falls back to composing
+  immediately after VBlank rather than missing every other frame.
+
+#### B2 regression fix (2026-12-29)
+
+The first T3.1 version clamped the lead to 3.5 ms. Y900 composition (full-screen blur animations)
+takes longer than 3.5 ms, so every frame queued after the next VBlank and the display dropped to
+one frame per two VBlanks (~55–60 fps). The lead now expands to cover measured composition time,
+and adaptive `NIRI_RENDER_AHEAD` bypasses the deadline when active so triple buffering can
+actually take effect instead of waiting for a deadline timer.
 
 ### 4. Dynamic `NIRI_RENDER_AHEAD` (adaptive triple buffering)
 
@@ -83,7 +95,9 @@ clamped to **[2.5 ms, 3.5 ms]**:
 * unset or `0`: off (double-buffered late-lock path).
 * `1` / `adaptive`: adaptive. The policy starts **inactive**. Two consecutive VBlank sequence
   gaps (`sequence_delta > 1`) activate ahead rendering, which lets niri queue a successor frame
-  while the previous flip is pending (the Smithay swapchain provides the third buffer).
+  while the previous flip is pending (the Smithay swapchain provides the third buffer). While
+  ahead is active, `queue_redraw` bypasses the late-lock deadline so ahead slots can be issued
+  and consumed; the normal late-lock path is not allowed to swallow the client's commit window.
   Once active, any sequence gap resets the stability count; `AHEAD_RELEASE_VBLANKS = 8`
   consecutive normal VBlanks (`sequence_delta == 1`) deactivate it and niri returns to the
   double-buffered late-lock path.

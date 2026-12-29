@@ -5361,6 +5361,7 @@ impl Niri {
             }),
             frame_pacing: FramePacing::new(
                 refresh_interval.is_some() && frame_pacing::late_lock_enabled_from_env(),
+                refresh_interval,
             ),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
@@ -6325,7 +6326,10 @@ impl Niri {
         let event_loop = self.event_loop.clone();
         let state = self.output_state.get_mut(output).unwrap();
 
-        if matches!(state.redraw_state, RedrawState::Idle) && state.frame_pacing.enabled {
+        if matches!(state.redraw_state, RedrawState::Idle)
+            && state.frame_pacing.enabled
+            && !state.ahead_policy.allows_ahead()
+        {
             let next_presentation_time = state.frame_clock.next_presentation_time();
             match state
                 .frame_pacing
@@ -7703,7 +7707,7 @@ impl Niri {
         let state = self.output_state.get_mut(output).unwrap();
         let frame_callbacks_at_vblank = state.frame_pacing.enabled;
 
-        if state.frame_pacing.enabled && res != RenderResult::Skipped {
+        if state.frame_pacing.enabled && res == RenderResult::Submitted {
             if let Some(elapsed) = compose_elapsed {
                 state.frame_pacing.offset.record_composition(elapsed);
             }
