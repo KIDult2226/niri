@@ -253,8 +253,8 @@ impl TouchSwipeGrab {
         if self.pending_motions.is_empty() {
             return false;
         }
-        let updates = std::mem::take(&mut self.pending_motions);
-        let ev = self.tracker.touch_motions(&updates);
+        let ev = self.tracker.touch_motions(&self.pending_motions);
+        self.pending_motions.clear();
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
             return true;

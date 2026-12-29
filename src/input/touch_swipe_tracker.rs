@@ -301,7 +301,67 @@ impl TouchSwipeGestureTracker {
         pos: Point<f64, Logical>,
         timestamp: Duration,
     ) -> Option<GestureEvent> {
-        self.touch_motions(&[(slot, pos, timestamp)])
+        // Keep the single-event path direct and allocation-free; this is the hot
+        // path for every ordinary one-finger touch motion (client scrolling).
+        if let Some(stored) = self.slots.get_mut(&slot) {
+            *stored = pos;
+        } else {
+            // Motion for unknown slot — ignore.
+            return None;
+        }
+
+        if self.phase != Phase::Idle {
+            gesture_debug!(
+                self,
+                "motion slot={} pos=({:.0},{:.0}) t={:?} fingers={}",
+                i32::from(slot),
+                pos.x,
+                pos.y,
+                timestamp,
+                self.slots.len()
+            );
+        }
+
+        match self.phase {
+            Phase::Idle => None,
+            Phase::Recognizing => self.try_recognize(timestamp),
+            Phase::Active => {
+                if !self.tracked_slots.contains(&slot) {
+                    return None;
+                }
+
+                if self.pinch {
+                    let spread = self.spread_of_tracked();
+                    let delta_scale = if self.prev_spread > 0. {
+                        spread / self.prev_spread
+                    } else {
+                        1.
+                    };
+                    let scale = if self.start_spread > 0. {
+                        spread / self.start_spread
+                    } else {
+                        1.
+                    };
+                    self.prev_spread = spread;
+                    return Some(GestureEvent::PinchUpdate {
+                        scale,
+                        delta_scale,
+                        timestamp,
+                    });
+                }
+
+                let centroid = self.centroid_of_tracked();
+                let dx = centroid.x - self.prev_centroid.x;
+                let dy = centroid.y - self.prev_centroid.y;
+                self.prev_centroid = centroid;
+
+                Some(GestureEvent::Update {
+                    delta_x: dx,
+                    delta_y: dy,
+                    timestamp,
+                })
+            }
+        }
     }
 
     /// Applies a batch of motion updates gathered during one touch frame and emits
