@@ -6395,6 +6395,9 @@ impl State {
                                                 .view_offset_gesture_begin(&output, None, false);
                                             self.niri
                                                 .layout
+                                                .view_offset_gesture_enable_edge_rubber_band();
+                                            self.niri
+                                                .layout
                                                 .view_offset_gesture_update(-delta_x, ts, false);
                                         }
                                         SwipeDirection::Vertical => {
@@ -6465,6 +6468,9 @@ impl State {
                                         self.niri
                                             .layout
                                             .view_offset_gesture_begin(&output, None, false);
+                                        self.niri
+                                            .layout
+                                            .view_offset_gesture_enable_edge_rubber_band();
                                         self.niri
                                             .layout
                                             .view_offset_gesture_update(-delta_x, ts, false);

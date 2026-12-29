@@ -301,34 +301,62 @@ impl TouchSwipeGestureTracker {
         pos: Point<f64, Logical>,
         timestamp: Duration,
     ) -> Option<GestureEvent> {
-        // Update stored position regardless of phase.
-        if let Some(stored) = self.slots.get_mut(&slot) {
+        self.touch_motions(&[(slot, pos, timestamp)])
+    }
+
+    /// Applies a batch of motion updates gathered during one touch frame and emits
+    /// at most one gesture event for the whole frame.
+    ///
+    /// This avoids one redraw per finger when several fingers of a multi-touch
+    /// gesture move in the same frame.
+    pub fn touch_motions(
+        &mut self,
+        updates: &[(TouchSlot, Point<f64, Logical>, Duration)],
+    ) -> Option<GestureEvent> {
+        let mut latest: Option<Duration> = None;
+        let mut updated_tracked = false;
+        let mut any_known = false;
+
+        for &(slot, pos, timestamp) in updates {
+            let Some(stored) = self.slots.get_mut(&slot) else {
+                // Motion for unknown slot — ignore.
+                continue;
+            };
             *stored = pos;
-        } else {
-            // Motion for unknown slot — ignore.
-            return None;
+            any_known = true;
+
+            if self.phase != Phase::Idle {
+                gesture_debug!(
+                    self,
+                    "motion slot={} pos=({:.0},{:.0}) t={:?} fingers={}",
+                    i32::from(slot),
+                    pos.x,
+                    pos.y,
+                    timestamp,
+                    self.slots.len()
+                );
+            }
+
+            if self.tracked_slots.contains(&slot) {
+                updated_tracked = true;
+            }
+
+            latest = Some(match latest {
+                Some(t) if t >= timestamp => t,
+                _ => timestamp,
+            });
         }
 
-        // Only log motion once a sequence is underway; single-finger app
-        // scrolling in Idle would flood the stream.
-        if self.phase != Phase::Idle {
-            gesture_debug!(
-                self,
-                "motion slot={} pos=({:.0},{:.0}) t={:?} fingers={}",
-                i32::from(slot),
-                pos.x,
-                pos.y,
-                timestamp,
-                self.slots.len()
-            );
+        if !any_known {
+            return None;
         }
+        let timestamp = latest.unwrap_or_default();
 
         match self.phase {
             Phase::Idle => None,
             Phase::Recognizing => self.try_recognize(timestamp),
             Phase::Active => {
-                // Only emit updates for motion on tracked slots.
-                if !self.tracked_slots.contains(&slot) {
+                if !updated_tracked {
                     return None;
                 }
 
@@ -666,6 +694,69 @@ mod tests {
 
     fn ts(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn motion_batch_emits_one_update_for_multiple_fingers() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(200.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(300.0, 100.0), ts(0));
+        let begin = tracker
+            .touch_motion(slot(0), pt(160.0, 100.0), ts(10))
+            .unwrap();
+        assert!(matches!(begin, GestureEvent::Begin { .. }));
+        // All three fingers move +30 px in the same frame: one Update carrying
+        // the full centroid delta, not three updates.
+        let updates = [
+            (slot(0), pt(190.0, 100.0), ts(20)),
+            (slot(1), pt(230.0, 100.0), ts(20)),
+            (slot(2), pt(330.0, 100.0), ts(20)),
+        ];
+        let ev = tracker.touch_motions(&updates).unwrap();
+        match ev {
+            GestureEvent::Update {
+                delta_x,
+                delta_y,
+                timestamp,
+            } => {
+                assert!((delta_x - 30.0).abs() < 1e-9);
+                assert_eq!(delta_y, 0.0);
+                assert_eq!(timestamp, ts(20));
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
+        // A second batch with no movement still produces at most one zero update.
+        let zeros = tracker.touch_motions(&updates);
+        assert!(matches!(zeros, Some(GestureEvent::Update { delta_x, .. }) if delta_x == 0.0));
+    }
+
+    #[test]
+    fn motion_batch_recognizes_with_one_event() {
+        let mut tracker = TouchSwipeGestureTracker::new(DEFAULT_MIN_FINGERS, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(200.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(300.0, 100.0), ts(0));
+        // A batch crossing the threshold emits a single Begin with the full delta.
+        let updates = [
+            (slot(0), pt(140.0, 100.0), ts(16)),
+            (slot(1), pt(240.0, 100.0), ts(16)),
+            (slot(2), pt(340.0, 100.0), ts(16)),
+        ];
+        let ev = tracker.touch_motions(&updates).unwrap();
+        match ev {
+            GestureEvent::Begin {
+                direction,
+                delta_x,
+                fingers,
+                ..
+            } => {
+                assert_eq!(direction, SwipeDirection::Horizontal);
+                assert!((delta_x - 40.0).abs() < 1e-9);
+                assert_eq!(fingers, 3);
+            }
+            other => panic!("expected Begin, got {other:?}"),
+        }
     }
 
     #[test]

@@ -5550,6 +5550,57 @@ fn edge_scroll_rubber_bands_at_first_column_and_returns() {
     assert!(layout.are_animations_ongoing(Some(&output)) || layout.has_window(&1));
 }
 
+#[test]
+fn touchscreen_horizontal_edge_rubber_band_keeps_release_velocity() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::Communicate(1),
+    ]);
+    let output = layout.active_output().cloned().unwrap();
+    let t0 = layout.clock.now_unadjusted();
+
+    layout.view_offset_gesture_begin(&output, None, false);
+    layout.view_offset_gesture_enable_edge_rubber_band();
+    assert!(layout
+        .view_offset_gesture_update(-30., t0 + Duration::from_millis(8), false)
+        .is_some());
+    assert!(layout
+        .view_offset_gesture_update(-30., t0 + Duration::from_millis(16), false)
+        .is_some());
+
+    layout.clock.set_unadjusted(t0 + Duration::from_millis(24));
+    assert!(layout.view_offset_gesture_end(Some(false)).is_some());
+
+    let (_, _, ws) = layout.workspaces().next().unwrap();
+    assert!(
+        ws.scrolling().view_offset().velocity().abs() > 1e-6,
+        "edge release must not zero the tracking velocity"
+    );
+}
+
+#[test]
+fn workspace_gesture_rubber_band_limit_is_relaxed() {
+    let mut layout = check_ops([Op::AddOutput(1)]);
+    let output = layout.active_output().cloned().unwrap();
+    let t0 = layout.clock.now_unadjusted();
+
+    layout.workspace_switch_gesture_begin(&output, false);
+    layout.workspace_switch_gesture_update(-5000., t0 + Duration::from_millis(16), false);
+
+    let monitor = layout.active_monitor_ref().unwrap();
+    let Some(super::WorkspaceSwitch::Gesture(gesture)) = &monitor.workspace_switch else {
+        panic!("expected active workspace gesture");
+    };
+    let overshoot = gesture.current_idx.abs();
+    assert!(
+        (0.05..=0.1201).contains(&overshoot),
+        "overshoot={overshoot} should use the relaxed 0.12 rubber-band limit"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: if std::env::var_os("RUN_SLOW_TESTS").is_none() {

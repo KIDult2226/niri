@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use niri_config::Action;
+use smithay::backend::input::TouchSlot;
 use smithay::desktop::Window;
 use smithay::input::touch::{
     DownEvent, GrabStartData as TouchGrabStartData, MotionEvent, OrientationEvent, ShapeEvent,
@@ -80,6 +81,10 @@ pub struct TouchSwipeGrab {
     pending_action: Option<Action>,
     /// Active fixed four-finger/pinch preview.
     window_gesture: Option<WindowGestureState>,
+    /// Touch motion events received since the last TouchFrame. They are applied to
+    /// the gesture tracker together in `frame()` so that several moving fingers
+    /// produce one gesture update and one redraw per frame.
+    pending_motions: Vec<(TouchSlot, Point<f64, Logical>, Duration)>,
 }
 
 impl TouchSwipeGrab {
@@ -108,6 +113,7 @@ impl TouchSwipeGrab {
             resize_dx: 0.,
             pending_action: None,
             window_gesture: None,
+            pending_motions: Vec::new(),
         }
     }
 
@@ -132,6 +138,7 @@ impl TouchSwipeGrab {
             resize_dx: initial_delta_x,
             pending_action: None,
             window_gesture: None,
+            pending_motions: Vec::new(),
         }
     }
 
@@ -153,6 +160,7 @@ impl TouchSwipeGrab {
             resize_dx: 0.,
             pending_action: Some(action),
             window_gesture: None,
+            pending_motions: Vec::new(),
         }
     }
 
@@ -179,6 +187,7 @@ impl TouchSwipeGrab {
                 kind,
                 progress: progress.clamp(0., 1.),
             }),
+            pending_motions: Vec::new(),
         }
     }
 
@@ -205,6 +214,7 @@ impl TouchSwipeGrab {
                 kind,
                 progress: progress.clamp(0., 1.),
             }),
+            pending_motions: Vec::new(),
         }
     }
 
@@ -233,6 +243,23 @@ impl TouchSwipeGrab {
         } else {
             data.niri.layout.cancel_touch_gesture_preview(&ws.window);
         }
+    }
+
+    fn flush_pending_motions(
+        &mut self,
+        data: &mut State,
+        handle: &mut TouchInnerHandle<'_, State>,
+    ) -> bool {
+        if self.pending_motions.is_empty() {
+            return false;
+        }
+        let updates = std::mem::take(&mut self.pending_motions);
+        let ev = self.tracker.touch_motions(&updates);
+        if self.handle_gesture_event(ev, data) {
+            handle.unset_grab(self, data);
+            return true;
+        }
+        false
     }
 
     fn handle_gesture_event(&mut self, event: Option<GestureEvent>, data: &mut State) -> bool {
@@ -268,6 +295,9 @@ impl TouchSwipeGrab {
                             data.niri
                                 .layout
                                 .view_offset_gesture_begin(&self.output, None, false);
+                            data.niri
+                                .layout
+                                .view_offset_gesture_enable_edge_rubber_band();
                             self.gesture = GestureState::ViewOffset;
                             data.niri
                                 .layout
@@ -474,6 +504,9 @@ impl TouchGrab<State> for TouchSwipeGrab {
         // smithay routes touch motion to the focus recorded at down time, so
         // the gesture would keep driving the surface under the fingers.
         let timestamp = Duration::from_micros(event.time.micros());
+        if self.flush_pending_motions(data, handle) {
+            return;
+        }
         let ev = self
             .tracker
             .touch_down(event.slot, event.location, timestamp);
@@ -485,6 +518,9 @@ impl TouchGrab<State> for TouchSwipeGrab {
     fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         // Swallowed (see down).
         let timestamp = Duration::from_micros(event.time.micros());
+        if self.flush_pending_motions(data, handle) {
+            return;
+        }
         let ev = self.tracker.touch_up(event.slot, timestamp);
         if self.handle_gesture_event(ev, data) {
             handle.unset_grab(self, data);
@@ -493,22 +529,20 @@ impl TouchGrab<State> for TouchSwipeGrab {
 
     fn motion(
         &mut self,
-        data: &mut State,
-        handle: &mut TouchInnerHandle<'_, State>,
+        _data: &mut State,
+        _handle: &mut TouchInnerHandle<'_, State>,
         _focus: Option<(<State as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        // Swallowed (see down).
+        // Swallowed (see down). Queue the sample; `frame()` applies all pending
+        // finger motions together so multi-finger updates coalesce into one redraw.
         let timestamp = Duration::from_micros(event.time.micros());
-        let ev = self
-            .tracker
-            .touch_motion(event.slot, event.location, timestamp);
-        if self.handle_gesture_event(ev, data) {
-            handle.unset_grab(self, data);
-        }
+        self.pending_motions
+            .push((event.slot, event.location, timestamp));
     }
 
     fn frame(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        self.flush_pending_motions(data, handle);
         handle.frame(data);
     }
 

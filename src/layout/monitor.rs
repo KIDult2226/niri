@@ -39,7 +39,7 @@ const WORKSPACE_GESTURE_MOVEMENT: f64 = 300.;
 
 const WORKSPACE_GESTURE_RUBBER_BAND: RubberBand = RubberBand {
     stiffness: 0.5,
-    limit: 0.05,
+    limit: 0.12,
 };
 
 /// Amount of DnD edge scrolling to scroll the height of one workspace.
@@ -250,8 +250,11 @@ impl WorkspaceSwitchGesture {
     }
 
     fn animate_from(&mut self, from: f64, clock: Clock, config: niri_config::Animation) {
-        let current = self.animation.as_ref().map_or(0., Animation::value);
-        self.animation = Some(Animation::new(clock, from + current, 0., 0., config));
+        let (current, velocity) = self
+            .animation
+            .as_ref()
+            .map_or((0., 0.), |anim| (anim.value(), anim.velocity()));
+        self.animation = Some(Animation::new(clock, from + current, 0., velocity, config));
     }
 }
 
@@ -464,8 +467,14 @@ impl<W: LayoutElement> Monitor<W> {
         idx: usize,
         config: Option<niri_config::Animation>,
     ) {
-        // FIXME: also compute and use current velocity.
         let current_idx = self.workspace_render_idx();
+        let velocity = match &self.workspace_switch {
+            Some(WorkspaceSwitch::Animation(anim)) => anim.velocity(),
+            Some(WorkspaceSwitch::Gesture(gesture)) => {
+                gesture.animation.as_ref().map_or(0., Animation::velocity)
+            }
+            None => 0.,
+        };
 
         if self.active_workspace_idx != idx {
             self.previous_workspace_id = Some(self.workspaces[self.active_workspace_idx].id());
@@ -500,7 +509,7 @@ impl<W: LayoutElement> Monitor<W> {
                     self.clock.clone(),
                     current_idx,
                     idx as f64,
-                    0.,
+                    velocity,
                     config,
                 )));
             }
@@ -1410,8 +1419,8 @@ impl<W: LayoutElement> Monitor<W> {
         // the workspace switch to avoid jumps.
         if prev_render_idx != new_render_idx {
             if let Some(WorkspaceSwitch::Animation(anim)) = &mut self.workspace_switch {
-                // FIXME: maintain velocity.
-                *anim = anim.restarted(prev_render_idx, anim.to(), 0.);
+                let velocity = anim.velocity();
+                *anim = anim.restarted(prev_render_idx, anim.to(), velocity);
             }
         }
     }
