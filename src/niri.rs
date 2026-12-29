@@ -144,6 +144,7 @@ use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospe
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
 use crate::frame_clock::FrameClock;
+use crate::frame_pacing::{self, DeadlinePlan, FramePacing, RenderAheadMode, RenderAheadPolicy};
 use crate::uclamp::FrameHint;
 use crate::handlers::image_copy_capture::{
     self as image_copy_capture_impl, CursorCaptureGeometry, ImageCopyCursorSession,
@@ -862,6 +863,10 @@ pub struct OutputState {
     ///    would occur, based on the last presentation time and output refresh interval. Sequence
     ///    is incremented in that timer, before attempting a redraw or sending frame callbacks.
     pub frame_callback_sequence: u32,
+    /// Dynamic triple-buffering policy driven by DRM VBlank sequence gaps.
+    pub ahead_policy: RenderAheadPolicy,
+    /// VBlank-anchored late-lock composition state (DRM/TTY outputs only).
+    pub frame_pacing: FramePacing,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -910,6 +915,8 @@ pub enum RedrawState {
     Idle,
     /// A redraw is queued.
     Queued,
+    /// A redraw is pending, waiting for the late-lock composition deadline timer.
+    WaitingForDeadline,
     /// We submitted a frame to the KMS and waiting for it to be presented.
     WaitingForVBlank {
         redraw_needed: bool,
@@ -1081,10 +1088,10 @@ impl RedrawState {
                 RedrawState::WaitingForEstimatedVBlankAndQueued(token)
             }
 
-            // A redraw is already queued.
-            value @ (RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => {
-                value
-            }
+            // A redraw is already queued, or its late-lock timer is already armed.
+            value @ (RedrawState::Queued
+            | RedrawState::WaitingForDeadline
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => value,
 
             // We're waiting for VBlank, request a redraw afterwards.
             RedrawState::WaitingForVBlank { slot, .. } => RedrawState::WaitingForVBlank {
@@ -1122,7 +1129,10 @@ impl RedrawState {
     }
 
     fn clear_scanout(&mut self) {
-        if matches!(self, Self::WaitingForVBlank { .. }) {
+        if matches!(
+            self,
+            Self::WaitingForVBlank { .. } | Self::WaitingForDeadline
+        ) {
             *self = Self::Idle;
         }
     }
@@ -5344,6 +5354,14 @@ impl Niri {
             last_drm_sequence: None,
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
+            ahead_policy: RenderAheadPolicy::new(if refresh_interval.is_some() {
+                RenderAheadMode::from_env()
+            } else {
+                RenderAheadMode::Off
+            }),
+            frame_pacing: FramePacing::new(
+                refresh_interval.is_some() && frame_pacing::late_lock_enabled_from_env(),
+            ),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -5387,11 +5405,15 @@ impl Niri {
         self.gamma_control_manager_state.output_removed(output);
         self.output_power_manager_state.output_removed(output);
 
-        let state = self.output_state.remove(output).unwrap();
+        let mut state = self.output_state.remove(output).unwrap();
+        if let Some(token) = state.frame_pacing.deadline_timer.take() {
+            self.event_loop.remove(token);
+        }
 
         match state.redraw_state {
             RedrawState::Idle => (),
             RedrawState::Queued => (),
+            RedrawState::WaitingForDeadline => (),
             RedrawState::WaitingForVBlank { .. } => (),
             RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
@@ -5517,10 +5539,17 @@ impl Niri {
         }
 
         self.monitors_active = false;
+        let mut expired_timers = Vec::new();
         for state in self.output_state.values_mut() {
             state.screen_rotation = None;
+            if let Some(token) = state.frame_pacing.deadline_timer.take() {
+                expired_timers.push(token);
+            }
             // DrmCompositor::clear drops both pending and queued buffers.
             state.redraw_state.clear_scanout();
+        }
+        for token in expired_timers {
+            self.event_loop.remove(token);
         }
         backend.set_monitors_active(false);
         self.output_power_manager_state.notify_power(false);
@@ -6285,10 +6314,78 @@ impl Niri {
         }
     }
 
-    /// Schedules an immediate redraw if one is not already scheduled.
+    /// Schedules a redraw for `output`.
+    ///
+    /// On DRM outputs with late-lock frame pacing enabled, an idle output defers composition
+    /// to `T_next_vblank - sfOffset` so clients get the full interval after their VBlank frame
+    /// callback release. Otherwise (or once the deadline has already passed) this queues an
+    /// immediate redraw as before.
     pub fn queue_redraw(&mut self, output: &Output) {
+        let now = get_monotonic_time();
+        let event_loop = self.event_loop.clone();
         let state = self.output_state.get_mut(output).unwrap();
+
+        if matches!(state.redraw_state, RedrawState::Idle) && state.frame_pacing.enabled {
+            let next_presentation_time = state.frame_clock.next_presentation_time();
+            match state
+                .frame_pacing
+                .offset
+                .plan_redraw(next_presentation_time, now)
+            {
+                DeadlinePlan::At(deadline) => {
+                    if let Some(token) = state.frame_pacing.deadline_timer.take() {
+                        event_loop.remove(token);
+                    }
+                    let delay = deadline.saturating_sub(now);
+                    let output_for_timer = output.clone();
+                    match event_loop.insert_source(
+                        Timer::from_duration(delay),
+                        move |_, _, data| {
+                            data.niri.on_late_lock_deadline(output_for_timer.clone());
+                            TimeoutAction::Drop
+                        },
+                    ) {
+                        Ok(token) => {
+                            state.frame_pacing.deadline_timer = Some(token);
+                            state.redraw_state = RedrawState::WaitingForDeadline;
+                        }
+                        Err(err) => {
+                            warn!("error scheduling late-lock deadline timer: {err:?}");
+                            state.redraw_state = RedrawState::Queued;
+                        }
+                    }
+                }
+                DeadlinePlan::Immediate => {
+                    state.redraw_state = RedrawState::Queued;
+                }
+            }
+            return;
+        }
+
         state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+    }
+
+    fn on_late_lock_deadline(&mut self, output: Output) {
+        let _span = tracy_client::span!("Niri::on_late_lock_deadline");
+
+        let Some(state) = self.output_state.get_mut(&output) else {
+            return;
+        };
+        state.frame_pacing.deadline_timer = None;
+
+        match state.redraw_state {
+            RedrawState::WaitingForDeadline => {
+                state.redraw_state = RedrawState::Queued;
+            }
+            // The output was deactivated or another path already handled the redraw.
+            RedrawState::Idle | RedrawState::Queued => (),
+            ref other => {
+                debug!(
+                    "ignoring late-lock deadline in unexpected redraw state for {}: {other:?}",
+                    output.name()
+                );
+            }
+        }
     }
 
     pub(crate) fn frame_activity_pending(&self) -> bool {
@@ -6296,7 +6393,9 @@ impl Niri {
             state.unfinished_animations_remain
                 || matches!(
                     state.redraw_state,
-                    RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+                    RedrawState::Queued
+                        | RedrawState::WaitingForDeadline
+                        | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
                 )
                 || matches!(
                     state.redraw_state,
@@ -6372,7 +6471,7 @@ impl Niri {
         while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
             state
                 .redraw_state
-                .ready(allow_ahead && !state.frame_clock.vrr())
+                .ready(allow_ahead && !state.frame_clock.vrr() && state.ahead_policy.allows_ahead())
         }) {
             trace!("redrawing output");
             let output = output.clone();
@@ -7536,6 +7635,7 @@ impl Niri {
         let monitors_active = self.monitors_active && backend.is_active();
 
         let mut res = RenderResult::Skipped;
+        let mut compose_elapsed = None;
         if monitors_active {
             let touch_points_mode = self.config.borrow().gestures.show_touch_points;
             let state = self.output_state.get_mut(output).unwrap();
@@ -7564,7 +7664,9 @@ impl Niri {
             }
 
             // Render.
+            let compose_started = get_monotonic_time();
             res = backend.render(self, output, target_presentation_time);
+            compose_elapsed = Some(get_monotonic_time().saturating_sub(compose_started));
             // A popup geometry change starts its animation during render, after the
             // initial check above. Keep the next frame queued while it is running.
             if res == RenderResult::Submitted
@@ -7599,6 +7701,13 @@ impl Niri {
 
         let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
+        let frame_callbacks_at_vblank = state.frame_pacing.enabled;
+
+        if state.frame_pacing.enabled && res != RenderResult::Skipped {
+            if let Some(elapsed) = compose_elapsed {
+                state.frame_pacing.offset.record_composition(elapsed);
+            }
+        }
 
         if res == RenderResult::Skipped && ahead.is_none() {
             // Update the redraw state on failed render.
@@ -7664,7 +7773,11 @@ impl Niri {
         //
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
-        self.send_frame_callbacks(output, monitors_active);
+        //
+        // Paced DRM outputs release callbacks immediately at VBlank instead (Tty::on_vblank).
+        if !frame_callbacks_at_vblank {
+            self.send_frame_callbacks(output, monitors_active);
+        }
         backend.with_primary_renderer(|renderer| {
             #[cfg(feature = "xdp-gnome-screencast")]
             {
@@ -7690,6 +7803,7 @@ impl Niri {
         match mem::take(&mut output_state.redraw_state) {
             RedrawState::Idle => unreachable!(),
             RedrawState::Queued => (),
+            RedrawState::WaitingForDeadline => unreachable!(),
             RedrawState::WaitingForVBlank { .. } => unreachable!(),
             RedrawState::WaitingForEstimatedVBlank(token)
             | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
@@ -7740,17 +7854,19 @@ impl Niri {
         // We waited for the timer, now we can send frame callbacks again.
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
+        let mut already_queued = false;
         match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
             RedrawState::WaitingForEstimatedVBlank(_) => (),
             // The timer fired just in front of a redraw.
             RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
                 output_state.redraw_state = RedrawState::Queued;
-                return;
+                already_queued = true;
             }
             // Unexpected states, but let's not crash the compositor.
             // https://github.com/niri-wm/niri/issues/4781
             state @ (RedrawState::Idle
             | RedrawState::Queued
+            | RedrawState::WaitingForDeadline
             | RedrawState::WaitingForVBlank { .. }) => {
                 error!(
                     "unexpected redraw state for output {name} \
@@ -7760,9 +7876,21 @@ impl Niri {
             }
         }
 
-        if output_state.unfinished_animations_remain {
+        let paced = output_state.frame_pacing.enabled;
+        let unfinished = output_state.unfinished_animations_remain;
+        if paced {
+            // Paced outputs release callbacks at the VBlank boundary even when no frame was
+            // submitted; animations are re-queued below for the next late-lock deadline.
+            let monitors_active = self.monitors_active && backend.is_active();
+            self.send_frame_callbacks(&output, monitors_active);
+        }
+        if already_queued {
+            return;
+        }
+
+        if unfinished {
             self.queue_redraw(&output);
-        } else {
+        } else if !paced {
             let monitors_active = self.monitors_active && backend.is_active();
             self.send_frame_callbacks(&output, monitors_active);
         }
@@ -10829,5 +10957,29 @@ mod frame_slot_tests {
             cancelled.clear_scanout();
             assert!(cancelled.queue_redraw().ready(false));
         }
+    }
+
+    #[test]
+    fn late_lock_deadline_state_stays_pending_until_timer_or_cancel() {
+        let state = RedrawState::WaitingForDeadline;
+        assert!(!state.ready(false));
+        assert!(!state.ready(true));
+
+        // Repeated queue_redraw calls while waiting for the timer must not render early.
+        let mut queued = RedrawState::WaitingForDeadline.queue_redraw();
+        assert!(matches!(queued, RedrawState::WaitingForDeadline));
+        assert!(!queued.ready(true));
+
+        // The timeout callback transitions WaitingForDeadline -> Queued, then the normal
+        // refresh pass is allowed to render it.
+        queued = RedrawState::Queued;
+        assert!(queued.ready(false));
+        assert!(queued.ready(true));
+
+        // Powering off monitors / clearing scanout cancels the pending deadline.
+        let mut cleared = RedrawState::WaitingForDeadline;
+        cleared.clear_scanout();
+        assert!(matches!(cleared, RedrawState::Idle));
+        assert!(cleared.queue_redraw().ready(false));
     }
 }

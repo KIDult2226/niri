@@ -590,7 +590,6 @@ struct Surface {
     failed_color_state: Option<ConnectorColorState>,
     /// Refresh the cached IPC color fields on the first presented frame after staging.
     ipc_color_pending: bool,
-    render_ahead: bool,
     /// Whether the user was already warned that `hdr` is configured but this output scans out
     /// 8-bit, so HDR stays off until the compositor is recreated.
     hdr_8bit_warned: bool,
@@ -2013,7 +2012,6 @@ impl Tty {
             max_bpc_range,
             failed_color_state: None,
             ipc_color_pending: true,
-            render_ahead: std::env::var_os("NIRI_RENDER_AHEAD").is_some_and(|v| v == "1"),
             hdr_8bit_warned: false,
             last_blend: None,
             color_lut: SurfaceColorLut::new(),
@@ -2116,6 +2114,8 @@ impl Tty {
         let span = tracy_client::span!("Tty::on_vblank");
 
         let now = get_monotonic_time();
+        // Call before borrowing self.devices/surface mutably below.
+        let tty_active = self.is_active();
 
         let Some(device) = self.devices.get_mut(&node) else {
             // I've seen it happen.
@@ -2230,6 +2230,7 @@ impl Tty {
             } => (redraw_needed, slot),
             state @ (RedrawState::Idle
             | RedrawState::Queued
+            | RedrawState::WaitingForDeadline
             | RedrawState::WaitingForEstimatedVBlank(_)
             | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => {
                 // This is an error!() because it shouldn't happen, but on some systems it somehow
@@ -2243,10 +2244,17 @@ impl Tty {
                 );
 
                 // Remove the leftover timer.
-                if let RedrawState::WaitingForEstimatedVBlank(token)
-                | RedrawState::WaitingForEstimatedVBlankAndQueued(token) = state
-                {
-                    niri.event_loop.remove(token);
+                match state {
+                    RedrawState::WaitingForEstimatedVBlank(token)
+                    | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
+                        niri.event_loop.remove(token);
+                    }
+                    RedrawState::WaitingForDeadline => {
+                        if let Some(token) = output_state.frame_pacing.deadline_timer.take() {
+                            niri.event_loop.remove(token);
+                        }
+                    }
+                    _ => (),
                 }
 
                 (true, FrameSlot::Closed)
@@ -2311,12 +2319,14 @@ impl Tty {
         }
 
         let mut missed_vblank = None;
+        let mut vblank_delta = None;
         if let Some(last_sequence) = output_state.last_drm_sequence {
             let delta = meta.sequence as f64 - last_sequence as f64;
             tracy_client::Client::running()
                 .unwrap()
                 .plot(surface.sequence_delta_plot_name, delta);
             let sequence_delta = meta.sequence.saturating_sub(last_sequence);
+            vblank_delta = Some(sequence_delta);
             if sequence_delta > 1 {
                 missed_vblank = Some(sequence_delta);
             }
@@ -2324,19 +2334,42 @@ impl Tty {
         output_state.last_drm_sequence = Some(meta.sequence);
 
         output_state.frame_clock.presented(presentation_time);
+        if let Some(sequence_delta) = vblank_delta {
+            output_state.ahead_policy.note_vblank(sequence_delta);
+            if output_state.frame_pacing.enabled && sequence_delta > 1 {
+                output_state.frame_pacing.offset.note_vblank_missed();
+            }
+        }
         if let Some(sequence_delta) = missed_vblank {
             niri.frame_hint.note_vblank(sequence_delta);
         }
 
-        if redraw_needed || output_state.unfinished_animations_remain {
+        let pacing_enabled = output_state.frame_pacing.enabled;
+        if pacing_enabled {
+            // New frame cycle: release wl_surface.frame callbacks right at VBlank so clients
+            // get the full refresh interval. Frame submission no longer increments the sequence
+            // for paced outputs.
+            output_state.frame_callback_sequence =
+                output_state.frame_callback_sequence.wrapping_add(1);
+        }
+
+        let need_redraw = redraw_needed || output_state.unfinished_animations_remain;
+        let monitors_active = niri.monitors_active && tty_active;
+
+        if pacing_enabled {
+            niri.send_frame_callbacks(&output, monitors_active);
+        }
+
+        if need_redraw {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(surface.vblank_frame_name);
             surface.vblank_frame = Some(vblank_frame);
 
+            // For paced outputs this arms the late-lock timer for T_next_vblank - sfOffset
+            // when the output is idle, or marks redraw_needed if an ahead frame is pending.
             niri.queue_redraw(&output);
-        } else {
-            let monitors_active = niri.monitors_active && self.is_active();
+        } else if !pacing_enabled {
             niri.send_frame_callbacks(&output, monitors_active);
         }
     }
@@ -2757,7 +2790,7 @@ impl Tty {
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             let slot = if ahead {
                                 FrameSlot::Queued
-                            } else if surface.render_ahead
+                            } else if output_state.ahead_policy.allows_ahead()
                                 && !blend_hdr
                                 && !surface.ipc_color_pending
                                 && !output_state.frame_clock.vrr()
@@ -2778,6 +2811,7 @@ impl Tty {
                             match mem::replace(&mut output_state.redraw_state, new_state) {
                                 RedrawState::Idle => unreachable!(),
                                 RedrawState::Queued => (),
+                                RedrawState::WaitingForDeadline => unreachable!(),
                                 RedrawState::WaitingForVBlank { .. } => debug_assert!(ahead),
                                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
@@ -2785,11 +2819,13 @@ impl Tty {
                                 }
                             };
 
-                            // We queued this frame successfully, so the current client buffers were
-                            // latched. We can send frame callbacks now, since a new client commit
-                            // will no longer overwrite this frame and will wait for a VBlank.
-                            output_state.frame_callback_sequence =
-                                output_state.frame_callback_sequence.wrapping_add(1);
+                            // Legacy cadence: advance the callback sequence on submission and
+                            // let Niri::redraw release callbacks after queueing. Paced outputs
+                            // increment the sequence and release callbacks in Tty::on_vblank.
+                            if !output_state.frame_pacing.enabled {
+                                output_state.frame_callback_sequence =
+                                    output_state.frame_callback_sequence.wrapping_add(1);
+                            }
 
                             // Put the Tracy frame back since we are expecting a VBlank.
                             surface.vblank_frame = vblank_frame;

@@ -409,6 +409,7 @@ impl Winit {
             match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
                 RedrawState::Idle => unreachable!(),
                 RedrawState::Queued => (),
+                RedrawState::WaitingForDeadline => unreachable!(),
                 RedrawState::WaitingForVBlank { .. } => unreachable!(),
                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
