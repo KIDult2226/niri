@@ -77,55 +77,108 @@ impl SwipeTracker {
     /// Uses a quadratic least-squares fit (LSQ2) over the recent ~100 ms of
     /// cumulative position samples, taking the derivative at the latest sample.
     /// Falls back to the linear/impulse slope when there are too few samples or
-    /// the fit is singular.
+    /// the fit is singular. This runs allocation-free because it is called on
+    /// gesture update/end paths.
     pub fn velocity(&self) -> f64 {
         if self.history.len() < 2 {
             return 0.;
         }
 
-        // Build cumulative position samples in milliseconds, coalescing events
-        // that share a timestamp so a burst at the same time does not create a
-        // zero-duration jump in the fit.
-        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(self.history.len());
-        let mut pos = 0.;
-        for event in &self.history {
-            pos += event.delta;
-            let t_ms = event.timestamp.as_secs_f64() * 1000.;
-            if let Some(last) = samples.last_mut() {
-                if (t_ms - last.0).abs() <= f64::EPSILON {
-                    last.1 = pos;
-                    continue;
-                }
-            }
-            samples.push((t_ms, pos));
-        }
+        // First pass: count coalesced position samples and their mean timestamp.
+        let mut count = 0usize;
+        let mut sum_t = 0.;
+        for_each_sample(&self.history, |t, _x| {
+            count += 1;
+            sum_t += t;
+        });
 
-        if samples.len() < 2 {
+        if count < 2 {
             return 0.;
         }
+        let mean = sum_t / count as f64;
+        let t_last = self.history.back().unwrap().timestamp.as_secs_f64() * 1000.;
 
-        if samples.len() == 2 {
-            let dt = (samples[1].0 - samples[0].0) / 1000.;
-            if dt <= 0. {
+        // Second pass: centered moments for the linear/quadratic least-squares fit.
+        let mut s0 = 0.;
+        let mut s1 = 0.;
+        let mut s2 = 0.;
+        let mut s3 = 0.;
+        let mut s4 = 0.;
+        let mut t0 = 0.;
+        let mut t1 = 0.;
+        let mut t2 = 0.;
+
+        for_each_sample(&self.history, |t, x| {
+            let u = t - mean;
+            let u2 = u * u;
+            s0 += 1.;
+            s1 += u;
+            s2 += u2;
+            s3 += u2 * u;
+            s4 += u2 * u2;
+            t0 += x;
+            t1 += u * x;
+            t2 += u2 * x;
+        });
+
+        if count == 2 {
+            let denom = s0 * s2 - s1 * s1;
+            if denom <= 0. || !denom.is_finite() {
                 return 0.;
             }
-            let vel = (samples[1].1 - samples[0].1) / dt;
-            return if vel.is_finite() { vel } else { 0. };
+            let slope_per_ms = (s0 * t1 - s1 * t0) / denom;
+            let velocity = slope_per_ms * 1000.;
+            return if velocity.is_finite() { velocity } else { 0. };
         }
 
-        if let Some(vel) = lsq2_velocity(&samples) {
-            return vel;
+        // Solve the 3x3 normal equations [c, b, a] for x = a*u^2 + b*u + c.
+        let mut m = [[s0, s1, s2, t0], [s1, s2, s3, t1], [s2, s3, s4, t2]];
+        let mut singular = false;
+        for col in 0..3 {
+            let mut pivot_row = col;
+            let mut pivot_abs = m[col][col].abs();
+            for row in (col + 1)..3 {
+                let abs = m[row][col].abs();
+                if abs > pivot_abs {
+                    pivot_abs = abs;
+                    pivot_row = row;
+                }
+            }
+            if !pivot_abs.is_finite() || pivot_abs < 1e-12 {
+                singular = true;
+                break;
+            }
+            if pivot_row != col {
+                m.swap(col, pivot_row);
+            }
+
+            let pivot = m[col][col];
+            for row in (col + 1)..3 {
+                let factor = m[row][col] / pivot;
+                for c in col..4 {
+                    m[row][c] -= factor * m[col][c];
+                }
+            }
         }
 
-        // Singular quadratic system (e.g. all samples effectively at one time):
-        // fall back to the linear slope over the window.
-        let dt = (samples[samples.len() - 1].0 - samples[0].0) / 1000.;
-        if dt <= 0. {
+        if !singular {
+            let a = m[2][3] / m[2][2];
+            let b = (m[1][3] - m[1][2] * a) / m[1][1];
+            let velocity = (b + 2. * a * (t_last - mean)) * 1000.;
+            if velocity.is_finite() {
+                return velocity;
+            }
+        }
+
+        // Singular quadratic system: fall back to the linear slope over the window.
+        let denom = s0 * s2 - s1 * s1;
+        if denom <= 0. || !denom.is_finite() {
             return 0.;
         }
-        let vel = (samples[samples.len() - 1].1 - samples[0].1) / dt;
-        if vel.is_finite() {
-            vel
+        let slope_per_ms = (s0 * t1 - s1 * t0) / denom;
+        let velocity = slope_per_ms * 1000.;
+        if velocity.is_finite() {
+            velocity
         } else {
             0.
         }
@@ -152,72 +205,32 @@ impl SwipeTracker {
     }
 }
 
-/// Fits x(t) = a t^2 + b t + c by ordinary least squares and returns dx/dt at
-/// the latest sample, in units per second. Input times are milliseconds.
-fn lsq2_velocity(samples: &[(f64, f64)]) -> Option<f64> {
-    let n = samples.len() as f64;
-    let t_last = samples[samples.len() - 1].0;
-    let t_mean = samples.iter().map(|(t, _)| *t).sum::<f64>() / n;
+/// Iterates cumulative position samples in the history with timestamps in
+/// milliseconds, coalescing events that share a timestamp so a burst at the
+/// same instant does not create a zero-duration jump in the fit.
+fn for_each_sample(history: &VecDeque<Event>, mut f: impl FnMut(f64, f64)) {
+    let mut pos = 0.;
+    let mut current: Option<(f64, f64)> = None;
 
-    let mut s0 = 0.;
-    let mut s1 = 0.;
-    let mut s2 = 0.;
-    let mut s3 = 0.;
-    let mut s4 = 0.;
-    let mut t0 = 0.;
-    let mut t1 = 0.;
-    let mut t2 = 0.;
-
-    for &(t, x) in samples {
-        let u = t - t_mean;
-        let u2 = u * u;
-        s0 += 1.;
-        s1 += u;
-        s2 += u2;
-        s3 += u2 * u;
-        s4 += u2 * u2;
-        t0 += x;
-        t1 += u * x;
-        t2 += u2 * x;
-    }
-
-    let mut m = [[s0, s1, s2, t0], [s1, s2, s3, t1], [s2, s3, s4, t2]];
-
-    // Gaussian elimination with partial pivoting on the 3x3 normal equations.
-    for col in 0..3 {
-        let mut pivot_row = col;
-        let mut pivot_abs = m[col][col].abs();
-        for row in (col + 1)..3 {
-            let abs = m[row][col].abs();
-            if abs > pivot_abs {
-                pivot_abs = abs;
-                pivot_row = row;
+    for event in history {
+        pos += event.delta;
+        let t_ms = event.timestamp.as_secs_f64() * 1000.;
+        match &mut current {
+            Some((cur_t, cur_pos)) if (t_ms - *cur_t).abs() <= f64::EPSILON => {
+                *cur_pos = pos;
             }
-        }
-        if !pivot_abs.is_finite() || pivot_abs < 1e-12 {
-            return None;
-        }
-        if pivot_row != col {
-            m.swap(col, pivot_row);
-        }
-
-        let pivot = m[col][col];
-        for row in (col + 1)..3 {
-            let factor = m[row][col] / pivot;
-            for c in col..4 {
-                m[row][c] -= factor * m[col][c];
+            Some(_) => {
+                let (cur_t, cur_pos) = current.take().unwrap();
+                f(cur_t, cur_pos);
+                current = Some((t_ms, pos));
             }
+            None => current = Some((t_ms, pos)),
         }
     }
 
-    // Back-substitution for [c, b, a].
-    let a = m[2][3] / m[2][2];
-    let b = (m[1][3] - m[1][2] * a) / m[1][1];
-    let _c = (m[0][3] - m[0][1] * b - m[0][2] * a) / m[0][0];
-
-    let slope_per_ms = b + 2. * a * (t_last - t_mean);
-    let velocity = slope_per_ms * 1000.;
-    velocity.is_finite().then_some(velocity)
+    if let Some((cur_t, cur_pos)) = current {
+        f(cur_t, cur_pos);
+    }
 }
 
 #[cfg(test)]

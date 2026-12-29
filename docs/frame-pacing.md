@@ -62,31 +62,43 @@ T_next_vblank (VBlank -> frame presented, callbacks released)
   VBlank. For paced outputs it also releases callbacks when animations remain before it
   re-queues the next redraw.
 
-### 3. Adaptive deadline lead (nominal sfOffset 2.5–3.5 ms, extended by measured cost)
+### 3. Adaptive deadline lead = compose estimate + sfOffset submit margin
 
-The deadline lead starts at the SurfaceFlinger-style 3.0 ms base offset and never goes below
-2.5 ms. The nominal base range is 2.5–3.5 ms, but the **effective lead may grow above 3.5 ms up
-to the output's refresh interval** when measured composition time requires it:
+The **effective deadline lead** is:
 
-* `record_composition(duration)`: if `duration + 0.5 ms safety margin > lead`, raise the lead
-  immediately to cover it (clamped to [2.5 ms, refresh interval]) and reset the stability
-  counter. If the margin is comfortably covered (`required + 1.0 ms <= lead`) for 8 consecutive
-  submitted frames, lower the lead by 0.25 ms towards 2.5 ms, giving clients slightly more
-  time. Otherwise hold and reset the counter. This is asymmetric (fast reaction to pressure,
-  slow relaxation) to avoid oscillation.
-* `note_vblank_missed()`: a DRM sequence gap bumps the lead by 0.25 ms (clamped to the refresh
-  interval) as extra headroom and resets stability.
-* If composition is so heavy that the lead reaches a full refresh interval, the deadline lands
-  on the VBlank itself and `plan_redraw` returns immediate, which falls back to composing
-  immediately after VBlank rather than missing every other frame.
+```
+lead = compose_estimate + submit_margin
+deadline = T_next_vblank - lead
+```
 
-#### B2 regression fix (2026-12-29)
+* `submit_margin` is the SurfaceFlinger-style sfOffset **after composition**: the time between
+  the compositor finishing `queue_frame()` and the target VBlank, so the DRM atomic page flip
+  reaches the kernel early enough to latch at that VBlank. It starts at 3.0 ms, is bounded to
+  **[2.5 ms, 3.5 ms]**, and a missed VBlank bumps it by 0.25 ms (up to 3.5 ms).
+* `compose_estimate` tracks the measured `backend.render` duration. It rises immediately when
+  composition takes longer and decays by 0.25 ms after 8 cheaper compositions, so the effective
+  lead can exceed 3.5 ms when Y900 composition is heavy.
+* `record_submission(compose, slack)` also checks the actual remaining time to the target
+  VBlank after `backend.render`; if an already-sized lead still queued with less than
+  `submit_margin` slack (late timer wakeup or long `queue_frame`), the deficit is added to the
+  next compose estimate.
+* The total lead is clamped to one refresh interval. If composition is so heavy that a full
+  interval is needed, the deadline lands on the VBlank itself and `plan_redraw()` returns
+  `Immediate`, falling back to composing right after VBlank. Deadlines closer than
+  `MIN_TIMER_DELAY = 0.5 ms` also return `Immediate` instead of risking a late timer wakeup.
 
-The first T3.1 version clamped the lead to 3.5 ms. Y900 composition (full-screen blur animations)
-takes longer than 3.5 ms, so every frame queued after the next VBlank and the display dropped to
-one frame per two VBlanks (~55–60 fps). The lead now expands to cover measured composition time,
-and adaptive `NIRI_RENDER_AHEAD` bypasses the deadline when active so triple buffering can
-actually take effect instead of waiting for a deadline timer.
+#### B2 regressions (2026-12-29)
+
+1. The first T3.1 version clamped the lead itself to 3.5 ms. Y900 composition (full-screen blur
+   animations) takes longer than 3.5 ms, so every frame queued after the next VBlank and the
+   display dropped to one frame per two VBlanks (~55–60 fps).
+2. The second version expanded the lead to `compose + 0.5 ms`, which fixed the composition
+   timing but left only **0.5 ms between `queue_frame()` and the next VBlank**. Y900's atomic
+   page flip does not latch that close to VBlank, so every flip slipped to the following VBlank
+   and the frame rate was still ~60 fps. The 0.5 ms was mistakenly treated as the whole safety
+   margin; sfOffset (2.5–3.5 ms) must be preserved **after** composition, not before it.
+   Adaptive `NIRI_RENDER_AHEAD` also bypasses the deadline when active so triple buffering can
+   take effect instead of waiting for a deadline timer.
 
 ### 4. Dynamic `NIRI_RENDER_AHEAD` (adaptive triple buffering)
 

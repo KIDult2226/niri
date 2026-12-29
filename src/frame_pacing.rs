@@ -8,23 +8,21 @@ use std::time::Duration;
 
 use calloop::RegistrationToken;
 
-/// Minimum composition lead before the next VBlank (SurfaceFlinger-style sfOffset).
+/// Lower bound of the SurfaceFlinger-style post-composition submit margin (sfOffset).
 pub const SF_OFFSET_MIN: Duration = Duration::from_micros(2_500);
-/// Upper end of the nominal SurfaceFlinger-style base offset range.
-///
-/// The effective lead may grow past this when the measured composition duration needs it; the
-/// hard upper bound is the output's refresh interval (see `AdaptiveSfOffset::new`).
-pub const SF_OFFSET_BASE_MAX: Duration = Duration::from_micros(3_500);
-/// Initial composition lead.
+/// Upper bound of the SurfaceFlinger-style post-composition submit margin (sfOffset).
+pub const SF_OFFSET_MAX: Duration = Duration::from_micros(3_500);
+/// Initial post-composition submit margin.
 pub const SF_OFFSET_INITIAL: Duration = Duration::from_micros(3_000);
-/// Step used when relaxing or reacting to missed VBlanks.
+/// Step used when adapting the submit margin or decaying the composition estimate.
 pub const SF_OFFSET_STEP: Duration = Duration::from_micros(250);
-/// Extra headroom demanded on top of measured composition time.
-pub const COMPOSE_SAFETY_MARGIN: Duration = Duration::from_micros(500);
-/// Spare headroom required before the offset is relaxed.
-pub const OFFSET_RELAX_MARGIN: Duration = Duration::from_micros(1_000);
-/// Consecutive cheap compositions required before lowering the offset one step.
+/// Spare headroom required before the composition estimate is decayed.
+pub const OFFSET_RELAX_MARGIN: Duration = Duration::from_micros(500);
+/// Consecutive cheaper compositions required before lowering the composition estimate one step.
 pub const OFFSET_RELAX_AFTER: u8 = 8;
+/// If the late-lock deadline is closer than this, compose immediately rather than risk a late
+/// timer wakeup eating the post-composition submit margin.
+pub const MIN_TIMER_DELAY: Duration = Duration::from_micros(500);
 
 /// Consecutive missed VBlanks needed to enable adaptive ahead rendering.
 pub const AHEAD_TRIGGER_MISSES: u8 = 2;
@@ -39,14 +37,24 @@ pub enum DeadlinePlan {
     Immediate,
 }
 
-/// Adaptive deadline lead.
+/// Adaptive late-lock deadline lead.
 ///
-/// Starts at 3.0 ms, never goes below 2.5 ms, and grows above the nominal 3.5 ms ceiling up to
-/// the output's refresh interval whenever measured composition time requires more lead.
+/// The effective lead is `compose_estimate + submit_margin`, where `submit_margin` is a
+/// SurfaceFlinger-style sfOffset in [2.5 ms, 3.5 ms]. The submit margin is the time between the
+/// compositor finishing `queue_frame` and the target VBlank, so the DRM atomic page flip reaches
+/// the kernel early enough to latch at that VBlank. It starts at 3.0 ms and grows towards
+/// 3.5 ms on missed VBlanks (never below 2.5 ms).
+///
+/// `compose_estimate` follows the measured `backend.render` duration: it rises immediately and
+/// decays slowly (0.25 ms per 8 cheaper frames). The total lead is clamped to one refresh
+/// interval; when the full interval is needed the deadline falls on the VBlank itself and
+/// `plan_redraw` returns `Immediate`, which falls back to composing right after VBlank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveSfOffset {
     offset: Duration,
-    max_offset: Duration,
+    compose_estimate: Duration,
+    submit_margin: Duration,
+    max_lead: Duration,
     stable_frames: u8,
 }
 
@@ -58,20 +66,39 @@ impl Default for AdaptiveSfOffset {
 
 impl AdaptiveSfOffset {
     pub fn new(refresh_interval: Duration) -> Self {
-        let max_offset = refresh_interval.max(SF_OFFSET_MIN);
-        Self {
-            offset: SF_OFFSET_INITIAL.clamp(SF_OFFSET_MIN, max_offset),
-            max_offset,
+        let max_lead = refresh_interval.max(SF_OFFSET_MIN);
+        let submit_margin = SF_OFFSET_INITIAL.clamp(SF_OFFSET_MIN, SF_OFFSET_MAX);
+        let mut this = Self {
+            offset: submit_margin,
+            compose_estimate: Duration::ZERO,
+            submit_margin,
+            max_lead,
             stable_frames: 0,
-        }
+        };
+        this.recompute_offset();
+        this
     }
 
+    fn recompute_offset(&mut self) {
+        let wanted = self.compose_estimate.saturating_add(self.submit_margin);
+        self.offset = wanted.clamp(SF_OFFSET_MIN, self.max_lead);
+    }
+
+    /// Effective deadline lead (`compose_estimate + submit_margin`, clamped to the refresh).
     pub fn offset(&self) -> Duration {
         self.offset
     }
 
     pub fn max_offset(&self) -> Duration {
-        self.max_offset
+        self.max_lead
+    }
+
+    pub fn compose_estimate(&self) -> Duration {
+        self.compose_estimate
+    }
+
+    pub fn submit_margin(&self) -> Duration {
+        self.submit_margin
     }
 
     /// Composition start deadline for a frame that should scan out at `next_vblank`.
@@ -82,7 +109,7 @@ impl AdaptiveSfOffset {
     /// Decide whether a redraw requested at `now` should wait until the late-lock deadline.
     pub fn plan_redraw(&self, next_vblank: Duration, now: Duration) -> DeadlinePlan {
         let deadline = self.deadline(next_vblank);
-        if deadline > now {
+        if deadline > now.saturating_add(MIN_TIMER_DELAY) {
             DeadlinePlan::At(deadline)
         } else {
             DeadlinePlan::Immediate
@@ -91,30 +118,45 @@ impl AdaptiveSfOffset {
 
     /// Feed the measured wall time of one actual composition pass.
     pub fn record_composition(&mut self, compose_time: Duration) {
-        let required = compose_time.saturating_add(COMPOSE_SAFETY_MARGIN);
-        if required > self.offset {
-            self.offset = required.clamp(SF_OFFSET_MIN, self.max_offset);
+        if compose_time > self.compose_estimate {
+            self.compose_estimate = compose_time;
             self.stable_frames = 0;
-        } else if required.saturating_add(OFFSET_RELAX_MARGIN) <= self.offset {
+        } else if compose_time.saturating_add(OFFSET_RELAX_MARGIN) <= self.compose_estimate {
             self.stable_frames = self.stable_frames.saturating_add(1);
             if self.stable_frames >= OFFSET_RELAX_AFTER {
-                self.offset = self
-                    .offset
-                    .saturating_sub(SF_OFFSET_STEP)
-                    .clamp(SF_OFFSET_MIN, self.max_offset);
+                self.compose_estimate = self.compose_estimate.saturating_sub(SF_OFFSET_STEP);
                 self.stable_frames = 0;
             }
         } else {
             self.stable_frames = 0;
         }
+        self.recompute_offset();
     }
 
-    /// A DRM sequence gap happened: buy a little extra headroom for the compositor.
+    /// Feed both the composition time and the actual remaining time to the target VBlank.
+    ///
+    /// If the deadline lead was already sized for this composition but the frame still reached
+    /// the driver with less than `submit_margin` to spare (late timer wakeup, long
+    /// `queue_frame`, etc.), absorb the deficit into the composition estimate so the next
+    /// deadline starts earlier. When `compose_time` itself just raised the estimate, the new
+    /// lead already includes the full submit margin and no extra deficit is added.
+    pub fn record_submission(&mut self, compose_time: Duration, submit_slack: Duration) {
+        let estimate_was_high_enough = compose_time <= self.compose_estimate;
+        self.record_composition(compose_time);
+        if estimate_was_high_enough && submit_slack < self.submit_margin {
+            let deficit = self.submit_margin.saturating_sub(submit_slack);
+            self.compose_estimate = self.compose_estimate.saturating_add(deficit);
+            self.recompute_offset();
+        }
+    }
+
+    /// A DRM sequence gap happened: buy extra post-composition headroom for the KMS flip.
     pub fn note_vblank_missed(&mut self) {
-        self.offset = self
-            .offset
+        self.submit_margin = self
+            .submit_margin
             .saturating_add(SF_OFFSET_STEP)
-            .clamp(SF_OFFSET_MIN, self.max_offset);
+            .clamp(SF_OFFSET_MIN, SF_OFFSET_MAX);
+        self.recompute_offset();
         self.stable_frames = 0;
     }
 }
@@ -245,7 +287,9 @@ mod tests {
     fn offset_bounds_and_deadline_planning() {
         let mut offset = AdaptiveSfOffset::new(REFRESH_120);
         assert_eq!(offset.offset(), SF_OFFSET_INITIAL);
-        assert!(offset.offset() >= SF_OFFSET_MIN && offset.offset() <= SF_OFFSET_BASE_MAX);
+        assert_eq!(offset.submit_margin(), SF_OFFSET_INITIAL);
+        assert_eq!(offset.compose_estimate(), Duration::ZERO);
+        assert_eq!(offset.max_offset(), REFRESH_120);
 
         let next_vblank = 100 * MS;
         assert_eq!(offset.deadline(next_vblank), 97 * MS);
@@ -253,7 +297,12 @@ mod tests {
             offset.plan_redraw(next_vblank, 94 * MS),
             DeadlinePlan::At(97 * MS)
         );
-        // Already at/past the deadline: compose immediately instead of arming a negative timer.
+        // Already at/past the deadline, or within MIN_TIMER_DELAY of it: compose immediately
+        // instead of risking a late timer wakeup.
+        assert_eq!(
+            offset.plan_redraw(next_vblank, Duration::from_micros(96_600)),
+            DeadlinePlan::Immediate
+        );
         assert_eq!(
             offset.plan_redraw(next_vblank, 97 * MS),
             DeadlinePlan::Immediate
@@ -263,67 +312,118 @@ mod tests {
             DeadlinePlan::Immediate
         );
 
-        // The hard upper bound is one refresh interval, not the nominal 3.5 ms sfOffset ceiling.
+        // The hard upper bound is one refresh interval; a huge compose duration hits it and
+        // falls back to composing immediately at VBlank.
         offset.record_composition(Duration::from_millis(50));
         assert_eq!(offset.offset(), REFRESH_120);
-        assert_eq!(offset.max_offset(), REFRESH_120);
-        // At the full-interval lead the deadline lands on the VBlank itself and is already in the
-        // past when the VBlank callback runs: the output falls back to composing immediately.
         assert_eq!(offset.deadline(REFRESH_120), Duration::ZERO);
         assert_eq!(offset.plan_redraw(REFRESH_120, MS), DeadlinePlan::Immediate);
 
-        // Cheap frames still relax all the way down to the 2.5 ms minimum.
-        for _ in 0..400 {
+        // Cheap frames slowly decay the huge compose estimate; it stops just below one relax
+        // margin instead of underflowing. The submit margin stays in its nominal range.
+        for _ in 0..2000 {
             offset.record_composition(Duration::ZERO);
         }
-        assert_eq!(offset.offset(), SF_OFFSET_MIN);
+        assert_eq!(offset.compose_estimate(), OFFSET_RELAX_MARGIN / 2);
+        assert_eq!(offset.offset(), SF_OFFSET_INITIAL + OFFSET_RELAX_MARGIN / 2);
+        assert!(offset.submit_margin() >= SF_OFFSET_MIN);
+        assert!(offset.submit_margin() <= SF_OFFSET_MAX);
     }
 
     #[test]
-    fn composition_pressure_raises_above_base_range_and_relaxes_slowly() {
+    fn deadline_keeps_post_composition_submit_margin_before_vblank() {
         let mut offset = AdaptiveSfOffset::new(REFRESH_120);
 
-        // 1.2 ms compose + 0.5 ms margin = 1.7 ms, comfortably below the 3.0 ms offset.
+        // 2 ms compose with a 3.0 ms submit margin: lead = 5 ms; composing at the deadline
+        // finishes 3 ms before the target VBlank for the KMS page flip.
+        let compose = Duration::from_millis(2);
+        offset.record_composition(compose);
+        assert_eq!(offset.offset(), Duration::from_millis(5));
+        assert_eq!(offset.offset() - compose, offset.submit_margin());
+
+        // 3.4 ms compose pushes the effective lead past the nominal 3.5 ms offset and still
+        // keeps the full 3.0 ms queue-to-VBlank margin (regression test for B2).
+        let compose = Duration::from_micros(3_400);
+        offset.record_composition(compose);
+        assert_eq!(offset.offset(), Duration::from_micros(6_400));
+        assert!(offset.offset() > SF_OFFSET_MAX);
+        assert_eq!(offset.offset() - compose, offset.submit_margin());
+
+        // 5 ms compose: lead = 8.0 ms on 120 Hz; the remaining 0.33 ms timer delay is below
+        // MIN_TIMER_DELAY, so we compose immediately and still keep >3 ms before VBlank.
+        let compose = Duration::from_millis(5);
+        offset.record_composition(compose);
+        assert_eq!(offset.offset(), Duration::from_millis(8));
+        assert_eq!(offset.offset() - compose, offset.submit_margin());
+        assert_eq!(
+            offset.plan_redraw(REFRESH_120, Duration::ZERO),
+            DeadlinePlan::Immediate
+        );
+
+        // 4 ms compose: lead = 7.0 ms leaves a 1.33 ms timer delay, so we can sleep until then.
+        let mut four = AdaptiveSfOffset::new(REFRESH_120);
+        four.record_composition(Duration::from_millis(4));
+        assert_eq!(four.offset(), Duration::from_millis(7));
+        assert_eq!(
+            four.plan_redraw(REFRESH_120, Duration::ZERO),
+            DeadlinePlan::At(Duration::from_nanos(1_333_333))
+        );
+
+        // A frame just below the estimate does not trigger decay or change the lead.
+        let before = four.offset();
+        four.record_composition(Duration::from_micros(3_900));
+        assert_eq!(four.offset(), before);
+
+        // Eight cheaper frames decay the compose estimate by one 0.25 ms step.
+        let mut decay = AdaptiveSfOffset::new(REFRESH_120);
+        decay.record_composition(Duration::from_millis(4));
         for _ in 0..(OFFSET_RELAX_AFTER - 1) {
-            offset.record_composition(Duration::from_micros(1_200));
-            assert_eq!(offset.offset(), Duration::from_micros(3_000));
+            decay.record_composition(Duration::ZERO);
+            assert_eq!(decay.compose_estimate(), Duration::from_millis(4));
         }
-        offset.record_composition(Duration::from_micros(1_200));
-        assert_eq!(offset.offset(), SF_OFFSET_INITIAL - SF_OFFSET_STEP);
+        decay.record_composition(Duration::ZERO);
+        assert_eq!(decay.compose_estimate(), Duration::from_micros(3_750));
+        assert_eq!(
+            decay.offset(),
+            Duration::from_micros(3_750) + decay.submit_margin()
+        );
 
-        // Pressure raises immediately to cover measurement + safety margin.
-        offset.record_composition(Duration::from_micros(2_800));
-        assert_eq!(offset.offset(), Duration::from_micros(3_300));
+        // The first frame raises the compose estimate so the next lead already includes the
+        // full submit margin; no extra deficit is double-counted.
+        let mut slack = AdaptiveSfOffset::new(REFRESH_120);
+        slack.record_submission(Duration::from_millis(2), Duration::ZERO);
+        assert_eq!(slack.compose_estimate(), Duration::from_millis(2));
+        assert_eq!(slack.offset(), Duration::from_millis(5));
 
-        // Regression test for B2: a composition longer than the 3.5 ms sfOffset ceiling must
-        // expand the effective lead instead of clamping and missing every VBlank.
-        offset.record_composition(Duration::from_micros(3_400));
-        assert_eq!(offset.offset(), Duration::from_micros(3_900));
-        offset.record_composition(Duration::from_micros(5_000));
-        assert_eq!(offset.offset(), Duration::from_micros(5_500));
-        assert!(offset.offset() > SF_OFFSET_BASE_MAX);
-        assert!(offset.offset() <= REFRESH_120);
+        // If the lead was already sized for this compose time but the frame still queued with
+        // only 2.5 ms slack, absorb the 0.5 ms deficit for the next deadline.
+        slack.record_submission(Duration::from_millis(2), Duration::from_micros(2_500));
+        assert_eq!(slack.compose_estimate(), Duration::from_micros(2_500));
+        assert_eq!(slack.offset(), Duration::from_micros(5_500));
 
-        // A frame right at the neutral band does not advance relaxation or lower the lead.
-        let before = offset.offset();
-        offset.record_composition(Duration::from_micros(4_500));
-        assert_eq!(offset.offset(), before);
+        // Enough slack leaves the estimate unchanged.
+        slack.record_submission(Duration::from_millis(2), Duration::from_millis(3));
+        assert_eq!(slack.compose_estimate(), Duration::from_micros(2_500));
+        assert_eq!(slack.offset(), Duration::from_micros(5_500));
+    }
 
-        // A missed VBlank bumps the offset one step, then clamps at one refresh interval.
+    #[test]
+    fn missed_vblank_raises_submit_margin_within_sfoffset_range() {
+        let mut offset = AdaptiveSfOffset::new(REFRESH_120);
         offset.note_vblank_missed();
-        assert_eq!(offset.offset(), Duration::from_micros(5_750));
-        for _ in 0..20 {
+        assert_eq!(offset.submit_margin(), Duration::from_micros(3_250));
+        assert_eq!(offset.offset(), Duration::from_micros(3_250));
+
+        for _ in 0..10 {
             offset.note_vblank_missed();
         }
-        assert_eq!(offset.offset(), REFRESH_120);
+        assert_eq!(offset.submit_margin(), SF_OFFSET_MAX);
+        assert_eq!(offset.offset(), SF_OFFSET_MAX);
 
-        let mut low = AdaptiveSfOffset::new(REFRESH_120);
-        low.note_vblank_missed();
-        assert_eq!(low.offset(), SF_OFFSET_INITIAL + SF_OFFSET_STEP);
-        for _ in 0..30 {
-            low.note_vblank_missed();
-        }
-        assert_eq!(low.offset(), REFRESH_120);
+        // With heavy composition the margin still only occupies its 2.5–3.5 ms range.
+        offset.record_composition(Duration::from_millis(4));
+        assert_eq!(offset.submit_margin(), SF_OFFSET_MAX);
+        assert_eq!(offset.offset(), Duration::from_millis(4) + SF_OFFSET_MAX);
     }
 
     #[test]
