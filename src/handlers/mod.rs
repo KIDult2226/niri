@@ -439,11 +439,28 @@ impl InputMethodHandler for State {
 }
 
 impl TextInputActivation for State {
-    fn activated(&mut self, _content_type: Option<(ContentHint, ContentPurpose)>) {
+    fn activated(
+        &mut self,
+        _content_type: Option<(ContentHint, ContentPurpose)>,
+        empty_cursor_rect: bool,
+    ) {
         // Only a real text-input-v3 enable commit reaches this callback while the client has
         // keyboard focus. Never report activation while a lock is requested or active.
-        self.niri
-            .set_text_input_active(!self.niri.is_locking_or_locked());
+        if self.niri.is_locking_or_locked() {
+            self.niri.set_text_input_active(false);
+            return;
+        }
+        if empty_cursor_rect {
+            // A window-level IM context (e.g. GTK apps such as MyGO-Clash) can enable text
+            // input on focus with a zero-area cursor rectangle before any real text field
+            // exists. Hold the activation event until a non-empty caret rectangle arrives.
+            if !self.niri.text_input_active {
+                self.niri.text_input_pending_cursor = true;
+            }
+            return;
+        }
+        self.niri.text_input_pending_cursor = false;
+        self.niri.set_text_input_active(true);
     }
 
     fn deactivated(&mut self) {

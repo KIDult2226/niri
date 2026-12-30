@@ -767,6 +767,10 @@ pub struct Niri {
     /// Published as a one-shot [`niri_ipc::Event::TextInputActiveChanged`] on transitions.
     pub text_input_active: bool,
 
+    /// The focused text-input enabled with an explicitly empty cursor rectangle and is
+    /// waiting for a real caret before `text_input_active` is published.
+    pub text_input_pending_cursor: bool,
+
     /// Retap tracking for the focused text-input editor.
     ///
     /// Published as a one-shot [`niri_ipc::Event::TextInputRetapped`] on a real short tap/click.
@@ -1349,7 +1353,7 @@ impl State {
     }
 
     fn refresh_text_input_active(&mut self) {
-        if !self.niri.text_input_active {
+        if !self.niri.text_input_active && !self.niri.text_input_pending_cursor {
             return;
         }
 
@@ -3936,6 +3940,16 @@ impl Niri {
         surface: &WlSurface,
         rect: Option<Rectangle<i32, Logical>>,
     ) {
+        // Some clients enable text input with an empty cursor rectangle on window focus
+        // before any real text field exists. Publish edit focus only once they report a
+        // real caret rectangle.
+        if rect.is_some()
+            && self.text_input_pending_cursor
+            && !self.is_locking_or_locked()
+            && !self.layout.is_overview_open()
+        {
+            self.set_text_input_active(true);
+        }
         // A new session without a caret emits cursor_rectangle_changed(None) right after
         // activation. Keep the activating tap as fallback until this first cursor update
         // decides whether real caret geometry exists.
@@ -5090,6 +5104,7 @@ impl Niri {
 
             ipc_server,
             text_input_active: false,
+            text_input_pending_cursor: false,
             text_input_retap: TextInputRetap::default(),
             text_input_geometry: None,
             text_input_tap: None,
@@ -9781,6 +9796,7 @@ impl Niri {
     /// Publishes a text-input edit-focus transition once per change.
     pub fn set_text_input_active(&mut self, active: bool) {
         if !active {
+            self.text_input_pending_cursor = false;
             self.clear_text_input_stream_state();
         }
         if self.text_input_active == active {
@@ -9789,6 +9805,7 @@ impl Niri {
 
         self.text_input_active = active;
         if active {
+            self.text_input_pending_cursor = false;
             self.prepare_activation_tap();
         }
 

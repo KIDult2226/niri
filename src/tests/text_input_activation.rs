@@ -203,3 +203,77 @@ fn lock_retracts_and_blocks_reactivation() {
         "activation leaked while locking"
     );
 }
+
+#[test]
+fn empty_cursor_on_enable_waits_for_real_caret() {
+    let mut f = setup();
+    let client = f.add_client();
+    let (_id, _surface) = map_window(&mut f, client);
+    let rx = subscribe(&mut f);
+
+    let _input_method = f.client(client).create_input_method();
+    f.double_roundtrip(client);
+
+    let text_input = f.client(client).create_text_input();
+    text_input.enable();
+    text_input.set_cursor_rectangle(20, 20, 0, 0);
+    text_input.commit();
+    f.double_roundtrip(client);
+    assert!(
+        active_events(&rx).is_empty(),
+        "window-level empty cursor must not activate edit focus"
+    );
+
+    // Focusing a real text field publishes a non-empty caret rectangle.
+    text_input.set_cursor_rectangle(30, 40, 0, 18);
+    text_input.commit();
+    f.double_roundtrip(client);
+    assert_eq!(active_events(&rx), [true]);
+
+    text_input.disable();
+    text_input.commit();
+    f.double_roundtrip(client);
+    assert_eq!(active_events(&rx), [false]);
+}
+
+#[test]
+fn valid_cursor_on_enable_activates_immediately() {
+    let mut f = setup();
+    let client = f.add_client();
+    let (_id, _surface) = map_window(&mut f, client);
+    let rx = subscribe(&mut f);
+
+    let _input_method = f.client(client).create_input_method();
+    f.double_roundtrip(client);
+
+    let text_input = f.client(client).create_text_input();
+    text_input.enable();
+    text_input.set_cursor_rectangle(30, 40, 0, 18);
+    text_input.commit();
+    f.double_roundtrip(client);
+    assert_eq!(active_events(&rx), [true]);
+}
+
+#[test]
+fn empty_cursor_enable_dropped_on_focus_loss_stays_silent() {
+    let mut f = setup();
+    let client = f.add_client();
+    let (_id, _surface) = map_window(&mut f, client);
+    let rx = subscribe(&mut f);
+
+    let _input_method = f.client(client).create_input_method();
+    f.double_roundtrip(client);
+
+    let text_input = f.client(client).create_text_input();
+    text_input.enable();
+    text_input.set_cursor_rectangle(20, 20, 0, 0);
+    text_input.commit();
+    f.double_roundtrip(client);
+    assert!(active_events(&rx).is_empty());
+
+    let (_second, _) = map_window(&mut f, client);
+    assert!(
+        active_events(&rx).is_empty(),
+        "pending empty-cursor enable must not emit activation or stale retraction"
+    );
+}
