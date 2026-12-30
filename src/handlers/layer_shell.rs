@@ -117,15 +117,22 @@ impl State {
         // client may have sent.
         map.arrange();
 
-        let layer = map
+        let layer_surface = map
             .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-            .unwrap();
+            .unwrap()
+            .clone();
+        let layer = &layer_surface;
 
         if is_mapped(surface) {
             let was_unmapped = self.niri.unmapped_layer_surfaces.remove(surface);
 
             // Resolve rules for newly mapped layer surfaces.
             if was_unmapped {
+                // Raise newly mapped surfaces to the top of their layer. Surfaces
+                // pre-created while hidden (such as the virtual keyboard) would
+                // otherwise stay beneath layer surfaces created after them.
+                map.raise_layer(layer);
+
                 let config = self.niri.config.borrow();
 
                 let rules = &config.layer_rules;
