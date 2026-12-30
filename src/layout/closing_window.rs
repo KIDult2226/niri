@@ -56,6 +56,10 @@ pub struct ClosingWindow {
     /// The closing animation.
     anim_state: AnimationState,
 
+    /// Progress inherited from a live touch-close gesture (0..1) so the closing
+    /// animation continues seamlessly without flashing back to 100%.
+    initial_progress: f64,
+
     /// Launch point captured when the window opened, in output-local logical coordinates.
     open_origin: Option<Point<f64, Logical>>,
 
@@ -107,6 +111,31 @@ impl ClosingWindow {
         anim: Animation,
         open_origin: Option<Point<f64, Logical>>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_progress(
+            renderer,
+            snapshot,
+            scale,
+            geo_size,
+            pos,
+            blocker,
+            anim,
+            open_origin,
+            0.,
+        )
+    }
+
+    pub fn new_with_progress<E: RenderElement<GlesRenderer>>(
+        renderer: &mut GlesRenderer,
+        snapshot: RenderSnapshot<E, E>,
+        scale: Scale<f64>,
+        geo_size: Size<f64, Logical>,
+        pos: Point<f64, Logical>,
+        blocker: TransactionBlocker,
+        anim: Animation,
+        open_origin: Option<Point<f64, Logical>>,
+        initial_progress: f64,
+    ) -> anyhow::Result<Self> {
+        let initial_progress = initial_progress.clamp(0., 0.99);
         let _span = tracy_client::span!("ClosingWindow::new");
 
         let mut render_to_texture = |elements: Vec<E>| -> anyhow::Result<_> {
@@ -158,6 +187,7 @@ impl ClosingWindow {
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
             anim_state: AnimationState::new(blocker, anim),
+            initial_progress,
             random_seed: fastrand::f32(),
             open_origin,
             icon_size: 48.0,
@@ -174,7 +204,7 @@ impl ClosingWindow {
         match &mut self.anim_state {
             AnimationState::Waiting { blocker, anim } => {
                 if blocker.state() != BlockerState::Pending {
-                    let anim = anim.restarted(0., 1., 0.);
+                    let anim = anim.restarted(self.initial_progress, 1., 0.);
                     self.anim_state = AnimationState::Animating(anim);
                 }
             }
@@ -209,20 +239,32 @@ impl ClosingWindow {
 
         let anim = match &self.anim_state {
             AnimationState::Waiting { .. } => {
+                let p = self.initial_progress.clamp(0., 1.);
+                let (alpha, scale_factor, offset_y) = if p > 0. {
+                    ((1. - 0.85 * p).max(0.08) as f32, 1. - 0.28 * p, 48. * p)
+                } else {
+                    (1., 1., 0.)
+                };
                 let elem = TextureRenderElement::from_texture_buffer(
                     buffer.clone(),
                     Point::from((0., 0.)),
-                    1.,
+                    alpha,
                     None,
                     None,
                     Kind::Unspecified,
                 );
 
                 let elem = PrimaryGpuTextureRenderElement(elem);
-                let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
+                let center = self.geo_size.to_point().downscale(2.);
+                let elem = RescaleRenderElement::from_element(
+                    elem,
+                    (center - offset).to_physical_precise_round(scale),
+                    scale_factor,
+                );
 
                 let mut location = self.pos + offset;
                 location.x -= view_rect.loc.x;
+                location.y += offset_y;
                 let elem = RelocateRenderElement::from_element(
                     elem,
                     location.to_physical_precise_round(scale),

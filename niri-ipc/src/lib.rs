@@ -2406,6 +2406,21 @@ pub enum Event {
         /// `begin` on the first event, `update` for the rest, `end` on the final one.
         phase: EdgeGesturePhase,
     },
+    /// Hint emitted when an edge gesture requires a follow-up action (for example,
+    /// the first bottom-edge upward swipe while a fullscreen window is focused).
+    EdgeGestureHint {
+        /// Output connector name.
+        output: String,
+        /// Edge the gesture started on.
+        zone: DockEdge,
+        /// Machine-readable hint identifier (e.g. `"fullscreen-overview-confirm"`).
+        hint: String,
+    },
+    /// The user long-pressed the collapsed dock pill on the bottom edge to reveal the dock.
+    DockRevealRequested {
+        /// Output connector name.
+        output: String,
+    },
     /// The window is being moved interactively, in output-local logical coordinates.
     ///
     /// Shells use this to highlight the drop zone under the pointer without reading the input

@@ -5465,13 +5465,44 @@ fn touch_gesture_preview_tracks_progress_and_clears() {
             layout.touch_gesture_preview_state(&id),
             Some((kind, progress))
         );
+        let (alpha, scale, offset_y) = layout.touch_gesture_preview_visual(&id).unwrap();
+        match kind {
+            TouchGesturePreviewKind::Close => {
+                assert!(alpha < 1.0 && alpha >= 0.08);
+                assert!(scale < 1.0 && scale > 0.7);
+                assert!(offset_y > 0.0);
+                assert_eq!(layout.touch_gesture_close_progress(&id), Some(progress));
+            }
+            TouchGesturePreviewKind::ExitFullscreen => {
+                assert!(alpha < 1.0 && alpha >= 0.65);
+                assert!(scale < 1.0 && scale > 0.8);
+                assert!(offset_y > 0.0);
+                assert_eq!(layout.touch_gesture_close_progress(&id), Some(0.0));
+            }
+            TouchGesturePreviewKind::EnterFullscreen => {
+                assert_eq!(alpha, 1.0);
+                assert!(scale > 1.0);
+                assert!(offset_y < 0.0);
+                assert_eq!(layout.touch_gesture_close_progress(&id), Some(0.0));
+            }
+        }
     }
+
+    // Holding a committed close preview keeps progress intact for handoff to ClosingWindow.
+    assert!(layout.set_touch_gesture_preview(&id, TouchGesturePreviewKind::Close, 0.55));
+    layout.hold_touch_gesture_close_commit(&id);
+    assert_eq!(
+        layout.touch_gesture_preview_state(&id),
+        Some((TouchGesturePreviewKind::Close, 0.55))
+    );
+    assert_eq!(layout.touch_gesture_close_progress(&id), Some(0.55));
 
     // Reversing at the edge of a drag does not remove the preview; releasing
     // without committing animates it back and ends with no preview.
     layout.cancel_touch_gesture_preview(&id);
     layout.clear_touch_gesture_preview(&id);
     assert_eq!(layout.touch_gesture_preview_state(&id), None);
+    assert_eq!(layout.touch_gesture_preview_visual(&id), Some((1.0, 1.0, 0.0)));
     assert!(!layout.set_touch_gesture_preview(&999usize, TouchGesturePreviewKind::Close, 0.5));
 }
 

@@ -203,6 +203,11 @@ impl TouchSwipeGestureTracker {
         self.slots.iter().map(|(slot, pos)| (*slot, *pos))
     }
 
+    /// Returns the centroid of the currently tracked slots.
+    pub fn centroid(&self) -> Point<f64, Logical> {
+        self.centroid_of_tracked()
+    }
+
     /// Returns the locked direction of the current gesture.
     ///
     /// Only meaningful when `is_active()` returns `true`.
@@ -642,7 +647,7 @@ impl TouchSwipeGestureTracker {
                     .zip(self.slots.get(slot))
                     .is_some_and(|(start, now)| (now.x - start.x).hypot(now.y - start.y) > 4.)
             });
-        if self.tracked_slots.len() >= 4
+        if self.tracked_slots.len() >= 3
             && all_fingers_moved
             && start_spread > 1.
             && spread_delta.abs() >= PINCH_THRESHOLD_PX
@@ -1317,6 +1322,91 @@ mod tests {
                         matches!(ev, GestureEvent::Update { .. }),
                         "unexpected {ev:?}"
                     );
+                }
+            }
+        }
+        assert!(saw_begin);
+    }
+
+    #[test]
+    fn three_finger_pinch_inward_and_spread_outward() {
+        // Inward 3-finger pinch.
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(200.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(150.0, 200.0), ts(0));
+        tracker.touch_motion(slot(0), pt(120.0, 120.0), ts(20));
+        tracker.touch_motion(slot(1), pt(180.0, 120.0), ts(20));
+        let begin = tracker.touch_motion(slot(2), pt(150.0, 170.0), ts(20));
+        match begin {
+            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
+                assert_eq!(fingers, 3);
+                assert!(scale < 1.0);
+            }
+            other => panic!("expected 3-finger PinchBegin inward, got {other:?}"),
+        }
+
+        // Outward 3-finger spread (incremental slot-by-slot frames).
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(130.0, 130.0), ts(0));
+        tracker.touch_down(slot(1), pt(170.0, 130.0), ts(0));
+        tracker.touch_down(slot(2), pt(150.0, 170.0), ts(0));
+        assert_eq!(tracker.touch_motion(slot(0), pt(120.0, 120.0), ts(10)), None);
+        assert_eq!(tracker.touch_motion(slot(1), pt(180.0, 120.0), ts(10)), None);
+        let begin = tracker.touch_motion(slot(2), pt(150.0, 184.0), ts(10));
+        match begin {
+            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
+                assert_eq!(fingers, 3);
+                assert!(scale > 1.0);
+            }
+            other => panic!("expected 3-finger PinchBegin outward, got {other:?}"),
+        }
+
+        // Outward 3-finger spread (large single jump delivered as one frame).
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(130.0, 130.0), ts(0));
+        tracker.touch_down(slot(1), pt(170.0, 130.0), ts(0));
+        tracker.touch_down(slot(2), pt(150.0, 170.0), ts(0));
+        let begin = tracker.touch_motions(&[
+            (slot(0), pt(105.0, 105.0), ts(20)),
+            (slot(1), pt(195.0, 105.0), ts(20)),
+            (slot(2), pt(150.0, 205.0), ts(20)),
+        ]);
+        match begin {
+            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
+                assert_eq!(fingers, 3);
+                assert!(scale > 1.0);
+            }
+            other => panic!("expected batched 3-finger PinchBegin outward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn three_finger_translation_is_not_a_pinch() {
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(100.0, 100.0), ts(0));
+        tracker.touch_down(slot(1), pt(160.0, 100.0), ts(0));
+        tracker.touch_down(slot(2), pt(130.0, 160.0), ts(0));
+        let moves = [
+            (slot(0), pt(130.0, 100.0)),
+            (slot(1), pt(190.0, 100.0)),
+            (slot(2), pt(160.0, 160.0)),
+        ];
+        let mut saw_begin = false;
+        for (s, pos) in moves {
+            if let Some(ev) = tracker.touch_motion(s, pos, ts(20)) {
+                if !saw_begin {
+                    assert!(matches!(
+                        ev,
+                        GestureEvent::Begin {
+                            direction: SwipeDirection::Horizontal,
+                            fingers: 3,
+                            ..
+                        }
+                    ));
+                    saw_begin = true;
+                } else {
+                    assert!(matches!(ev, GestureEvent::Update { .. }));
                 }
             }
         }

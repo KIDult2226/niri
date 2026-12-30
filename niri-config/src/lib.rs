@@ -1406,6 +1406,27 @@ mod tests {
     }
 
     #[test]
+    fn gestures_fullscreen_passthrough_exempt_apps() {
+        let parsed = Config::parse_mem("").unwrap();
+        assert!(parsed.gestures.fullscreen_passthrough_exempt_apps.is_empty());
+
+        let parsed = do_parse(
+            r#"
+            gestures {
+                fullscreen-passthrough-exempt-app "mpv"
+                fullscreen-passthrough-exempt-app "MPV"
+                fullscreen-passthrough-exempt-app "org.kde.krita"
+                fullscreen-passthrough-exempt-app "  "
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.fullscreen_passthrough_exempt_apps,
+            vec!["mpv".to_string(), "org.kde.krita".to_string()],
+        );
+    }
+
+    #[test]
     fn layout_touch_resize_handles() {
         // Off by default, so existing configs keep their behavior.
         let parsed = Config::parse_mem("").unwrap();
@@ -2683,6 +2704,7 @@ mod tests {
                 touchscreen_edge_zone_width: None,
                 show_touch_points: Gestures,
                 debug_log: true,
+                fullscreen_passthrough_exempt_apps: [],
             },
             overview: Overview {
                 zoom: 0.5,

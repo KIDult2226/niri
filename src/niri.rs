@@ -710,6 +710,13 @@ pub struct Niri {
     pub pending_touch_action: Option<niri_config::Action>,
     /// Pending single four-finger tap (maximize), cancelled by a double tap.
     pub pending_four_finger_tap: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Confirmation window `(output, armed_at)` for the fullscreen double bottom-edge
+    /// upward swipe to enter Overview.
+    pub fullscreen_overview_armed: Option<(Output, Instant)>,
+    /// Pending stationary long-press timer on the collapsed dock pill.
+    pub pending_dock_pill_long_press: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// True after a pill long-press fired, so the rest of that contact is swallowed.
+    pub dock_pill_long_press_triggered: bool,
     /// A multi-finger touchscreen gesture owns the touch stream: client
     /// delivery is suspended (already-delivered touches were cancelled) until
     /// the last finger lifts, so apps don't pinch-zoom or drag-select from the
@@ -5057,6 +5064,9 @@ impl Niri {
             touch_edge_zone_output: None,
             pending_touch_action: None,
             pending_four_finger_tap: None,
+            fullscreen_overview_armed: None,
+            pending_dock_pill_long_press: None,
+            dock_pill_long_press_triggered: false,
             touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
             vertical_wheel_tracker: ScrollTracker::new(120),

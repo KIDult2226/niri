@@ -1512,6 +1512,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let open_origin = tile.open_origin();
         let open_icon_size = tile.open_icon_size();
+        let close_progress = tile.touch_gesture_close_progress();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
@@ -1567,9 +1568,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             blocker,
             open_origin,
             open_icon_size,
+            close_progress,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -1579,10 +1582,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
         open_icon_size: f64,
+        initial_progress: f64,
     ) {
+        let initial_progress = initial_progress.clamp(0., 0.99);
         let anim = Animation::new(
             self.clock.clone(),
-            0.,
+            initial_progress,
             1.,
             0.,
             self.options.animations.window_close.anim,
@@ -1595,7 +1600,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         };
 
         let scale = Scale::from(self.scale);
-        let res = ClosingWindow::new(
+        let res = ClosingWindow::new_with_progress(
             renderer,
             snapshot,
             scale,
@@ -1604,6 +1609,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             blocker,
             anim,
             open_origin,
+            initial_progress,
         );
         match res {
             Ok(mut closing) => {

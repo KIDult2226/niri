@@ -4219,6 +4219,36 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Hold a committed close preview in place while waiting for the client to unmap,
+    /// so there is no snap-back flash before the closing animation takes over.
+    pub fn hold_touch_gesture_close_commit(&mut self, window: &W::Id) {
+        if let Some(tile) = self
+            .workspaces_mut()
+            .flat_map(|ws| ws.tiles_mut())
+            .find(|tile| tile.window().id() == window)
+        {
+            tile.hold_touch_gesture_close_commit();
+        }
+    }
+
+    /// Read back the visual multiplier `(alpha, scale, offset_y)` for tests.
+    #[cfg(test)]
+    pub fn touch_gesture_preview_visual(&self, window: &W::Id) -> Option<(f64, f64, f64)> {
+        self.workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .find(|tile| tile.window().id() == window)
+            .map(|tile| tile.touch_gesture_visual())
+    }
+
+    /// Read back the inherited close progress for tests.
+    #[cfg(test)]
+    pub fn touch_gesture_close_progress(&self, window: &W::Id) -> Option<f64> {
+        self.workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .find(|tile| tile.window().id() == window)
+            .map(|tile| tile.touch_gesture_close_progress())
+    }
+
     /// Animate a cancelled gesture preview back to rest.
     pub fn cancel_touch_gesture_preview(&mut self, window: &W::Id) {
         if let Some(tile) = self
@@ -5883,6 +5913,7 @@ impl<W: LayoutElement> Layout<W> {
                 let tile_size = move_.tile.tile_size();
                 let open_origin = move_.tile.open_origin();
                 let open_icon_size = move_.tile.open_icon_size();
+                let close_progress = move_.tile.touch_gesture_close_progress();
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5904,6 +5935,7 @@ impl<W: LayoutElement> Layout<W> {
                     blocker,
                     open_origin,
                     open_icon_size,
+                    close_progress,
                 );
                 return;
             }

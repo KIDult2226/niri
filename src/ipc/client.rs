@@ -514,6 +514,12 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                             "Edge gesture on {output} ({zone:?}): {phase:?} progress={progress:.3} velocity={velocity:.3}"
                         );
                     }
+                    Event::EdgeGestureHint { output, zone, hint } => {
+                        println!("Edge gesture hint on {output} ({zone:?}): {hint}");
+                    }
+                    Event::DockRevealRequested { output } => {
+                        println!("Dock reveal requested on {output}");
+                    }
                     Event::WorkspacesChanged { workspaces } => {
                         println!("Workspaces changed: {workspaces:?}");
                     }

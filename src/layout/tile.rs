@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
 use niri_ipc::WindowLayout;
+use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::{Element, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
@@ -39,9 +40,13 @@ use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
 
-/// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
+    /// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
 /// card reached the window rect, reveal the window instead of keeping it invisible forever.
 const PLACEHOLDER_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Safety timeout for a committed touch-close preview: if the client ignores `close`
+/// and never unmaps, smoothly animate the tile back instead of leaving it shrunk forever.
+const TOUCH_CLOSE_COMMIT_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Focus border/ring color transition; respects the global animation slowdown and off switch.
 const FOCUS_ANIMATION_MS: u32 = 160;
@@ -124,10 +129,16 @@ pub struct Tile<W: LayoutElement> {
     touch_gesture_progress: f64,
     /// Opacity multiplier while previewing a touchscreen action.
     touch_gesture_alpha: f64,
+    /// Scale multiplier while previewing a touchscreen action.
+    touch_gesture_scale: f64,
     /// Visual offset while previewing a touchscreen action.
     touch_gesture_offset: Point<f64, Logical>,
     /// Animation returning a cancelled preview to rest.
     touch_gesture_anim: Option<Animation>,
+    /// Offscreen buffer used to scale/fade a tile smoothly during touch gesture previews.
+    touch_gesture_offscreen: OffscreenBuffer,
+    /// Deadline after committing a close gesture while waiting for the client to unmap.
+    touch_gesture_commit_deadline: Option<Instant>,
 
     /// Offset during the initial interactive move rubberband.
     pub(super) interactive_move_offset: Point<f64, Logical>,
@@ -188,6 +199,7 @@ niri_render_elements! {
         Shadow = ShadowRenderElement,
         ClippedSurface = ClippedSurfaceRenderElement<R>,
         Offscreen = OffscreenRenderElement,
+        RescaledOffscreen = RescaleRenderElement<OffscreenRenderElement>,
         ExtraDamage = ExtraDamage,
         BackgroundEffect = BackgroundEffectElement,
         SsdTitlebar = crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement,
@@ -295,8 +307,11 @@ impl<W: LayoutElement> Tile<W> {
             touch_gesture_preview: None,
             touch_gesture_progress: 0.,
             touch_gesture_alpha: 1.,
+            touch_gesture_scale: 1.,
             touch_gesture_offset: Point::from((0., 0.)),
             touch_gesture_anim: None,
+            touch_gesture_offscreen: OffscreenBuffer::default(),
+            touch_gesture_commit_deadline: None,
             interactive_move_offset: Point::from((0., 0.)),
             temporary_lift_y: 0.,
             unmap_snapshot: None,
@@ -594,9 +609,16 @@ impl<W: LayoutElement> Tile<W> {
                 self.touch_gesture_preview = None;
                 self.touch_gesture_progress = 0.;
                 self.touch_gesture_alpha = 1.;
+                self.touch_gesture_scale = 1.;
                 self.touch_gesture_offset = Point::from((0., 0.));
+                self.touch_gesture_commit_deadline = None;
             } else {
                 self.apply_touch_gesture_visual();
+            }
+        } else if let Some(deadline) = self.touch_gesture_commit_deadline {
+            if Instant::now() >= deadline {
+                self.touch_gesture_commit_deadline = None;
+                self.cancel_touch_gesture_preview();
             }
         }
 
@@ -1456,22 +1478,27 @@ impl<W: LayoutElement> Tile<W> {
         self.touch_gesture_preview = Some(kind);
         self.touch_gesture_progress = progress;
         self.touch_gesture_anim = None;
+        self.touch_gesture_commit_deadline = None;
         self.apply_touch_gesture_visual();
     }
 
     fn apply_touch_gesture_visual(&mut self) {
         let Some(kind) = self.touch_gesture_preview else {
             self.touch_gesture_alpha = 1.;
+            self.touch_gesture_scale = 1.;
             self.touch_gesture_offset = Point::from((0., 0.));
             return;
         };
         let p = self.touch_gesture_progress.clamp(0., 1.);
-        let (alpha, offset_y) = match kind {
-            TouchGesturePreviewKind::Close => (1. - 0.92 * p, 64. * p),
-            TouchGesturePreviewKind::ExitFullscreen => (1. - 0.55 * p, 72. * p),
-            TouchGesturePreviewKind::EnterFullscreen => (1. - 0.12 * p, -28. * p),
+        let (alpha, scale, offset_y) = match kind {
+            TouchGesturePreviewKind::Close => ((1. - 0.85 * p).max(0.08), 1. - 0.28 * p, 48. * p),
+            TouchGesturePreviewKind::ExitFullscreen => {
+                ((1. - 0.30 * p).max(0.65), 1. - 0.16 * p, 40. * p)
+            }
+            TouchGesturePreviewKind::EnterFullscreen => (1., 1. + 0.06 * p, -18. * p),
         };
-        self.touch_gesture_alpha = alpha.max(0.05);
+        self.touch_gesture_alpha = alpha;
+        self.touch_gesture_scale = scale;
         self.touch_gesture_offset = Point::from((0., offset_y));
     }
 
@@ -1479,7 +1506,19 @@ impl<W: LayoutElement> Tile<W> {
         self.touch_gesture_preview = None;
         self.touch_gesture_progress = 0.;
         self.touch_gesture_anim = None;
+        self.touch_gesture_commit_deadline = None;
         self.apply_touch_gesture_visual();
+    }
+
+    /// Hold the committed close preview progress briefly until the client unmaps so
+    /// there is no snap-back flash before `ClosingWindow` takes over. If the client
+    /// refuses to close before the timeout expires, the preview animates back cleanly.
+    pub(super) fn hold_touch_gesture_close_commit(&mut self) {
+        if self.touch_gesture_preview != Some(TouchGesturePreviewKind::Close) {
+            return;
+        }
+        self.touch_gesture_anim = None;
+        self.touch_gesture_commit_deadline = Some(Instant::now() + TOUCH_CLOSE_COMMIT_TIMEOUT);
     }
 
     /// Animate a cancelled preview back to rest.
@@ -1487,6 +1526,7 @@ impl<W: LayoutElement> Tile<W> {
         if self.touch_gesture_preview.is_none() {
             return;
         }
+        self.touch_gesture_commit_deadline = None;
         let config = self.options.animations.window_movement.0;
         let from = self.touch_gesture_progress;
         self.touch_gesture_anim = Some(Animation::new(self.clock.clone(), from, 0., 0., config));
@@ -1498,6 +1538,23 @@ impl<W: LayoutElement> Tile<W> {
 
     pub(super) fn touch_gesture_progress(&self) -> f64 {
         self.touch_gesture_progress
+    }
+
+    pub(super) fn touch_gesture_close_progress(&self) -> f64 {
+        if self.touch_gesture_preview == Some(TouchGesturePreviewKind::Close) {
+            self.touch_gesture_progress.clamp(0., 1.)
+        } else {
+            0.
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn touch_gesture_visual(&self) -> (f64, f64, f64) {
+        (
+            self.touch_gesture_alpha,
+            self.touch_gesture_scale,
+            self.touch_gesture_offset.y,
+        )
     }
 
     pub fn min_size_nonfullscreen(&self) -> Size<f64, Logical> {
@@ -2013,13 +2070,24 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         let scale = Scale::from(self.scale);
-        let location = location + self.touch_gesture_offset;
+        let apply_touch_preview = apply_open_anim
+            && self.touch_gesture_preview.is_some()
+            && self.touch_gesture_progress > 0.;
+        let location = if apply_touch_preview {
+            location + self.touch_gesture_offset
+        } else {
+            location
+        };
 
         let tile_alpha = self
             .alpha_animation
             .as_ref()
             .map_or(1., |alpha| alpha.anim.clamped_value()) as f32
-            * self.touch_gesture_alpha as f32;
+            * if apply_touch_preview {
+                self.touch_gesture_alpha as f32
+            } else {
+                1.
+            };
 
         let mut pushed = false;
         self.window().set_offscreen_data(None);
@@ -2077,6 +2145,42 @@ impl<W: LayoutElement> Tile<W> {
                     Err(err) => {
                         warn!("error rendering tile to offscreen for alpha animation: {err:?}");
                     }
+                }
+            }
+        }
+
+        if !pushed && apply_touch_preview {
+            let mut ctx = ctx.as_gles();
+            let mut elements = Vec::new();
+            self.render_inner(
+                ctx.r(),
+                Point::new(0., 0.),
+                xray_pos,
+                focus_ring,
+                &mut |elem| elements.push(elem),
+            );
+            match self
+                .touch_gesture_offscreen
+                .render(ctx.renderer, scale, &elements)
+            {
+                Ok((elem, _sync, data)) => {
+                    let offset = elem.offset();
+                    let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
+                    let tile_size = self.animated_tile_size();
+                    let origin = (location + Point::from((tile_size.w / 2., tile_size.h / 2.)))
+                        .to_physical_precise_round(scale);
+                    let elem = RescaleRenderElement::from_element(
+                        elem,
+                        origin,
+                        self.touch_gesture_scale,
+                    );
+
+                    self.window().set_offscreen_data(Some(data));
+                    push(TileRenderElement::RescaledOffscreen(elem));
+                    pushed = true;
+                }
+                Err(err) => {
+                    warn!("error rendering tile to offscreen for touch gesture preview: {err:?}");
                 }
             }
         }

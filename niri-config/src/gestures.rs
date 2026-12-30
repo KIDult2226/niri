@@ -26,6 +26,10 @@ pub struct Gestures {
     /// with a `gesture-debug:` prefix. Meant for debugging gesture issues
     /// remotely; off by default.
     pub debug_log: bool,
+    /// App IDs exempted from fullscreen multi-finger gesture passthrough so
+    /// niri continues handling 3/4/5-finger gestures while those apps are
+    /// fullscreen (case-insensitive, optional `.desktop` suffix stripped).
+    pub fullscreen_passthrough_exempt_apps: Vec<String>,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -48,6 +52,8 @@ pub struct GesturesPart {
     pub show_touch_points: Option<ShowTouchPoints>,
     #[knuffel(child)]
     pub debug_log: bool,
+    #[knuffel(children(name = "fullscreen-passthrough-exempt-app"), unwrap(argument))]
+    pub fullscreen_passthrough_exempt_apps: Vec<String>,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -69,6 +75,20 @@ impl MergeWith<GesturesPart> for Gestures {
         }
         if part.debug_log {
             self.debug_log = true;
+        }
+        if !part.fullscreen_passthrough_exempt_apps.is_empty() {
+            let mut apps = Vec::new();
+            for app in &part.fullscreen_passthrough_exempt_apps {
+                let normalized = app.trim().to_string();
+                if !normalized.is_empty()
+                    && !apps
+                        .iter()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+                {
+                    apps.push(normalized);
+                }
+            }
+            self.fullscreen_passthrough_exempt_apps = apps;
         }
     }
 }

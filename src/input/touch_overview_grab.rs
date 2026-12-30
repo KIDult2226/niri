@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::time::Duration;
 
-use smithay::backend::input::InputTime;
+use smithay::backend::input::{InputTime, TouchSlot};
 use smithay::desktop::Window;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::input::tablet::tool::{TabletToolGrab, TabletToolInnerHandle};
@@ -12,14 +13,20 @@ use smithay::input::touch::{
 use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
+use niri_config::Action;
 
 use crate::input::AnyStartData;
 use crate::layout::workspace::{Workspace, WorkspaceId};
+use crate::layout::TouchGesturePreviewKind;
 use crate::niri::State;
 use crate::window::Mapped;
 
 // When the touch is stationary for this much time, it becomes an interactive move.
 const INTERACTIVE_MOVE_THRESHOLD: Duration = Duration::from_millis(500);
+/// Upward travel (logical px) for a two-finger swipe up on an Overview window card.
+const TWO_FINGER_CLOSE_START_PX: f64 = 16.0;
+const TWO_FINGER_CLOSE_DISTANCE_PX: f64 = 140.0;
+const TWO_FINGER_CLOSE_COMMIT_PROGRESS: f64 = 0.35;
 
 pub struct TouchOverviewGrab {
     start_data: AnyStartData<State>,
@@ -31,6 +38,15 @@ pub struct TouchOverviewGrab {
     workspace_matched_narrow: bool,
     window: Option<Window>,
     gesture: GestureState,
+    /// When set, lifting or replacing this grab in `Recognizing` will never trigger
+    /// tap-to-activate / exit Overview (used when handing off to a multi-finger grab).
+    suppress_tap_on_ungrab: Cell<bool>,
+    /// Secondary slot state for Overview two-finger swipe-up card close.
+    second_slot: Option<TouchSlot>,
+    second_start: Point<f64, Logical>,
+    second_pos: Point<f64, Logical>,
+    extra_slots: usize,
+    two_finger_close: Option<(Window, u64, f64)>,
 
     // Accumulated and applied in frame().
     new_location: Point<f64, Logical>,
@@ -43,6 +59,7 @@ enum GestureState {
     ViewOffset,
     WorkspaceSwitch,
     InteractiveMove,
+    TwoFingerClose,
 }
 
 impl TouchOverviewGrab {
@@ -67,6 +84,12 @@ impl TouchOverviewGrab {
             workspace_matched_narrow,
             window,
             gesture: GestureState::Recognizing,
+            suppress_tap_on_ungrab: Cell::new(false),
+            second_slot: None,
+            second_start: Point::from((0., 0.)),
+            second_pos: Point::from((0., 0.)),
+            extra_slots: 0,
+            two_finger_close: None,
             new_location: location,
             event_timestamp: None,
         }
@@ -76,10 +99,101 @@ impl TouchOverviewGrab {
         self.window.as_ref()
     }
 
+    /// Prevent `on_ungrab` in `Recognizing` from activating a window or exiting Overview.
+    pub fn suppress_tap(&self) {
+        self.suppress_tap_on_ungrab.set(true);
+    }
+
+    fn two_finger_centroid_delta(&self) -> (Point<f64, Logical>, f64, f64) {
+        let start1 = self.start_data.location();
+        let start2 = self.second_start;
+        let start_c = Point::from(((start1.x + start2.x) / 2., (start1.y + start2.y) / 2.));
+        let cur_c: Point<f64, Logical> = Point::from((
+            (self.new_location.x + self.second_pos.x) / 2.,
+            (self.new_location.y + self.second_pos.y) / 2.,
+        ));
+        (start_c, cur_c.x - start_c.x, cur_c.y - start_c.y)
+    }
+
+    fn finish_two_finger_close(&mut self, state: &mut State, commit: bool) {
+        let Some((window, mapped_id, progress)) = self.two_finger_close.take() else {
+            return;
+        };
+        if commit && progress >= TWO_FINGER_CLOSE_COMMIT_PROGRESS {
+            state.niri.layout.hold_touch_gesture_close_commit(&window);
+            state.niri.pending_touch_action = Some(Action::CloseWindowById(mapped_id));
+        } else {
+            state.niri.layout.cancel_touch_gesture_preview(&window);
+        }
+        state.niri.queue_redraw_all();
+    }
+
     fn on_frame(&mut self, data: &mut State) -> bool {
         let Some(timestamp) = self.event_timestamp.take() else {
             return true;
         };
+
+        // Two-finger swipe up on a window card inside Overview closes that card
+        // without exiting Overview.
+        if matches!(self.gesture, GestureState::Recognizing)
+            && self.extra_slots == 1
+            && self.second_slot.is_some()
+        {
+            let (start_c, dx, dy) = self.two_finger_centroid_delta();
+            if -dy >= TWO_FINGER_CLOSE_START_PX && (-dy) > dx.abs() {
+                let target = self
+                    .window
+                    .as_ref()
+                    .and_then(|win| {
+                        data.niri
+                            .layout
+                            .workspaces()
+                            .flat_map(|(_, _, ws)| ws.tiles())
+                            .find(|tile| &tile.window().window == win)
+                            .map(|tile| (win.clone(), tile.window().id().get()))
+                    })
+                    .or_else(|| {
+                        data.niri
+                            .window_under(start_c)
+                            .map(|m| (m.window.clone(), m.id().get()))
+                    });
+                if let Some((window, mapped_id)) = target {
+                    let progress = (-dy / TWO_FINGER_CLOSE_DISTANCE_PX).clamp(0., 1.);
+                    self.gesture = GestureState::TwoFingerClose;
+                    self.suppress_tap_on_ungrab.set(true);
+                    self.two_finger_close = Some((window.clone(), mapped_id, progress));
+                    data.niri.layout.set_touch_gesture_preview(
+                        &window,
+                        TouchGesturePreviewKind::Close,
+                        progress,
+                    );
+                    data.niri.queue_redraw_all();
+                }
+            }
+            return true;
+        }
+
+        if matches!(self.gesture, GestureState::TwoFingerClose) {
+            let (_, _, dy) = self.two_finger_centroid_delta();
+            let progress = (-dy / TWO_FINGER_CLOSE_DISTANCE_PX).clamp(0., 1.);
+            if let Some((window, _, stored)) = self.two_finger_close.as_mut() {
+                *stored = progress;
+                let window = window.clone();
+                data.niri.layout.set_touch_gesture_preview(
+                    &window,
+                    TouchGesturePreviewKind::Close,
+                    progress,
+                );
+                data.niri.queue_redraw_all();
+            }
+            return true;
+        }
+
+        // Wait while 2+ fingers are down so multi-finger gestures are not hijacked
+        // by single-finger Overview pan/move.
+        if matches!(self.gesture, GestureState::Recognizing) && self.extra_slots > 0 {
+            return true;
+        }
 
         let layout = &mut data.niri.layout;
 
@@ -148,7 +262,7 @@ impl TouchOverviewGrab {
         self.last_location = self.new_location;
 
         let ongoing = match self.gesture {
-            GestureState::Recognizing => unreachable!(),
+            GestureState::Recognizing | GestureState::TwoFingerClose => unreachable!(),
             GestureState::ViewOffset => layout
                 .view_offset_gesture_update(-delta.x, timestamp, false)
                 .is_some(),
@@ -180,9 +294,16 @@ impl TouchOverviewGrab {
     }
 
     fn on_ungrab(&mut self, state: &mut State) {
+        if matches!(self.gesture, GestureState::TwoFingerClose) {
+            self.finish_two_finger_close(state, false);
+            return;
+        }
         let layout = &mut state.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
+                if self.suppress_tap_on_ungrab.get() {
+                    return;
+                }
                 // Tap to activate.
                 layout.focus_output(&self.output);
 
@@ -227,6 +348,7 @@ impl TouchOverviewGrab {
             GestureState::InteractiveMove => {
                 layout.interactive_move_end(self.window.as_ref().unwrap());
             }
+            GestureState::TwoFingerClose => unreachable!(),
         };
 
         if !self.start_data.is_touch() {
@@ -254,6 +376,21 @@ impl TouchGrab<State> for TouchOverviewGrab {
             return;
         }
 
+        self.extra_slots += 1;
+        if self.extra_slots == 1 && matches!(self.gesture, GestureState::Recognizing) {
+            self.second_slot = Some(event.slot);
+            self.second_start = event.location;
+            self.second_pos = event.location;
+        } else if self.extra_slots >= 2 {
+            // Three or more fingers belong to `TouchSwipeGestureTracker`
+            // (e.g. 3-finger spread or 4/5-finger close).
+            self.suppress_tap_on_ungrab.set(true);
+            if matches!(self.gesture, GestureState::TwoFingerClose) {
+                self.finish_two_finger_close(data, false);
+                self.gesture = GestureState::Recognizing;
+            }
+        }
+
         if matches!(self.gesture, GestureState::InteractiveMove) {
             if let Some(window) = &self.window.as_ref() {
                 data.niri.layout.toggle_window_floating(Some(window));
@@ -265,7 +402,25 @@ impl TouchGrab<State> for TouchOverviewGrab {
     fn up(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>, event: &UpEvent) {
         handle.up(data, event);
 
+        if matches!(self.gesture, GestureState::TwoFingerClose) {
+            if event.slot == self.start_data.unwrap_touch().slot
+                || self.second_slot == Some(event.slot)
+            {
+                self.finish_two_finger_close(data, true);
+                if event.slot != self.start_data.unwrap_touch().slot {
+                    self.second_slot = None;
+                    self.extra_slots = self.extra_slots.saturating_sub(1);
+                }
+                handle.unset_grab(self, data);
+                return;
+            }
+        }
+
         if event.slot != self.start_data.unwrap_touch().slot {
+            if self.second_slot == Some(event.slot) {
+                self.second_slot = None;
+            }
+            self.extra_slots = self.extra_slots.saturating_sub(1);
             return;
         }
 
@@ -280,6 +435,12 @@ impl TouchGrab<State> for TouchOverviewGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
+
+        if self.second_slot == Some(event.slot) {
+            self.second_pos = event.location;
+            self.event_timestamp = Some(Duration::from_micros(event.time.micros()));
+            return;
+        }
 
         if event.slot != self.start_data.unwrap_touch().slot {
             return;

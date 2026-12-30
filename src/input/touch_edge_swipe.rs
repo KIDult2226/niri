@@ -42,6 +42,24 @@ const CORNER_TRIGGER_PX: f64 = TRIGGER_PX / 2.0;
 /// one-shot toggle feel dead.
 const OVERVIEW_START_PX: f64 = 10.0;
 
+/// Horizontal travel (logical px) on the collapsed dock pill that triggers a single-step
+/// column switch (natural drag: left swipe pulls the right window in).
+const PILL_SWITCH_PX: f64 = 28.0;
+
+/// Horizontal padding (logical px) around the narrow dock pill visual for thumb hits.
+const PILL_HIT_PAD_PX: f64 = 24.0;
+
+/// Average upward travel (logical px) for a two-finger bottom-edge swipe to toggle
+/// the virtual keyboard.
+const TWO_FINGER_BOTTOM_UP_PX: f64 = 32.0;
+
+/// Maximum distance from the bottom edge (logical px) for the second finger of a
+/// two-finger bottom-edge virtual-keyboard swipe.
+const TWO_FINGER_BOTTOM_ZONE_PX: f64 = 64.0;
+
+/// Movement threshold (logical px) that cancels a stationary pill long-press.
+const PILL_HOLD_SLOP_PX: f64 = 12.0;
+
 /// The zone a single-finger swipe started in, relative to the output the touch landed on.
 /// Corners win when the start is within `EDGE_ZONE_PX` of two adjacent edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,10 +272,15 @@ pub enum EdgeSwipeEvent {
     OverviewBegin,
     /// The finger moved `delta_y` logical pixels (positive is upward) since the last event.
     OverviewUpdate { delta_y: f64 },
-    /// The left/right edge began a continuous column scroll gesture.
+    /// Left/right edge began a continuous column scroll gesture.
     EdgeScrollBegin { zone: SwipeZone },
     /// Finger movement since the last event during a left/right edge scroll.
     EdgeScrollUpdate { delta_x: f64 },
+    /// Single-step horizontal swipe on the collapsed dock pill.
+    /// `focus_right` is true for a leftward swipe (natural drag pulls the right window in).
+    PillSwitch { focus_right: bool },
+    /// Two fingers swiped up together from the bottom edge (toggle virtual keyboard).
+    TwoFingerBottomUp,
 }
 
 /// How a continuous edge gesture ended.
@@ -280,6 +303,10 @@ pub struct BottomHotZone {
 impl BottomHotZone {
     fn contains(&self, x: f64) -> bool {
         self.start <= x && x <= self.end
+    }
+
+    pub fn contains_padded(&self, x: f64, pad: f64) -> bool {
+        self.start - pad <= x && x <= self.end + pad
     }
 }
 
@@ -306,6 +333,12 @@ struct ExclusiveTracked {
     primary_active: bool,
     aborted: bool,
     last: Point<f64, Logical>,
+    in_pill_zone: bool,
+    output_geom: Rectangle<f64, Logical>,
+    two_finger_bottom: bool,
+    second_slot: Option<TouchSlot>,
+    second_start: Point<f64, Logical>,
+    second_last: Point<f64, Logical>,
 }
 
 #[derive(Debug)]
@@ -328,6 +361,15 @@ struct Tracked {
     edge_started: bool,
     /// Top edge start was left of the output center.
     top_left: bool,
+    /// Whether the touch landed in the collapsed dock pill zone (non-fullscreen).
+    in_pill_zone: bool,
+    /// Output geometry used to recognize a second bottom-edge finger.
+    output_geom: Rectangle<f64, Logical>,
+    /// True once two fingers started near the bottom edge (virtual keyboard gesture).
+    two_finger_bottom: bool,
+    second_slot: Option<TouchSlot>,
+    second_start: Point<f64, Logical>,
+    second_last: Point<f64, Logical>,
     /// Last fed position, for continuous gesture deltas.
     last: Point<f64, Logical>,
 }
@@ -410,9 +452,122 @@ impl EdgeSwipeTracker {
             edge_scroll,
             edge_started: false,
             top_left,
+            in_pill_zone: false,
+            output_geom,
+            two_finger_bottom: false,
+            second_slot: None,
+            second_start: Point::from((0., 0.)),
+            second_last: Point::from((0., 0.)),
             last: pos,
         });
         Some(zone)
+    }
+
+    /// Unified legacy-mode touch-down supporting:
+    /// - unbound corners falling through to adjacent active edges,
+    /// - bound top corners remaining active even outside fullscreen,
+    /// - collapsed dock pill hits (recorded as `in_pill_zone` instead of excluded), and
+    /// - two-finger bottom-edge swipe up (virtual keyboard).
+    /// Returns `(armed_zone, in_pill_zone)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn touch_down_unified(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        output_geom: Rectangle<f64, Logical>,
+        bottom_zones: &[BottomHotZone],
+        continuous_bottom: bool,
+        top_enabled: bool,
+        fullscreen: bool,
+        corners_bound: [bool; 4], // [top_left, top_right, bottom_left, bottom_right]
+    ) -> (Option<SwipeZone>, bool) {
+        if let Some(tracked) = self.tracked.as_mut() {
+            let dist_bottom = output_geom.loc.y + output_geom.size.h - pos.y;
+            if tracked.zone == SwipeZone::Bottom
+                && !tracked.overview
+                && !tracked.latched
+                && !tracked.two_finger_bottom
+                && slot != tracked.slot
+                && dist_bottom >= 0.0
+                && dist_bottom <= TWO_FINGER_BOTTOM_ZONE_PX
+            {
+                tracked.two_finger_bottom = true;
+                tracked.second_slot = Some(slot);
+                tracked.second_start = pos;
+                tracked.second_last = pos;
+                return (Some(SwipeZone::Bottom), false);
+            }
+            // A second finger elsewhere (or a third finger) cancels legacy tracking.
+            self.tracked = None;
+            return (None, false);
+        }
+
+        let effective = EffectiveEdgeZones {
+            top: top_enabled,
+            bottom: true,
+            left: true,
+            right: true,
+            top_left: corners_bound[0],
+            top_right: corners_bound[1],
+            bottom_left: corners_bound[2],
+            bottom_right: corners_bound[3],
+            bottom_continuous: continuous_bottom,
+        };
+        let Some(hit) = classify_exclusive(pos, output_geom, EDGE_ZONE_PX, effective) else {
+            return (None, false);
+        };
+        let zone = hit.zone;
+        let x = pos.x - output_geom.loc.x;
+        let in_pill_zone = !fullscreen
+            && zone == SwipeZone::Bottom
+            && bottom_zones
+                .iter()
+                .any(|z| z.contains_padded(x, PILL_HIT_PAD_PX));
+        let continuous = continuous_bottom && zone == SwipeZone::Bottom;
+        let edge_scroll = matches!(zone, SwipeZone::Left | SwipeZone::Right);
+        let top_left = x < output_geom.size.w / 2.;
+        self.tracked = Some(Tracked {
+            slot,
+            start: pos,
+            zone,
+            latched: false,
+            continuous,
+            overview: false,
+            edge_scroll,
+            edge_started: false,
+            top_left,
+            in_pill_zone,
+            output_geom,
+            two_finger_bottom: false,
+            second_slot: None,
+            second_start: Point::from((0., 0.)),
+            second_last: Point::from((0., 0.)),
+            last: pos,
+        });
+        (Some(zone), in_pill_zone)
+    }
+
+    /// True when the tracked touch moved past the stationary pill long-press slop.
+    pub fn moved_past_pill_hold_slop(&self, pos: Point<f64, Logical>) -> bool {
+        let start = if let Some(ex) = &self.exclusive {
+            ex.start
+        } else if let Some(t) = &self.tracked {
+            t.start
+        } else {
+            return true;
+        };
+        (pos.x - start.x).hypot(pos.y - start.y) >= PILL_HOLD_SLOP_PX
+    }
+
+    /// True when the legacy tracker is currently in a two-finger bottom-edge swipe.
+    pub fn is_two_finger_bottom(&self) -> bool {
+        self.tracked
+            .as_ref()
+            .is_some_and(|t| t.two_finger_bottom)
+            || self
+                .exclusive
+                .as_ref()
+                .is_some_and(|ex| ex.two_finger_bottom)
     }
 
     /// Feed finger motion; returns the next gesture event, if any.
@@ -422,7 +577,32 @@ impl EdgeSwipeTracker {
         pos: Point<f64, Logical>,
     ) -> Option<EdgeSwipeEvent> {
         let tracked = self.tracked.as_mut()?;
-        if tracked.slot != slot || tracked.latched {
+        if tracked.latched {
+            return None;
+        }
+
+        if tracked.two_finger_bottom {
+            if slot == tracked.slot {
+                tracked.last = pos;
+            } else if tracked.second_slot == Some(slot) {
+                tracked.second_last = pos;
+            } else {
+                return None;
+            }
+            let start_cx = (tracked.start.x + tracked.second_start.x) / 2.;
+            let start_cy = (tracked.start.y + tracked.second_start.y) / 2.;
+            let cur_cx = (tracked.last.x + tracked.second_last.x) / 2.;
+            let cur_cy = (tracked.last.y + tracked.second_last.y) / 2.;
+            let avg_dx = cur_cx - start_cx;
+            let avg_dy = cur_cy - start_cy;
+            if avg_dy <= -TWO_FINGER_BOTTOM_UP_PX && avg_dy.abs() > avg_dx.abs() {
+                tracked.latched = true;
+                return Some(EdgeSwipeEvent::TwoFingerBottomUp);
+            }
+            return None;
+        }
+
+        if tracked.slot != slot {
             return None;
         }
 
@@ -481,6 +661,16 @@ impl EdgeSwipeTracker {
 
         if tracked.continuous {
             if !tracked.overview {
+                if tracked.in_pill_zone
+                    && dx.abs() >= PILL_SWITCH_PX
+                    && dx.abs() > dy.abs()
+                {
+                    tracked.latched = true;
+                    return Some(EdgeSwipeEvent::PillSwitch {
+                        focus_right: dx < 0.0,
+                    });
+                }
+
                 if dy <= -OVERVIEW_START_PX && dy.abs() >= dx.abs() {
                     tracked.overview = true;
                     tracked.last = pos;
@@ -491,8 +681,8 @@ impl EdgeSwipeTracker {
                     return Some(EdgeSwipeEvent::OverviewBegin);
                 }
 
-                // Predominantly horizontal travel is a surface drag, not an edge swipe.
-                if dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
+                // Predominantly horizontal travel outside the pill is a surface drag, not an edge swipe.
+                if !tracked.in_pill_zone && dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
                     debug!("touch_edge_swipe: bottom swipe turned horizontal, releasing");
                     self.tracked = None;
                 }
@@ -519,6 +709,11 @@ impl EdgeSwipeTracker {
     /// Feed a finger lift; returns which continuous gesture must end.
     pub fn touch_up_event(&mut self, slot: TouchSlot) -> Option<EdgeSwipeEnd> {
         let tracked = self.tracked.take()?;
+        if tracked.two_finger_bottom
+            && (tracked.slot == slot || tracked.second_slot == Some(slot))
+        {
+            return None;
+        }
         if tracked.slot != slot {
             // Put back an unrelated slot's tracking.
             self.tracked = Some(tracked);
@@ -574,11 +769,33 @@ impl EdgeSwipeTracker {
         continuous: bool,
         action: Option<Action>,
     ) -> bool {
+        self.start_exclusive_unified(
+            slot,
+            pos,
+            zone,
+            continuous,
+            action,
+            false,
+            Rectangle::new(Point::from((0., 0.)), (0., 0.).into()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_exclusive_unified(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        zone: SwipeZone,
+        continuous: bool,
+        action: Option<Action>,
+        in_pill_zone: bool,
+        output_geom: Rectangle<f64, Logical>,
+    ) -> bool {
         if self.exclusive.is_some() || self.tracked.is_some() {
             return false;
         }
         debug!(
-            "touch_edge_swipe: exclusive hot zone {zone:?} from ({:.0},{:.0}) continuous={continuous}",
+            "touch_edge_swipe: exclusive hot zone {zone:?} from ({:.0},{:.0}) continuous={continuous} in_pill_zone={in_pill_zone}",
             pos.x, pos.y
         );
         self.exclusive = Some(ExclusiveTracked {
@@ -593,6 +810,12 @@ impl EdgeSwipeTracker {
             primary_active: true,
             aborted: false,
             last: pos,
+            in_pill_zone,
+            output_geom,
+            two_finger_bottom: false,
+            second_slot: None,
+            second_start: Point::from((0., 0.)),
+            second_last: Point::from((0., 0.)),
         });
         true
     }
@@ -600,24 +823,78 @@ impl EdgeSwipeTracker {
     /// Add a subsequent contact to an active exclusive session. Returns true when the
     /// event was consumed by exclusive ownership.
     pub fn exclusive_touch_down(&mut self, slot: TouchSlot) -> bool {
+        self.exclusive_touch_down_at(slot, None)
+    }
+
+    /// Same as [`Self::exclusive_touch_down`], additionally recognizing a second finger
+    /// near the bottom edge as a two-finger virtual-keyboard swipe.
+    pub fn exclusive_touch_down_at(
+        &mut self,
+        slot: TouchSlot,
+        pos: Option<Point<f64, Logical>>,
+    ) -> bool {
         let Some(ex) = self.exclusive.as_mut() else {
             return false;
         };
         if !ex.slots.contains(&slot) {
             ex.slots.push(slot);
         }
+        if ex.zone == SwipeZone::Bottom
+            && ex.output_geom.size.h > 0.0
+            && !ex.overview
+            && !ex.latched
+            && !ex.aborted
+            && !ex.two_finger_bottom
+            && ex.slots.len() == 2
+        {
+            if let Some(p) = pos {
+                let dist_bottom = ex.output_geom.loc.y + ex.output_geom.size.h - p.y;
+                if dist_bottom >= 0.0 && dist_bottom <= TWO_FINGER_BOTTOM_ZONE_PX {
+                    ex.two_finger_bottom = true;
+                    ex.second_slot = Some(slot);
+                    ex.second_start = p;
+                    ex.second_last = p;
+                }
+            }
+        }
         true
     }
 
     /// Feed motion for a contact during exclusive ownership. Only the owning primary finger
-    /// drives the gesture; all other contacts are ignored (but remain swallowed).
+    /// drives single-finger gestures; two-finger bottom swipe tracks both fingers.
     pub fn exclusive_touch_motion(
         &mut self,
         slot: TouchSlot,
         pos: Point<f64, Logical>,
     ) -> Option<EdgeSwipeEvent> {
         let ex = self.exclusive.as_mut()?;
-        if slot != ex.owner || !ex.primary_active || ex.latched || ex.aborted {
+        if !ex.primary_active || ex.latched || ex.aborted {
+            return None;
+        }
+
+        if ex.two_finger_bottom {
+            if slot == ex.owner {
+                ex.last = pos;
+            } else if ex.second_slot == Some(slot) {
+                ex.second_last = pos;
+            } else {
+                return None;
+            }
+            let start_cx = (ex.start.x + ex.second_start.x) / 2.;
+            let start_cy = (ex.start.y + ex.second_start.y) / 2.;
+            let cur_cx = (ex.last.x + ex.second_last.x) / 2.;
+            let cur_cy = (ex.last.y + ex.second_last.y) / 2.;
+            let avg_dx = cur_cx - start_cx;
+            let avg_dy = cur_cy - start_cy;
+            if avg_dy <= -TWO_FINGER_BOTTOM_UP_PX && avg_dy.abs() > avg_dx.abs() {
+                ex.latched = true;
+                ex.aborted = true;
+                return Some(EdgeSwipeEvent::TwoFingerBottomUp);
+            }
+            return None;
+        }
+
+        if slot != ex.owner {
             return None;
         }
 
@@ -626,6 +903,14 @@ impl EdgeSwipeTracker {
 
         if ex.continuous {
             if !ex.overview {
+                if ex.in_pill_zone && dx.abs() >= PILL_SWITCH_PX && dx.abs() > dy.abs() {
+                    ex.latched = true;
+                    ex.aborted = true;
+                    return Some(EdgeSwipeEvent::PillSwitch {
+                        focus_right: dx < 0.0,
+                    });
+                }
+
                 if dy <= -OVERVIEW_START_PX && dy.abs() >= dx.abs() {
                     ex.overview = true;
                     ex.last = pos;
@@ -636,9 +921,9 @@ impl EdgeSwipeTracker {
                     return Some(EdgeSwipeEvent::OverviewBegin);
                 }
 
-                // Predominantly horizontal travel cancels the gesture, but ownership stays
-                // with this touch sequence until all contacts lift.
-                if dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
+                // Predominantly horizontal travel outside the pill cancels the gesture,
+                // while keeping ownership until all contacts lift.
+                if !ex.in_pill_zone && dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
                     debug!("touch_edge_swipe: exclusive bottom swipe turned horizontal, aborting gesture");
                     ex.aborted = true;
                     ex.latched = true;
@@ -1691,5 +1976,52 @@ mod tests {
             tracker.touch_up_event(slot(0)),
             Some(EdgeSwipeEnd::HorizontalScroll)
         );
+    }
+
+    #[test]
+    fn pill_zone_switches_left_natural_and_still_opens_overview() {
+        let g = geom(0., 0., 1000., 1280.);
+        let zones = [BottomHotZone {
+            start: 472.0,
+            end: 528.0,
+        }];
+        let mut tracker = EdgeSwipeTracker::default();
+        let (zone, in_pill) =
+            tracker.touch_down_unified(slot(0), pt(465.0, 1270.0), g, &zones, true, false, false, [false; 4]);
+        assert_eq!(zone, Some(SwipeZone::Bottom));
+        assert!(in_pill);
+        // Swipe left pulls the right window in.
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(420.0, 1268.0)),
+            Some(EdgeSwipeEvent::PillSwitch { focus_right: true })
+        );
+        // Latched: further motion does not switch again.
+        assert_eq!(tracker.touch_motion(slot(0), pt(300.0, 1268.0)), None);
+
+        // Fullscreen disables pill zone.
+        let mut tracker = EdgeSwipeTracker::default();
+        let (zone, in_pill) =
+            tracker.touch_down_unified(slot(0), pt(500.0, 1270.0), g, &zones, true, true, true, [false; 4]);
+        assert_eq!(zone, Some(SwipeZone::Bottom));
+        assert!(!in_pill);
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(500.0, 1250.0)),
+            Some(EdgeSwipeEvent::OverviewBegin)
+        );
+    }
+
+    #[test]
+    fn two_finger_bottom_swipe_up_triggers_keyboard_event() {
+        let g = geom(0., 0., 1000., 1280.);
+        let mut tracker = EdgeSwipeTracker::default();
+        tracker.touch_down_unified(slot(0), pt(420.0, 1270.0), g, &[], true, false, false, [false; 4]);
+        tracker.touch_down_unified(slot(1), pt(520.0, 1272.0), g, &[], true, false, false, [false; 4]);
+        assert!(tracker.is_two_finger_bottom());
+        tracker.touch_motion(slot(0), pt(420.0, 1230.0));
+        assert_eq!(
+            tracker.touch_motion(slot(1), pt(520.0, 1232.0)),
+            Some(EdgeSwipeEvent::TwoFingerBottomUp)
+        );
+        assert_eq!(tracker.touch_motion(slot(1), pt(520.0, 1180.0)), None);
     }
 }
