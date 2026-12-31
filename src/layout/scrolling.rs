@@ -3608,6 +3608,25 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         true
     }
 
+    /// Cancel an active view-offset gesture and animate back to the active column.
+    /// Unlike `view_offset_gesture_end`, this never changes the active column regardless
+    /// of release position or velocity.
+    pub fn view_offset_gesture_cancel(&mut self) -> bool {
+        if !matches!(self.view_offset, ViewOffset::Gesture(_)) {
+            return false;
+        }
+        if self.columns.is_empty() {
+            self.view_offset = ViewOffset::Static(0.);
+            return true;
+        }
+        self.animate_view_offset_to_column(
+            None,
+            self.active_column_idx,
+            Some(self.active_column_idx),
+        );
+        true
+    }
+
     pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
         let edge_band = edge_view_rubber_band(self.working_area.size.w);
         let ViewOffset::Gesture(gesture) = &mut self.view_offset else {

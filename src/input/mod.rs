@@ -64,7 +64,9 @@ use crate::input::click_grab::ClickGrab;
 use crate::layout::scrolling::ScrollDirection;
 use crate::layout::ssd_titlebar::{SsdButton, SsdHit};
 use crate::layout::{ActivateWindow, HitType, LayoutElement as _};
-use crate::niri::{CastTarget, Niri, PointerVisibility, State};
+use crate::niri::{
+    CastTarget, DockPillGestureKind, DockPillGestureState, Niri, PointerVisibility, State,
+};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
@@ -5455,6 +5457,11 @@ impl State {
         // First finger starts a fresh sequence; clear any prior long-press latch.
         if self.niri.touch_swipe_tracker.slots().next().is_none() {
             self.niri.dock_pill_long_press_triggered = false;
+            if self.niri.dock_pill_gesture.is_some() {
+                self.niri.layout.view_offset_gesture_cancel();
+                self.finish_dock_pill_gesture("cancel", 0.0);
+            }
+            self.cancel_dock_pill_long_press();
         } else {
             self.cancel_dock_pill_long_press();
         }
@@ -5559,6 +5566,7 @@ impl State {
         // instead of being left mid-progress with no finger to end it.
         if self.niri.touch_edge_swipe_tracker.active_continuous()
             || self.niri.touch_edge_swipe_tracker.active_edge_scroll()
+            || self.niri.touch_edge_swipe_tracker.active_pill_horizontal()
         {
             self.reset_touch_edge_gesture();
         }
@@ -5971,9 +5979,69 @@ impl State {
         });
     }
 
+    fn emit_dock_pill_gesture(
+        &self,
+        output: &Output,
+        kind: DockPillGestureKind,
+        phase: &str,
+        progress: f64,
+    ) {
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+        server.send_event(niri_ipc::Event::DockPillGesture {
+            output: output.name(),
+            kind: kind.as_str().to_string(),
+            phase: phase.to_string(),
+            progress: progress.clamp(0., 1.),
+        });
+    }
+
+    fn begin_dock_pill_gesture(
+        &mut self,
+        output: Output,
+        kind: DockPillGestureKind,
+        progress: f64,
+    ) {
+        let progress = progress.clamp(0., 1.);
+        self.niri.dock_pill_gesture = Some(DockPillGestureState {
+            output: output.clone(),
+            kind,
+            progress,
+        });
+        self.emit_dock_pill_gesture(&output, kind, "begin", progress);
+    }
+
+    fn update_dock_pill_gesture(&mut self, progress: f64) {
+        let progress = progress.clamp(0., 1.);
+        let Some(state) = self.niri.dock_pill_gesture.as_mut() else {
+            return;
+        };
+        state.progress = progress;
+        let output = state.output.clone();
+        let kind = state.kind;
+        self.emit_dock_pill_gesture(&output, kind, "update", progress);
+    }
+
+    fn finish_dock_pill_gesture(&mut self, phase: &str, progress: f64) {
+        let Some(state) = self.niri.dock_pill_gesture.take() else {
+            return;
+        };
+        self.emit_dock_pill_gesture(&state.output, state.kind, phase, progress);
+    }
+
+    /// Cancel the stationary hold phase (timer + progress event) if it is still active.
     fn cancel_dock_pill_long_press(&mut self) {
         if let Some(token) = self.niri.pending_dock_pill_long_press.take() {
             self.niri.event_loop.remove(token);
+        }
+        if self
+            .niri
+            .dock_pill_gesture
+            .as_ref()
+            .is_some_and(|g| g.kind == DockPillGestureKind::Hold)
+        {
+            self.finish_dock_pill_gesture("cancel", 0.0);
         }
     }
 
@@ -5984,12 +6052,23 @@ impl State {
         pos: Point<f64, Logical>,
     ) {
         self.cancel_dock_pill_long_press();
-        let timer = Timer::from_duration(Duration::from_millis(320));
+        self.begin_dock_pill_gesture(output.clone(), DockPillGestureKind::Hold, 0.0);
+        let started = Instant::now();
+        let timer = Timer::from_duration(Duration::from_millis(16));
         let token = self
             .niri
             .event_loop
             .insert_source(timer, move |_, _, state| {
-                state.niri.pending_dock_pill_long_press = None;
+                let still_active = state
+                    .niri
+                    .dock_pill_gesture
+                    .as_ref()
+                    .is_some_and(|g| g.kind == DockPillGestureKind::Hold && g.output == output);
+                if !still_active {
+                    return TimeoutAction::Drop;
+                }
+                let elapsed = started.elapsed().as_secs_f64() * 1000.;
+                let progress = (elapsed / 320.).clamp(0., 1.);
                 let fullscreen = state.niri.layout.focus_with_output().is_some_and(
                     |(window, focused_output)| {
                         focused_output == &output && window.pending_sizing_mode().is_fullscreen()
@@ -6001,8 +6080,16 @@ impl State {
                     || state.niri.layout.is_overview_open()
                     || fullscreen
                 {
+                    state.niri.pending_dock_pill_long_press = None;
+                    state.finish_dock_pill_gesture("cancel", 0.0);
                     return TimeoutAction::Drop;
                 }
+                if progress < 1.0 {
+                    state.update_dock_pill_gesture(progress);
+                    return TimeoutAction::ToDuration(Duration::from_millis(16));
+                }
+                state.niri.pending_dock_pill_long_press = None;
+                state.finish_dock_pill_gesture("end", 1.0);
                 state.niri.dock_pill_long_press_triggered = true;
                 state.reset_touch_edge_gesture();
                 if let Some(handle) = state.niri.seat.get_touch() {
@@ -6101,13 +6188,68 @@ impl State {
         match self.niri.touch_edge_swipe_tracker.take_continuous_end() {
             Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::Overview) => {
                 self.end_touch_edge_overview();
+                if self
+                    .niri
+                    .dock_pill_gesture
+                    .as_ref()
+                    .is_some_and(|g| g.kind == DockPillGestureKind::Up)
+                {
+                    self.finish_dock_pill_gesture("cancel", 0.0);
+                }
             }
             Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::HorizontalScroll) => {
                 self.niri.layout.view_offset_gesture_end(Some(false));
                 self.niri.queue_redraw_all();
             }
+            Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::PillHorizontal { .. }) => {
+                self.niri.layout.view_offset_gesture_cancel();
+                self.finish_dock_pill_gesture("cancel", 0.0);
+                self.niri.queue_redraw_all();
+            }
             None => {}
         }
+
+        // Defensive cleanup for any pill gesture whose tracker was dropped without an end.
+        let pill_kind = self.niri.dock_pill_gesture.as_ref().map(|g| g.kind);
+        match pill_kind {
+            Some(DockPillGestureKind::Left | DockPillGestureKind::Right) => {
+                self.niri.layout.view_offset_gesture_cancel();
+                self.finish_dock_pill_gesture("cancel", 0.0);
+                self.niri.queue_redraw_all();
+            }
+            Some(DockPillGestureKind::Up) => {
+                self.finish_dock_pill_gesture("cancel", 0.0);
+            }
+            Some(DockPillGestureKind::Hold) => {
+                self.cancel_dock_pill_long_press();
+            }
+            None => {}
+        }
+    }
+
+    fn finish_dock_pill_horizontal(&mut self, focus_right: bool, commit: bool) {
+        let kind = self.niri.dock_pill_gesture.as_ref().map(|g| g.kind);
+        let is_horizontal = matches!(
+            kind,
+            Some(DockPillGestureKind::Left | DockPillGestureKind::Right)
+        );
+        if commit && is_horizontal {
+            self.niri.layout.view_offset_gesture_cancel();
+            if focus_right {
+                self.niri.layout.focus_right();
+            } else {
+                self.niri.layout.focus_left();
+            }
+            self.maybe_warp_cursor_to_focus();
+            self.niri.layer_shell_on_demand_focus = None;
+            self.finish_dock_pill_gesture("end", 1.0);
+        } else {
+            self.niri.layout.view_offset_gesture_cancel();
+            if is_horizontal {
+                self.finish_dock_pill_gesture("cancel", 0.0);
+            }
+        }
+        self.niri.queue_redraw_all();
     }
 
     fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
@@ -6233,10 +6375,30 @@ impl State {
         match self.niri.touch_edge_swipe_tracker.touch_up_event(slot) {
             Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::Overview) => {
                 self.end_touch_edge_overview();
+                if self
+                    .niri
+                    .dock_pill_gesture
+                    .as_ref()
+                    .is_some_and(|g| g.kind == DockPillGestureKind::Up)
+                {
+                    let progress = self
+                        .niri
+                        .dock_pill_gesture
+                        .as_ref()
+                        .map_or(0., |g| g.progress);
+                    self.finish_dock_pill_gesture("end", progress);
+                }
             }
             Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::HorizontalScroll) => {
                 self.niri.layout.view_offset_gesture_end(Some(false));
                 self.niri.queue_redraw_all();
+            }
+            Some(crate::input::touch_edge_swipe::EdgeSwipeEnd::PillHorizontal {
+                focus_right,
+                commit,
+                ..
+            }) => {
+                self.finish_dock_pill_horizontal(focus_right, commit);
             }
             None => {}
         }
@@ -6905,6 +7067,10 @@ impl State {
             if let Some(edge_event) = edge_event {
                 match edge_event {
                     EdgeSwipeEvent::OverviewBegin => {
+                        let pill_progress = self
+                            .niri
+                            .touch_edge_swipe_tracker
+                            .tracked_pill_overview_progress();
                         let dominated =
                             self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
                         if dominated {
@@ -6934,10 +7100,14 @@ impl State {
                                 self.reset_touch_edge_gesture();
                                 return;
                             }
-                            self.niri.touch_edge_overview_output = Some(output);
+                            self.niri.touch_edge_overview_output = Some(output.clone());
                             self.niri.layout.overview_gesture_begin();
                             self.niri.queue_redraw_all();
                             self.emit_edge_gesture_progress(EdgeGesturePhase::Begin);
+                            if let Some(progress) = pill_progress {
+                                self.begin_dock_pill_gesture(output, DockPillGestureKind::Up, 0.0);
+                                self.update_dock_pill_gesture(progress);
+                            }
                             return;
                         } else {
                             self.reset_touch_edge_gesture();
@@ -6952,23 +7122,36 @@ impl State {
                             }
                             self.emit_edge_gesture_progress(EdgeGesturePhase::Update);
                         }
+                        if let Some(progress) = self
+                            .niri
+                            .touch_edge_swipe_tracker
+                            .tracked_pill_overview_progress()
+                        {
+                            if self
+                                .niri
+                                .dock_pill_gesture
+                                .as_ref()
+                                .is_some_and(|g| g.kind == DockPillGestureKind::Up)
+                            {
+                                self.update_dock_pill_gesture(progress);
+                            }
+                        }
                         return;
                     }
-                    EdgeSwipeEvent::PillSwitch { focus_right } => {
+                    EdgeSwipeEvent::PillHorizontalBegin {
+                        focus_right,
+                        delta_x,
+                        progress,
+                    } => {
                         let dominated =
                             self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
                         if dominated {
                             self.reset_touch_edge_gesture();
-                        } else {
+                        } else if let Some((output, _)) = self.niri.output_under(pos) {
+                            let output = output.clone();
                             self.cancel_dock_pill_long_press();
                             self.cancel_touch_resize_press();
                             self.cancel_client_touch_sequence(&handle, evt.time());
-                            let action = if focus_right {
-                                Action::FocusColumnRight
-                            } else {
-                                Action::FocusColumnLeft
-                            };
-                            self.do_action(action, false, evt.time());
                             let start_data = TouchGrabStartData {
                                 focus: None,
                                 slot,
@@ -6979,7 +7162,63 @@ impl State {
                             handle.unset_grab(self);
                             handle.set_grab(self, grab, serial);
                             self.niri.pointer_visibility = PointerVisibility::Disabled;
+
+                            self.niri.layout.focus_output(&output);
+                            self.niri
+                                .layout
+                                .view_offset_gesture_begin(&output, None, false);
+                            self.niri
+                                .layout
+                                .view_offset_gesture_enable_edge_rubber_band();
+                            let timestamp = Duration::from_micros(evt.time().micros());
+                            if self
+                                .niri
+                                .layout
+                                .view_offset_gesture_update(-delta_x, timestamp, false)
+                                .is_some()
+                            {
+                                self.niri.queue_redraw_all();
+                            }
+                            let kind = if focus_right {
+                                DockPillGestureKind::Left
+                            } else {
+                                DockPillGestureKind::Right
+                            };
+                            self.begin_dock_pill_gesture(output, kind, 0.0);
+                            self.update_dock_pill_gesture(progress);
                             return;
+                        } else {
+                            self.reset_touch_edge_gesture();
+                        }
+                    }
+                    EdgeSwipeEvent::PillHorizontalUpdate {
+                        focus_right: _,
+                        delta_x,
+                        progress,
+                    } => {
+                        let dominated =
+                            self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.is_open();
+                        if dominated {
+                            self.reset_touch_edge_gesture();
+                        } else if self.niri.dock_pill_gesture.as_ref().is_some_and(|g| {
+                            matches!(
+                                g.kind,
+                                DockPillGestureKind::Left | DockPillGestureKind::Right
+                            )
+                        }) {
+                            let timestamp = Duration::from_micros(evt.time().micros());
+                            if self
+                                .niri
+                                .layout
+                                .view_offset_gesture_update(-delta_x, timestamp, false)
+                                .is_some()
+                            {
+                                self.niri.queue_redraw_all();
+                            }
+                            self.update_dock_pill_gesture(progress);
+                            return;
+                        } else {
+                            self.reset_touch_edge_gesture();
                         }
                     }
                     EdgeSwipeEvent::TwoFingerBottomUp => {

@@ -2201,6 +2201,10 @@ impl<W: LayoutElement> Workspace<W> {
             .view_offset_gesture_update(delta_x, timestamp, is_touchpad)
     }
 
+    pub fn view_offset_gesture_cancel(&mut self) -> bool {
+        self.scrolling.view_offset_gesture_cancel()
+    }
+
     pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> bool {
         self.scrolling.view_offset_gesture_end(is_touchpad)
     }

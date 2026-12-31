@@ -656,6 +656,9 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                     || zone.start.abs() > 32768.
                     || zone.end.abs() > 32768.
                     || zone.end <= zone.start
+                    || zone
+                        .height
+                        .is_some_and(|h| !h.is_finite() || h < 0.0 || h > 32768.)
             }) {
                 return Err(String::from("invalid dock edge zone range"));
             }

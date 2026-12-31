@@ -145,7 +145,6 @@ use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospe
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
 use crate::frame_clock::FrameClock;
 use crate::frame_pacing::{self, DeadlinePlan, FramePacing, RenderAheadMode, RenderAheadPolicy};
-use crate::uclamp::FrameHint;
 use crate::handlers::image_copy_capture::{
     self as image_copy_capture_impl, CursorCaptureGeometry, ImageCopyCursorSession,
     ImageCopySession,
@@ -197,6 +196,7 @@ use crate::render_helpers::{
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
+use crate::uclamp::FrameHint;
 use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
@@ -239,6 +239,34 @@ pub struct SavedKeyboardState {
 pub struct DockEdgeZoneEntry {
     pub owner: std::rc::Rc<()>,
     pub zones: Vec<niri_ipc::DockEdgeZone>,
+}
+
+/// Direction/kind of an active collapsed dock pill gesture, as reported to shells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockPillGestureKind {
+    Hold,
+    Up,
+    Left,
+    Right,
+}
+
+impl DockPillGestureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Up => "up",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Active dock pill gesture state, used to pair progress updates with a terminal event.
+#[derive(Debug, Clone)]
+pub struct DockPillGestureState {
+    pub output: Output,
+    pub kind: DockPillGestureKind,
+    pub progress: f64,
 }
 
 const TRUSTED_SHELL_EXE: &str = "/usr/bin/dms";
@@ -718,6 +746,8 @@ pub struct Niri {
     pub fullscreen_top_bar_armed: Option<(Output, Instant)>,
     /// Pending stationary long-press timer on the collapsed dock pill.
     pub pending_dock_pill_long_press: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Active collapsed-pill gesture progress state (hold/up/left/right).
+    pub dock_pill_gesture: Option<DockPillGestureState>,
     /// True after a pill long-press fired, so the rest of that contact is swallowed.
     pub dock_pill_long_press_triggered: bool,
     /// A multi-finger touchscreen gesture owns the touch stream: client
@@ -4245,7 +4275,20 @@ impl Niri {
                 let b = transform
                     .transform_point_in(Point::from((zone.end, surface_size.h)), &surface_size);
                 let (start, end) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
-                zones.push(crate::input::touch_edge_swipe::BottomHotZone { start, end });
+                let height = zone
+                    .height
+                    .filter(|h| h.is_finite() && *h > 0.0)
+                    .map(|h| {
+                        let surface_h = surface_size.h.max(0.0);
+                        let h = h.min(surface_h);
+                        let top = transform.transform_point_in(
+                            Point::from((zone.start, surface_h - h)),
+                            &surface_size,
+                        );
+                        (top.x - a.x).hypot(top.y - a.y)
+                    })
+                    .unwrap_or(0.0);
+                zones.push(crate::input::touch_edge_swipe::BottomHotZone { start, end, height });
             }
         }
         zones
@@ -5070,6 +5113,7 @@ impl Niri {
             fullscreen_overview_armed: None,
             fullscreen_top_bar_armed: None,
             pending_dock_pill_long_press: None,
+            dock_pill_gesture: None,
             dock_pill_long_press_triggered: false,
             touch_input_suspended: false,
             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
