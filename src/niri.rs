@@ -713,6 +713,9 @@ pub struct Niri {
     /// Confirmation window `(output, armed_at)` for the fullscreen double bottom-edge
     /// upward swipe to enter Overview.
     pub fullscreen_overview_armed: Option<(Output, Instant)>,
+    /// Confirmation window `(output, armed_at)` for the fullscreen double top-edge
+    /// downward swipe that asks Dux to reveal the top bar for 5 seconds.
+    pub fullscreen_top_bar_armed: Option<(Output, Instant)>,
     /// Pending stationary long-press timer on the collapsed dock pill.
     pub pending_dock_pill_long_press: Option<smithay::reexports::calloop::RegistrationToken>,
     /// True after a pill long-press fired, so the rest of that contact is swallowed.
@@ -5065,6 +5068,7 @@ impl Niri {
             pending_touch_action: None,
             pending_four_finger_tap: None,
             fullscreen_overview_armed: None,
+            fullscreen_top_bar_armed: None,
             pending_dock_pill_long_press: None,
             dock_pill_long_press_triggered: false,
             touch_input_suspended: false,

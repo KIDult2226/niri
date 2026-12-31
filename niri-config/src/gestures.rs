@@ -26,10 +26,11 @@ pub struct Gestures {
     /// with a `gesture-debug:` prefix. Meant for debugging gesture issues
     /// remotely; off by default.
     pub debug_log: bool,
-    /// App IDs exempted from fullscreen multi-finger gesture passthrough so
-    /// niri continues handling 3/4/5-finger gestures while those apps are
-    /// fullscreen (case-insensitive, optional `.desktop` suffix stripped).
-    pub fullscreen_passthrough_exempt_apps: Vec<String>,
+    /// App IDs that receive 3/4/5-finger touch passthrough instead of Niri's
+    /// system gestures when fullscreen (case-insensitive, optional `.desktop`
+    /// suffix stripped). Empty by default: Niri handles gestures in fullscreen
+    /// for all apps unless explicitly listed here.
+    pub fullscreen_passthrough_apps: Vec<String>,
 }
 
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
@@ -52,8 +53,13 @@ pub struct GesturesPart {
     pub show_touch_points: Option<ShowTouchPoints>,
     #[knuffel(child)]
     pub debug_log: bool,
+    #[knuffel(children(name = "fullscreen-passthrough-app"), unwrap(argument))]
+    pub fullscreen_passthrough_apps: Vec<String>,
+    /// Legacy directive from the old "exempt from passthrough" semantics.
+    /// Accepted so existing configs still parse, but intentionally ignored:
+    /// with Niri's new default those apps keep Niri handling their gestures.
     #[knuffel(children(name = "fullscreen-passthrough-exempt-app"), unwrap(argument))]
-    pub fullscreen_passthrough_exempt_apps: Vec<String>,
+    pub legacy_fullscreen_passthrough_exempt_apps: Vec<String>,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -76,9 +82,9 @@ impl MergeWith<GesturesPart> for Gestures {
         if part.debug_log {
             self.debug_log = true;
         }
-        if !part.fullscreen_passthrough_exempt_apps.is_empty() {
+        if !part.fullscreen_passthrough_apps.is_empty() {
             let mut apps = Vec::new();
-            for app in &part.fullscreen_passthrough_exempt_apps {
+            for app in &part.fullscreen_passthrough_apps {
                 let normalized = app.trim().to_string();
                 if !normalized.is_empty()
                     && !apps
@@ -88,7 +94,7 @@ impl MergeWith<GesturesPart> for Gestures {
                     apps.push(normalized);
                 }
             }
-            self.fullscreen_passthrough_exempt_apps = apps;
+            self.fullscreen_passthrough_apps = apps;
         }
     }
 }

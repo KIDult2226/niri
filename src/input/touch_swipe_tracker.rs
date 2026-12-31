@@ -30,7 +30,7 @@ const GESTURE_THRESHOLD_PX: f64 = 16.0;
 
 /// Maximum time from the first finger down to the last finger up for the touch sequence to
 /// count as a tap rather than a cancelled gesture.
-const TAP_MAX_DURATION: Duration = Duration::from_millis(250);
+const TAP_MAX_DURATION: Duration = Duration::from_millis(290);
 
 /// Minimum time from reaching the minimum finger count to crossing the movement threshold
 /// for the swipe to classify as a hold-swipe rather than a quick swipe. Same ballpark as
@@ -38,8 +38,8 @@ const TAP_MAX_DURATION: Duration = Duration::from_millis(250);
 const HOLD_THRESHOLD: Duration = Duration::from_millis(400);
 
 /// Radial spread change (logical pixels, average distance from the centroid)
-/// required to classify four or more fingers as a pinch instead of a swipe.
-const PINCH_THRESHOLD_PX: f64 = 12.0;
+/// required to classify three or more fingers as a pinch instead of a swipe.
+const PINCH_THRESHOLD_PX: f64 = 9.0;
 
 /// Default minimum number of simultaneous touch points required to start a gesture.
 #[cfg(test)]
@@ -142,7 +142,9 @@ pub struct TouchSwipeGestureTracker {
     recognize_started: Option<Duration>,
     /// Maximum simultaneous fingers seen during the current touch sequence.
     max_slots: usize,
-    /// Whether the active gesture is a four/five-finger pinch.
+    /// A contact moved too far for this sequence to be a tap, even if it returned.
+    tap_moved: bool,
+    /// Whether the active gesture is a pinch.
     pinch: bool,
     /// Average distance from the centroid at recognition start.
     start_spread: f64,
@@ -165,6 +167,7 @@ impl TouchSwipeGestureTracker {
             first_down: None,
             recognize_started: None,
             max_slots: 0,
+            tap_moved: false,
             pinch: false,
             start_spread: 0.,
             prev_spread: 0.,
@@ -506,10 +509,11 @@ impl TouchSwipeGestureTracker {
                     self.slots.len()
                 );
                 if self.slots.is_empty() {
-                    let is_tap = self
-                        .first_down
-                        .and_then(|t0| timestamp.checked_sub(t0))
-                        .is_some_and(|elapsed| elapsed <= TAP_MAX_DURATION);
+                    let is_tap = !self.tap_moved
+                        && self
+                            .first_down
+                            .and_then(|t0| timestamp.checked_sub(t0))
+                            .is_some_and(|elapsed| elapsed <= TAP_MAX_DURATION);
                     let fingers = self.max_slots;
                     self.reset_internal();
                     if is_tap {
@@ -547,6 +551,7 @@ impl TouchSwipeGestureTracker {
         self.first_down = None;
         self.recognize_started = None;
         self.max_slots = 0;
+        self.tap_moved = false;
         self.pinch = false;
         self.start_spread = 0.;
         self.prev_spread = 0.;
@@ -633,26 +638,41 @@ impl TouchSwipeGestureTracker {
         let dy = centroid.y - start_centroid.y;
         let dist_sq = dx * dx + dy * dy;
 
-        // Four or five fingers moving radially are a pinch/spread, not a swipe.
-        // Require every tracked finger to have moved from its own start so a
-        // translation delivered slot-by-slot (touches arrive as separate motion
-        // events) cannot transiently look radial.
+        // Compare the direction of each moving contact with the others. A middle
+        // finger or thumb can stay planted during a pinch; parallel motion delivered
+        // one slot at a time must not be mistaken for a change of scale.
         let spread = self.spread_of_tracked();
         let start_spread = self.spread_of_start();
         let spread_delta = spread - start_spread;
-        let all_fingers_moved = !self.tracked_slots.is_empty()
-            && self.tracked_slots.iter().all(|slot| {
-                self.start_positions
-                    .get(slot)
-                    .zip(self.slots.get(slot))
-                    .is_some_and(|(start, now)| (now.x - start.x).hypot(now.y - start.y) > 4.)
-            });
-        if self.tracked_slots.len() >= 3
-            && all_fingers_moved
-            && start_spread > 1.
-            && spread_delta.abs() >= PINCH_THRESHOLD_PX
-            && spread_delta.abs() > dx.hypot(dy)
-        {
+        let centroid_dist = dx.hypot(dy);
+        let mut moved_slots = 0usize;
+        let mut sum_vx = 0.0;
+        let mut sum_vy = 0.0;
+        let mut sum_len = 0.0;
+        for slot in &self.tracked_slots {
+            if let Some((start, now)) = self.start_positions.get(slot).zip(self.slots.get(slot)) {
+                let vx = now.x - start.x;
+                let vy = now.y - start.y;
+                let len = vx.hypot(vy);
+                self.tap_moved |= len >= GESTURE_THRESHOLD_PX;
+                if len > 4.0 {
+                    moved_slots += 1;
+                    sum_vx += vx;
+                    sum_vy += vy;
+                    sum_len += len;
+                }
+            }
+        }
+        let fingers = self.tracked_slots.len();
+        if fingers < self.min_fingers || fingers < self.max_slots || moved_slots < fingers - 1 {
+            return None;
+        }
+        let coherence = sum_vx.hypot(sum_vy) / sum_len.max(1.);
+        let is_radial = (moved_slots == fingers && spread_delta.abs() > centroid_dist)
+            || (coherence < 0.88
+                && spread_delta.abs() >= 0.72 * centroid_dist
+                && (fingers >= 4 || moved_slots == fingers || coherence < 0.55));
+        if is_radial && start_spread > 1. && spread_delta.abs() >= PINCH_THRESHOLD_PX {
             self.phase = Phase::Active;
             self.pinch = true;
             self.start_spread = start_spread;
@@ -677,7 +697,7 @@ impl TouchSwipeGestureTracker {
             });
         }
 
-        if dist_sq < GESTURE_THRESHOLD_PX * GESTURE_THRESHOLD_PX {
+        if coherence < 0.55 || dist_sq < GESTURE_THRESHOLD_PX * GESTURE_THRESHOLD_PX {
             return None;
         }
 
@@ -768,15 +788,19 @@ mod tests {
         tracker.touch_down(slot(1), pt(200.0, 100.0), ts(0));
         tracker.touch_down(slot(2), pt(300.0, 100.0), ts(0));
         let begin = tracker
-            .touch_motion(slot(0), pt(160.0, 100.0), ts(10))
+            .touch_motions(&[
+                (slot(0), pt(120., 100.), ts(10)),
+                (slot(1), pt(220., 100.), ts(10)),
+                (slot(2), pt(320., 100.), ts(10)),
+            ])
             .unwrap();
         assert!(matches!(begin, GestureEvent::Begin { .. }));
         // All three fingers move +30 px in the same frame: one Update carrying
         // the full centroid delta, not three updates.
         let updates = [
-            (slot(0), pt(190.0, 100.0), ts(20)),
-            (slot(1), pt(230.0, 100.0), ts(20)),
-            (slot(2), pt(330.0, 100.0), ts(20)),
+            (slot(0), pt(150.0, 100.0), ts(20)),
+            (slot(1), pt(250.0, 100.0), ts(20)),
+            (slot(2), pt(350.0, 100.0), ts(20)),
         ];
         let ev = tracker.touch_motions(&updates).unwrap();
         match ev {
@@ -1258,17 +1282,43 @@ mod tests {
         tracker.touch_down(slot(2), pt(120.0, 180.0), ts(0));
         tracker.touch_down(slot(3), pt(180.0, 180.0), ts(0));
         // Move all fingers inward by 12px on each axis: radial spread drops ~12px (> threshold).
-        tracker.touch_motion(slot(0), pt(132.0, 132.0), ts(20));
-        tracker.touch_motion(slot(1), pt(168.0, 132.0), ts(20));
-        tracker.touch_motion(slot(2), pt(132.0, 168.0), ts(20));
-        let begin = tracker.touch_motion(slot(3), pt(168.0, 168.0), ts(20));
-        match begin {
-            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
-                assert_eq!(fingers, 4);
-                assert!(scale < 1.0);
+        // With anchored-finger pinch recognition for 4+ fingers, recognition triggers once
+        // the third converging corner crosses the radial threshold and the fourth emits PinchUpdate.
+        let moves = [
+            (slot(0), pt(132.0, 132.0)),
+            (slot(1), pt(168.0, 132.0)),
+            (slot(2), pt(132.0, 168.0)),
+            (slot(3), pt(168.0, 168.0)),
+        ];
+        let mut saw_begin = false;
+        for (s, pos) in moves {
+            if let Some(ev) = tracker.touch_motion(s, pos, ts(20)) {
+                if !saw_begin {
+                    match ev {
+                        GestureEvent::PinchBegin { scale, fingers, .. } => {
+                            assert_eq!(fingers, 4);
+                            assert!(scale < 1.0);
+                            saw_begin = true;
+                        }
+                        other => panic!("expected PinchBegin, got {other:?}"),
+                    }
+                } else {
+                    match ev {
+                        GestureEvent::PinchUpdate {
+                            scale, delta_scale, ..
+                        } => {
+                            assert!(scale < 1.0);
+                            assert!(delta_scale < 1.0);
+                        }
+                        other => panic!("expected PinchUpdate after PinchBegin, got {other:?}"),
+                    }
+                }
             }
-            other => panic!("expected PinchBegin, got {other:?}"),
         }
+        assert!(
+            saw_begin,
+            "expected PinchBegin during inward 4-finger pinch"
+        );
         assert!(tracker.is_active());
         let update = tracker.touch_motion(slot(0), pt(140.0, 140.0), ts(30));
         match update {
@@ -1351,8 +1401,14 @@ mod tests {
         tracker.touch_down(slot(0), pt(130.0, 130.0), ts(0));
         tracker.touch_down(slot(1), pt(170.0, 130.0), ts(0));
         tracker.touch_down(slot(2), pt(150.0, 170.0), ts(0));
-        assert_eq!(tracker.touch_motion(slot(0), pt(120.0, 120.0), ts(10)), None);
-        assert_eq!(tracker.touch_motion(slot(1), pt(180.0, 120.0), ts(10)), None);
+        assert_eq!(
+            tracker.touch_motion(slot(0), pt(120.0, 120.0), ts(10)),
+            None
+        );
+        assert_eq!(
+            tracker.touch_motion(slot(1), pt(180.0, 120.0), ts(10)),
+            None
+        );
         let begin = tracker.touch_motion(slot(2), pt(150.0, 184.0), ts(10));
         match begin {
             Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
@@ -1411,5 +1467,122 @@ mod tests {
             }
         }
         assert!(saw_begin);
+    }
+
+    #[test]
+    fn five_finger_pinch_with_anchored_thumb_recognizes_inward() {
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        // Thumb anchored at (150, 220), four other fingers converge inward toward it.
+        tracker.touch_down(slot(0), pt(150.0, 220.0), ts(0));
+        tracker.touch_down(slot(1), pt(80.0, 120.0), ts(0));
+        tracker.touch_down(slot(2), pt(125.0, 90.0), ts(0));
+        tracker.touch_down(slot(3), pt(175.0, 90.0), ts(0));
+        tracker.touch_down(slot(4), pt(220.0, 120.0), ts(0));
+
+        let begin = tracker.touch_motions(&[
+            (slot(0), pt(150.0, 219.0), ts(20)),
+            (slot(1), pt(105.0, 150.0), ts(20)),
+            (slot(2), pt(135.0, 125.0), ts(20)),
+            (slot(3), pt(165.0, 125.0), ts(20)),
+            (slot(4), pt(195.0, 150.0), ts(20)),
+        ]);
+        match begin {
+            Some(GestureEvent::PinchBegin { scale, fingers, .. }) => {
+                assert_eq!(fingers, 5);
+                assert!(scale < 1.0);
+            }
+            other => panic!("expected 5-finger anchored-thumb PinchBegin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn five_finger_translation_is_not_a_pinch() {
+        let mut tracker = TouchSwipeGestureTracker::new(3, false);
+        tracker.touch_down(slot(0), pt(150.0, 220.0), ts(0));
+        tracker.touch_down(slot(1), pt(80.0, 120.0), ts(0));
+        tracker.touch_down(slot(2), pt(125.0, 90.0), ts(0));
+        tracker.touch_down(slot(3), pt(175.0, 90.0), ts(0));
+        tracker.touch_down(slot(4), pt(220.0, 120.0), ts(0));
+
+        let begin = tracker.touch_motions(&[
+            (slot(0), pt(150.0, 250.0), ts(20)),
+            (slot(1), pt(80.0, 150.0), ts(20)),
+            (slot(2), pt(125.0, 120.0), ts(20)),
+            (slot(3), pt(175.0, 120.0), ts(20)),
+            (slot(4), pt(220.0, 150.0), ts(20)),
+        ]);
+        assert!(
+            matches!(
+                begin,
+                Some(GestureEvent::Begin {
+                    direction: SwipeDirection::Vertical,
+                    fingers: 5,
+                    ..
+                })
+            ),
+            "expected vertical swipe, got {begin:?}"
+        );
+    }
+    fn staggered(n: u32) -> TouchSwipeGestureTracker {
+        let mut t = TouchSwipeGestureTracker::new(3, false);
+        for i in 0..n {
+            t.touch_down(
+                slot(i),
+                pt(100. + 60. * f64::from(i), 180.),
+                ts(18 * u64::from(i)),
+            );
+        }
+        t
+    }
+
+    #[test]
+    fn three_finger_pinch_with_stationary_middle_finger() {
+        for direction in [1., -1.] {
+            let mut t = staggered(3);
+            let ev = t.touch_motions(&[
+                (slot(0), pt(100. + 16. * direction, 183.), ts(80)),
+                (slot(2), pt(220. - 15. * direction, 184.), ts(80)),
+            ]);
+            assert!(
+                matches!(ev, Some(GestureEvent::PinchBegin { fingers: 3, scale, .. }) if (1. - scale) * direction > 0.)
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_release_cannot_turn_a_tap_into_a_one_finger_swipe() {
+        let mut t = staggered(4);
+        for i in 0..3 {
+            t.touch_up(slot(i), ts(90));
+        }
+        assert!(t.touch_motion(slot(3), pt(280., 216.), ts(110)).is_none());
+        assert!(matches!(
+            t.touch_up(slot(3), ts(120)),
+            Some(GestureEvent::Cancel)
+        ));
+    }
+
+    #[test]
+    fn single_slot_jump_is_not_a_swipe_or_a_tap() {
+        let mut t = staggered(3);
+        assert!(t.touch_motion(slot(0), pt(100., 110.), ts(45)).is_none());
+        t.touch_up(slot(0), ts(50));
+        t.touch_up(slot(1), ts(60));
+        assert!(matches!(
+            t.touch_up(slot(2), ts(70)),
+            Some(GestureEvent::Cancel)
+        ));
+    }
+
+    #[test]
+    fn staggered_four_finger_tap_allows_rolling_release() {
+        let mut t = staggered(4);
+        for i in 0..3 {
+            t.touch_up(slot(i), ts(210 + 18 * u64::from(i)));
+        }
+        assert!(matches!(
+            t.touch_up(slot(3), ts(275)),
+            Some(GestureEvent::Tap { fingers: 4, .. })
+        ));
     }
 }

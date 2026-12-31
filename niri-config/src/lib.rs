@@ -1406,24 +1406,52 @@ mod tests {
     }
 
     #[test]
-    fn gestures_fullscreen_passthrough_exempt_apps() {
+    fn gestures_fullscreen_passthrough_apps() {
         let parsed = Config::parse_mem("").unwrap();
-        assert!(parsed.gestures.fullscreen_passthrough_exempt_apps.is_empty());
+        assert!(parsed.gestures.fullscreen_passthrough_apps.is_empty());
 
         let parsed = do_parse(
             r#"
             gestures {
-                fullscreen-passthrough-exempt-app "mpv"
-                fullscreen-passthrough-exempt-app "MPV"
-                fullscreen-passthrough-exempt-app "org.kde.krita"
-                fullscreen-passthrough-exempt-app "  "
+                fullscreen-passthrough-app "mpv"
+                fullscreen-passthrough-app "MPV"
+                fullscreen-passthrough-app "org.kde.krita"
+                fullscreen-passthrough-app "  "
             }
             "#,
         );
         assert_eq!(
-            parsed.gestures.fullscreen_passthrough_exempt_apps,
+            parsed.gestures.fullscreen_passthrough_apps,
             vec!["mpv".to_string(), "org.kde.krita".to_string()],
         );
+    }
+
+    #[test]
+    fn gestures_legacy_fullscreen_passthrough_exempt_app_is_ignored() {
+        // Old generated configs may still contain the old directive. It must
+        // parse without error, but must not whitelist the app for passthrough
+        // under the new default (Niri handles fullscreen gestures).
+        let parsed = do_parse(
+            r#"
+            gestures {
+                fullscreen-passthrough-exempt-app "mpv"
+                fullscreen-passthrough-app "org.kde.krita"
+            }
+            "#,
+        );
+        assert_eq!(
+            parsed.gestures.fullscreen_passthrough_apps,
+            vec!["org.kde.krita".to_string()],
+        );
+
+        let legacy_only = do_parse(
+            r#"
+            gestures {
+                fullscreen-passthrough-exempt-app "mpv"
+            }
+            "#,
+        );
+        assert!(legacy_only.gestures.fullscreen_passthrough_apps.is_empty());
     }
 
     #[test]
@@ -2704,7 +2732,7 @@ mod tests {
                 touchscreen_edge_zone_width: None,
                 show_touch_points: Gestures,
                 debug_log: true,
-                fullscreen_passthrough_exempt_apps: [],
+                fullscreen_passthrough_apps: [],
             },
             overview: Overview {
                 zoom: 0.5,

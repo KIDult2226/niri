@@ -672,8 +672,35 @@ struct OverviewGesture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchGesturePreviewKind {
     Close,
+    PinchClose,
     ExitFullscreen,
     EnterFullscreen,
+}
+
+impl TouchGesturePreviewKind {
+    pub fn is_close(self) -> bool {
+        matches!(self, Self::Close | Self::PinchClose)
+    }
+}
+
+/// Snapshot of a live touchscreen close gesture handed off to `ClosingWindow`.
+#[derive(Debug, Clone, Copy)]
+pub struct TouchCloseState {
+    pub progress: f64,
+    pub pinch: bool,
+    pub pivot_frac: Point<f64, Logical>,
+    pub offset: Point<f64, Logical>,
+}
+
+impl Default for TouchCloseState {
+    fn default() -> Self {
+        Self {
+            progress: 0.,
+            pinch: false,
+            pivot_frac: Point::from((0.5, 0.5)),
+            offset: Point::from((0., 0.)),
+        }
+    }
 }
 
 /// Layer of windows to render.
@@ -4231,6 +4258,50 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Update the finger-anchor pivot and live centroid drag delta for pinch-to-close.
+    pub fn set_touch_gesture_pinch_anchor(
+        &mut self,
+        window: &W::Id,
+        pivot_frac: Point<f64, Logical>,
+        drag_delta: Point<f64, Logical>,
+    ) -> bool {
+        let Some(tile) = self
+            .workspaces_mut()
+            .flat_map(|ws| ws.tiles_mut())
+            .find(|tile| tile.window().id() == window)
+        else {
+            return false;
+        };
+        tile.set_touch_gesture_pinch_anchor(pivot_frac, drag_delta);
+        true
+    }
+
+    /// Compute the normalized finger pivot (0.15..=0.85) inside a window on an output.
+    pub fn touch_gesture_pivot_frac(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+        window: &W::Id,
+    ) -> Point<f64, Logical> {
+        if !self.is_overview_open() {
+            if let Some(mon) = self.monitor_for_output(output) {
+                for (tile, tile_pos, _visible) in
+                    mon.active_workspace_ref().tiles_with_render_positions()
+                {
+                    if tile.window().id() == window {
+                        let tile_size = tile.tile_size();
+                        let fx = ((pos_within_output.x - tile_pos.x) / tile_size.w.max(1.))
+                            .clamp(0.15, 0.85);
+                        let fy = ((pos_within_output.y - tile_pos.y) / tile_size.h.max(1.))
+                            .clamp(0.15, 0.85);
+                        return Point::from((fx, fy));
+                    }
+                }
+            }
+        }
+        Point::from((0.5, 0.5))
+    }
+
     /// Read back the visual multiplier `(alpha, scale, offset_y)` for tests.
     #[cfg(test)]
     pub fn touch_gesture_preview_visual(&self, window: &W::Id) -> Option<(f64, f64, f64)> {
@@ -4238,6 +4309,15 @@ impl<W: LayoutElement> Layout<W> {
             .flat_map(|(_, _, ws)| ws.tiles())
             .find(|tile| tile.window().id() == window)
             .map(|tile| tile.touch_gesture_visual())
+    }
+
+    /// Read back the visual offset `(offset_x, offset_y)` for tests.
+    #[cfg(test)]
+    pub fn touch_gesture_preview_offset(&self, window: &W::Id) -> Option<Point<f64, Logical>> {
+        self.workspaces()
+            .flat_map(|(_, _, ws)| ws.tiles())
+            .find(|tile| tile.window().id() == window)
+            .map(|tile| tile.touch_gesture_close_state().offset)
     }
 
     /// Read back the inherited close progress for tests.
@@ -5913,7 +5993,7 @@ impl<W: LayoutElement> Layout<W> {
                 let tile_size = move_.tile.tile_size();
                 let open_origin = move_.tile.open_origin();
                 let open_icon_size = move_.tile.open_icon_size();
-                let close_progress = move_.tile.touch_gesture_close_progress();
+                let touch_close = move_.tile.touch_gesture_close_state();
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5935,7 +6015,7 @@ impl<W: LayoutElement> Layout<W> {
                     blocker,
                     open_origin,
                     open_icon_size,
-                    close_progress,
+                    touch_close,
                 );
                 return;
             }

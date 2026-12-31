@@ -5,6 +5,7 @@
 //! never dispatches to surfaces/layers/dock hot zones, and leaves no stuck state.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use niri_config::Config;
 use niri_ipc::{DockEdge, DockEdgeZone, EdgeGesturePhase, Event};
@@ -86,9 +87,17 @@ fn map_layer(
     namespace: &str,
     rect: Rectangle<i32, Logical>,
 ) -> WlSurface {
-    let layer = f
-        .client(client)
-        .create_layer(None, Layer::Overlay, namespace);
+    map_layer_on(f, client, namespace, rect, Layer::Overlay)
+}
+
+fn map_layer_on(
+    f: &mut Fixture,
+    client: ClientId,
+    namespace: &str,
+    rect: Rectangle<i32, Logical>,
+    layer: Layer,
+) -> WlSurface {
+    let layer = f.client(client).create_layer(None, layer, namespace);
     let surface = layer.surface.clone();
     layer.set_configure_props(LayerConfigureProps {
         anchor: Some(Anchor::Top | Anchor::Left),
@@ -231,41 +240,52 @@ const BOTTOM_OVERVIEW: &str = r#"
 "#;
 
 #[test]
-fn explicit_width_owns_first_touch_inclusive_boundary_and_has_no_click_through() {
+fn explicit_width_boundary_is_passive_and_cancels_only_when_gesture_triggers() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     let start = bottom_boundary();
 
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(
-        !f.niri().touch_edge_swipe_tracker.has_legacy_tracked(),
-        "explicit width must not arm the passive legacy tracker"
-    );
-    assert!(f.niri().touch_swipe_tracker.slots().next().is_none());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
     assert!(!f.niri().touch_input_suspended);
+    let events = client_touch_events(&mut f, app, &surface);
     assert!(
-        f.niri().seat.get_touch().unwrap().is_grabbed() == false,
-        "exclusive owner must not leave a Smithay touch grab"
+        has_down(&events),
+        "boundary touch-down must reach the client until a gesture triggers: {events:?}"
     );
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
     assert!(focus_is(&mut f, id));
 
     touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 10_000);
     assert!(f.niri().touch_edge_overview_output.is_some());
     assert!(f.niri().layout.is_overview_open());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "recognized bottom-edge gesture must cancel the client: {events:?}"
+    );
     assert!(focus_is(&mut f, id));
 
     touch_up(&mut f, slot(0), 20_000);
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
     assert!(f.niri().touch_edge_overview_output.is_none());
     assert!(f.niri().touch_edge_zone_output.is_none());
     assert!(!f.niri().touch_input_suspended);
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(!f.niri().seat.get_touch().unwrap().is_grabbed());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        !has_up(&events),
+        "cancelled touch must not deliver an up: {events:?}"
+    );
 
-    // The next normal touch is not wedged and reaches the client.
+    if f.niri().layout.is_overview_open() {
+        assert!(f.niri().layout.close_overview());
+        f.niri_complete_animations();
+    }
     let normal = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
     touch_down(&mut f, slot(0), normal, 30_000);
     let events = client_touch_events(&mut f, app, &surface);
@@ -318,52 +338,51 @@ fn explicit_width_outside_zone_is_normal_and_not_old_48px() {
 }
 
 #[test]
-fn explicit_width_swallows_secondary_fingers_and_primary_up_keeps_last_contact_owned() {
+fn explicit_width_second_finger_cancels_edge_candidate_and_keeps_client_touches() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     let start = bottom_center();
 
     touch_down(&mut f, slot(0), start, 0);
-    // Three-finger gesture material would normally be recognizable; none enters the other tracker.
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        has_down(&events),
+        "first down must reach client: {events:?}"
+    );
+
+    // A second finger cancels the edge candidate; two fingers stay below the
+    // multi-finger swipe threshold, so both touches remain client-owned.
     touch_down(&mut f, slot(1), Point::from((200., 300.)), 1_000);
-    touch_down(&mut f, slot(2), Point::from((250., 300.)), 2_000);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(f.niri().touch_swipe_tracker.slots().next().is_none());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     assert!(!f.niri().touch_input_suspended);
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
-    assert!(focus_is(&mut f, id));
-
-    // Moving the secondary fingers cannot take over or reach the client.
     touch_motion(&mut f, slot(1), Point::from((120., 180.)), 3_000);
-    touch_motion(&mut f, slot(2), Point::from((480., 180.)), 4_000);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(!f.niri().touch_input_suspended);
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
-
-    // Primary starts Overview.
     touch_motion(&mut f, slot(0), start - Point::from((0., 30.)), 5_000);
-    assert!(f.niri().touch_edge_overview_output.is_some());
+    assert!(!f.niri().layout.is_overview_open());
 
-    // Primary lifts first: Overview ends, but remaining contacts stay swallowed.
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "cancelled edge candidate must not cancel client touches: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Motion { .. })),
+        "secondary finger motion must reach client: {events:?}"
+    );
+
     touch_up(&mut f, slot(0), 6_000);
-    assert!(f.niri().touch_edge_overview_output.is_none());
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
-    assert!(focus_is(&mut f, id));
-
-    // Remaining contacts still cannot reach the client or another recognizer.
-    touch_motion(&mut f, slot(1), Point::from((100., 100.)), 7_000);
     touch_up(&mut f, slot(1), 8_000);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
-    touch_up(&mut f, slot(2), 9_000);
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(f.niri().touch_edge_zone_output.is_none());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(!f.niri().layout.is_overview_open());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(has_up(&events), "touches must lift normally: {events:?}");
     assert!(focus_is(&mut f, id));
 
-    // State is clean for a subsequent normal touch.
     let normal = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
     touch_down(&mut f, slot(0), normal, 10_000);
     let events = client_touch_events(&mut f, app, &surface);
@@ -375,7 +394,7 @@ fn explicit_width_swallows_secondary_fingers_and_primary_up_keeps_last_contact_o
 }
 
 #[test]
-fn explicit_width_cancel_ends_overview_once_and_cleans_exclusive_state() {
+fn explicit_width_cancel_ends_overview_once_and_cleans_edge_state() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
@@ -385,17 +404,35 @@ fn explicit_width_cancel_ends_overview_once_and_cleans_exclusive_state() {
     touch_motion(&mut f, slot(0), start - Point::from((0., 30.)), 10_000);
     assert!(f.niri().touch_edge_overview_output.is_some());
     assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "overview takeover must cancel client touch: {events:?}"
+    );
 
     touch_cancel(&mut f, 20_000);
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
     assert!(f.niri().touch_edge_overview_output.is_none());
     assert!(f.niri().touch_edge_zone_output.is_none());
     assert!(!f.niri().touch_input_suspended);
     assert!(f.niri().touch_swipe_tracker.slots().next().is_none());
     assert!(!f.niri().seat.get_touch().unwrap().is_grabbed());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Up { .. })),
+        "cancelled gesture must not synthesize an up: {events:?}"
+    );
     assert!(focus_is(&mut f, id));
 
+    if f.niri().layout.is_overview_open() {
+        assert!(f.niri().layout.close_overview());
+        f.niri_complete_animations();
+    }
     let normal = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
     touch_down(&mut f, slot(0), normal, 30_000);
     let events = client_touch_events(&mut f, app, &surface);
@@ -422,9 +459,13 @@ fn explicit_width_discrete_action_triggers_once_and_swallows_until_up() {
     let start = Point::from((f64::from(W) / 2., 5.));
 
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     assert!(!is_floating(&mut f, id));
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        has_down(&events),
+        "down must reach client before trigger: {events:?}"
+    );
 
     touch_motion(
         &mut f,
@@ -434,6 +475,13 @@ fn explicit_width_discrete_action_triggers_once_and_swallows_until_up() {
     );
     assert!(is_floating(&mut f, id), "top swipe must fire bound action");
     assert!(focus_is(&mut f, id));
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "triggered top action must cancel client touch: {events:?}"
+    );
 
     // Extra motion is swallowed and cannot fire the action a second time.
     touch_motion(
@@ -443,11 +491,19 @@ fn explicit_width_discrete_action_triggers_once_and_swallows_until_up() {
         20_000,
     );
     assert!(is_floating(&mut f, id), "action must not repeat");
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events.is_empty(),
+        "post-trigger motion must stay swallowed: {events:?}"
+    );
 
     touch_up(&mut f, slot(0), 30_000);
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events.is_empty(),
+        "post-trigger up must stay swallowed: {events:?}"
+    );
 }
 
 #[test]
@@ -468,13 +524,21 @@ fn explicit_width_bound_corner_wins_and_unbound_corner_falls_back_to_edge() {
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     touch_down(&mut f, slot(0), Point::from((3., 3.)), 0);
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(has_down(&events));
     touch_motion(&mut f, slot(0), Point::from((35., 35.)), 10_000);
     assert!(is_floating(&mut f, id), "bound corner must win");
     assert!(
         !f.niri().layout.is_overview_open(),
         "top edge action must not also fire"
     );
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "rooted corner must cancel client: {events:?}"
+    );
     touch_up(&mut f, slot(0), 20_000);
 
     // Unbound top-left corner falls back to the only effective adjacent edge (top).
@@ -490,14 +554,197 @@ fn explicit_width_bound_corner_wins_and_unbound_corner_falls_back_to_edge() {
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     touch_down(&mut f, slot(0), Point::from((3., 3.)), 0);
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(has_down(&events));
     touch_motion(&mut f, slot(0), Point::from((3., 50.)), 10_000);
     assert!(is_floating(&mut f, id), "unbound corner must not be dead");
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "fallback top edge must cancel client: {events:?}"
+    );
     touch_up(&mut f, slot(0), 20_000);
 }
 
 #[test]
-fn overlay_layer_owns_edge_touch_over_explicit_zone_and_dock_hot_zone() {
+fn bound_corner_competes_with_virtual_keyboard_layer_but_normal_keys_stay_with_keyboard() {
+    let mut f = setup_with(
+        r#"
+        touchscreen-corner-swipe {
+            bottom-right { toggle-overview; }
+        }
+        "#,
+    );
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let keyboard_client = f.add_client();
+    let keyboard_surface = map_layer(
+        &mut f,
+        keyboard_client,
+        "dms:plugins:virtualKeyboard",
+        Rectangle::new(Point::from((0, 0)), (W as i32, H as i32).into()),
+    );
+    f.niri_complete_animations();
+
+    // A bound bottom-right corner swipe must be able to compete with the Dux virtual
+    // keyboard layer covering the bottom-right screen corner.
+    let start = Point::from((f64::from(W) - 3., f64::from(H) - 3.));
+    touch_down(&mut f, slot(0), start, 0);
+    assert!(
+        f.niri().touch_edge_swipe_tracker.has_legacy_tracked(),
+        "bound corner must arm alongside the keyboard layer"
+    );
+    touch_motion(
+        &mut f,
+        slot(0),
+        Point::from((f64::from(W) - 30., f64::from(H) - 30.)),
+        10_000,
+    );
+    assert!(
+        f.niri().layout.is_overview_open(),
+        "bound corner action must fire even with virtualKeyboard underneath"
+    );
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "corner takeover must cancel the keyboard touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 20_000);
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+
+    assert!(f.niri().layout.close_overview());
+    f.niri_complete_animations();
+
+    // Normal keyboard touches outside the corner zone still go to the keyboard.
+    let key = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
+    touch_down(&mut f, slot(0), key, 30_000);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        has_down(&events),
+        "normal virtual keyboard key must receive touch down: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 40_000);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        has_up(&events),
+        "normal virtual keyboard key must receive touch up: {events:?}"
+    );
+    assert!(!f.niri().layout.is_overview_open());
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn unbound_corner_and_virtual_keyboard_taps_pass_through() {
+    let mut f = setup_with(
+        r#"
+        touchscreen-corner-swipe {
+            top-left { toggle-overview; }
+        }
+        "#,
+    );
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let keyboard_client = f.add_client();
+    let keyboard_surface = map_layer(
+        &mut f,
+        keyboard_client,
+        "dms:plugins:virtualKeyboard",
+        Rectangle::new(Point::from((0, 0)), (W as i32, H as i32).into()),
+    );
+    f.niri_complete_animations();
+
+    // An unbound bottom-right corner tap (no movement) must pass to the keyboard.
+    let corner = Point::from((f64::from(W) - 3., f64::from(H) - 3.));
+    touch_down(&mut f, slot(0), corner, 0);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        has_down(&events),
+        "keyboard must receive touch down on an unbound corner tap: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 10_000);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        has_up(&events),
+        "keyboard must receive touch up on an unbound corner tap: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "unbound corner tap must not cancel keyboard touch: {events:?}"
+    );
+    assert!(!f.niri().layout.is_overview_open());
+
+    // A normal center key tap also stays with the keyboard.
+    let key = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
+    touch_down(&mut f, slot(0), key, 20_000);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(
+        has_down(&events),
+        "key down must reach keyboard: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 30_000);
+    let events = client_touch_events(&mut f, keyboard_client, &keyboard_surface);
+    assert!(has_up(&events), "key up must reach keyboard: {events:?}");
+    assert!(!f.niri().layout.is_overview_open());
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn bound_corner_competes_with_arbitrary_overlay_layers() {
+    let mut f = setup_with(
+        r#"
+        touchscreen-corner-swipe {
+            bottom-right { toggle-overview; }
+        }
+        "#,
+    );
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let layer_client = f.add_client();
+    let layer_surface = map_layer(
+        &mut f,
+        layer_client,
+        "test-overlay",
+        Rectangle::new(Point::from((0, 0)), (W as i32, H as i32).into()),
+    );
+    f.niri_complete_animations();
+
+    let start = Point::from((f64::from(W) - 3., f64::from(H) - 3.));
+    touch_down(&mut f, slot(0), start, 0);
+    assert!(
+        f.niri().touch_edge_swipe_tracker.has_legacy_tracked(),
+        "edge hot zone must compete above arbitrary overlay layers"
+    );
+    let events = client_touch_events(&mut f, layer_client, &layer_surface);
+    assert!(
+        has_down(&events),
+        "layer still receives touch down: {events:?}"
+    );
+    touch_motion(
+        &mut f,
+        slot(0),
+        Point::from((f64::from(W) - 30., f64::from(H) - 30.)),
+        10_000,
+    );
+    assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, layer_client, &layer_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "recognized corner must cancel overlay touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 20_000);
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn edge_hot_zone_competes_above_overlay_layer_but_tap_still_passes() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, _app_surface) = map_window(&mut f, app);
@@ -510,9 +757,8 @@ fn overlay_layer_owns_edge_touch_over_explicit_zone_and_dock_hot_zone() {
     );
     f.niri_complete_animations();
 
-    // A full-width dock hot zone exists, but the layer-shell surface under the finger owns
-    // the touch: layer surfaces (dock peek strip, top bar) take priority over the compositor
-    // edge hot zone so the surface under the finger keeps receiving input.
+    // A full-width dock hot zone exists, and a layer covers the bottom edge, but
+    // the compositor hot zone still competes; a short tap is left with the layer.
     let owner = Rc::new(());
     let output_name = f.niri_output(1).name();
     f.niri().set_dock_edge_zones(
@@ -527,47 +773,53 @@ fn overlay_layer_owns_edge_touch_over_explicit_zone_and_dock_hot_zone() {
 
     let start = bottom_center();
     touch_down(&mut f, slot(0), start, 0);
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &_app_surface).is_empty());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
     assert!(
         has_down(&events),
-        "overlay layer must own the edge touch: {events:?}"
+        "overlay layer must still receive touch down: {events:?}"
     );
     assert!(focus_is(&mut f, id));
-
-    touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 10_000);
-    assert!(f.niri().touch_edge_overview_output.is_none());
-    assert!(!f.niri().layout.is_overview_open());
-    touch_up(&mut f, slot(0), 20_000);
+    touch_up(&mut f, slot(0), 1_000);
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
     assert!(
         has_up(&events),
-        "overlay layer must receive the up: {events:?}"
+        "tap up must reach overlay layer: {events:?}"
     );
-    assert!(f.niri().touch_edge_overview_output.is_none());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "short tap must not be cancelled: {events:?}"
+    );
+    assert!(!f.niri().layout.is_overview_open());
 
-    // Normal touches elsewhere keep going to the layer as well.
-    let normal = Point::from((f64::from(W) / 2., f64::from(H) / 2.));
-    touch_down(&mut f, slot(0), normal, 30_000);
+    // A real bottom-edge swipe over the same layer triggers and cancels the layer.
+    touch_down(&mut f, slot(0), start, 10_000);
+    let events = client_touch_events(&mut f, layer_client, &layer_surface);
+    assert!(has_down(&events));
+    touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 20_000);
+    assert!(f.niri().touch_edge_overview_output.is_some());
+    assert!(f.niri().layout.is_overview_open());
     let events = client_touch_events(&mut f, layer_client, &layer_surface);
     assert!(
-        has_down(&events),
-        "layer must receive normal touch: {events:?}"
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "edge swipe takeover must cancel overlay layer: {events:?}"
     );
-    touch_up(&mut f, slot(0), 40_000);
-    let events = client_touch_events(&mut f, layer_client, &layer_surface);
-    assert!(has_up(&events), "layer must receive normal up: {events:?}");
+    touch_up(&mut f, slot(0), 30_000);
+    assert!(f.niri().touch_edge_overview_output.is_none());
     assert!(focus_is(&mut f, id));
 }
 
 #[test]
-fn explicit_width_still_owns_bottom_where_no_layer_surface_covers() {
+fn explicit_width_bottom_competes_passively_where_no_layer_surface_covers() {
     let mut f = setup_with(BOTTOM_OVERVIEW);
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     let layer_client = f.add_client();
-    // A layer that stops above the bottom edge does not take the edge touch.
+    // A layer that stops above the bottom edge does not interact with the edge touch.
     let layer_surface = map_layer(
         &mut f,
         layer_client,
@@ -578,13 +830,24 @@ fn explicit_width_still_owns_bottom_where_no_layer_surface_covers() {
 
     let start = bottom_center();
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        has_down(&events),
+        "down must reach window until gesture: {events:?}"
+    );
     assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
 
     touch_motion(&mut f, slot(0), start - Point::from((0., 20.)), 10_000);
     assert!(f.niri().touch_edge_overview_output.is_some());
     assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "gesture must cancel the client: {events:?}"
+    );
     assert!(client_touch_events(&mut f, layer_client, &layer_surface).is_empty());
     touch_up(&mut f, slot(0), 20_000);
     assert!(f.niri().touch_edge_overview_output.is_none());
@@ -592,8 +855,20 @@ fn explicit_width_still_owns_bottom_where_no_layer_surface_covers() {
 }
 
 #[test]
-fn explicit_width_beats_corner_resize_grip() {
-    let mut f = setup_with_extra_layout(BOTTOM_OVERVIEW, "touch-resize-handles");
+fn bound_corner_gesture_beats_corner_resize_grip() {
+    let mut f = setup_with_extra_layout(
+        r#"
+        touchscreen-edge-zone-width 12
+        touchscreen-edge-swipe {
+            continuous-overview false
+            bottom { toggle-overview; }
+        }
+        touchscreen-corner-swipe {
+            bottom-left { toggle-overview; }
+        }
+        "#,
+        "touch-resize-handles",
+    );
     let app = f.add_client();
     let (id, surface) = map_window(&mut f, app);
     let (pos, size) = tile_pos_size(&mut f, id);
@@ -606,26 +881,35 @@ fn explicit_width_beats_corner_resize_grip() {
             grip_rect.loc.x + grip_rect.size.w / 2.,
             grip_rect.loc.y + grip_rect.size.h / 2.,
         ));
-    // The bottom-left grip center is 10px from both edges, inside the 12px reserved zone.
     assert!(start.y >= f64::from(H) - ZONE);
     let before = size.w;
 
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        has_down(&events),
+        "down must reach window before trigger: {events:?}"
+    );
 
-    // A horizontal drag would start a grip resize in the normal path; exclusive ownership
-    // must swallow it instead.
-    touch_motion(&mut f, slot(0), start + Point::from((50., 0.)), 10_000);
+    // A recognized diagonal corner gesture must beat the resize grip candidate.
+    touch_motion(&mut f, slot(0), start + Point::from((30., -30.)), 10_000);
+    assert!(f.niri().layout.is_overview_open());
     let (_, after_size) = tile_pos_size(&mut f, id);
     assert_eq!(
         after_size.w, before,
-        "exclusive hot zone must beat resize grip"
+        "corner gesture must win over resize grip"
     );
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "corner gesture must cancel the client touch: {events:?}"
+    );
 
     touch_up(&mut f, slot(0), 20_000);
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
 }
 
 #[test]
@@ -791,7 +1075,7 @@ fn explicit_width_config_hot_reload_locks_started_gesture_and_applies_to_next() 
     let start = bottom_center();
 
     touch_down(&mut f, slot(0), start, 0);
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
 
     // Hot-reload to a disabled width and a different action while the stroke is active.
     let reloaded = config_for(
@@ -809,14 +1093,24 @@ fn explicit_width_config_hot_reload_locks_started_gesture_and_applies_to_next() 
     touch_motion(&mut f, slot(0), start - Point::from((0., 30.)), 10_000);
     assert!(f.niri().touch_edge_overview_output.is_some());
     assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "locked stroke must cancel client: {events:?}"
+    );
     touch_up(&mut f, slot(0), 20_000);
     assert!(f.niri().touch_edge_overview_output.is_none());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
     assert!(focus_is(&mut f, id));
+    if f.niri().layout.is_overview_open() {
+        assert!(f.niri().layout.close_overview());
+        f.niri_complete_animations();
+    }
 
-    // The next touch uses the reloaded width 0: no reservation, normal delivery.
+    // The next touch uses the reloaded width 0: no edge reservation, normal delivery.
     touch_down(&mut f, slot(0), start, 30_000);
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
     let events = client_touch_events(&mut f, app, &surface);
     assert!(
         has_down(&events),
@@ -841,6 +1135,9 @@ fn explicit_width_locks_discrete_action_snapshot_across_config_reload() {
     let start = Point::from((f64::from(W) / 2., 5.));
 
     touch_down(&mut f, slot(0), start, 0);
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(has_down(&events));
     let reloaded = config_for(
         r#"
         touchscreen-edge-zone-width 0
@@ -867,8 +1164,15 @@ fn explicit_width_locks_discrete_action_snapshot_across_config_reload() {
         !f.niri().layout.is_overview_open(),
         "reloaded action must not run"
     );
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "locked action must cancel client: {events:?}"
+    );
     touch_up(&mut f, slot(0), 20_000);
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
 }
 
 #[test]
@@ -885,6 +1189,13 @@ fn continuous_overview_gate_abort_emits_one_end_and_keeps_swallowing() {
     touch_down(&mut f, slot(0), start, 0);
     touch_motion(&mut f, slot(0), start - Point::from((0., 30.)), 10_000);
     assert_eq!(progress_phases(&rx), vec![EdgeGesturePhase::Begin]);
+    let events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "overview takeover must cancel client: {events:?}"
+    );
 
     // A security/lock gate change mid-stroke aborts and settles once.
     let locker = f.add_client();
@@ -900,17 +1211,146 @@ fn continuous_overview_gate_abort_emits_one_end_and_keeps_swallowing() {
     touch_motion(&mut f, slot(0), start - Point::from((0., 40.)), 20_000);
     assert_eq!(progress_phases(&rx), vec![EdgeGesturePhase::End]);
     assert!(f.niri().touch_edge_overview_output.is_none());
-    assert!(f.niri().touch_edge_swipe_tracker.exclusive_active());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    assert!(f.niri().seat.get_touch().unwrap().is_grabbed());
     let events = client_touch_events(&mut f, app, &surface);
     assert!(
         events.is_empty(),
-        "aborted exclusive stroke must stay swallowed: {events:?}"
+        "aborted stroke must stay swallowed: {events:?}"
     );
 
     touch_up(&mut f, slot(0), 30_000);
     assert!(progress_phases(&rx).is_empty(), "no duplicate End");
-    assert!(!f.niri().touch_edge_swipe_tracker.exclusive_active());
-    assert!(client_touch_events(&mut f, app, &surface).is_empty());
+    assert!(!f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    assert!(!f.niri().seat.get_touch().unwrap().is_grabbed());
+    assert!(!has_up(&client_touch_events(&mut f, app, &surface)));
+    assert!(focus_is(&mut f, id));
+}
+
+fn edge_gesture_hints(rx: &async_channel::Receiver<Event>) -> Vec<(String, DockEdge, String)> {
+    let mut hints = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::EdgeGestureHint { output, zone, hint } = event {
+            hints.push((output, zone, hint));
+        }
+    }
+    hints
+}
+
+fn swipe_down_from_top(
+    f: &mut Fixture,
+    client: ClientId,
+    surface: &WlSurface,
+    x: f64,
+    time: u64,
+) -> Vec<TouchEvent> {
+    let start = Point::from((x, 3.));
+    touch_down(f, slot(0), start, time);
+    touch_motion(f, slot(0), Point::from((x, 60.)), time + 10_000);
+    let events = client_touch_events(f, client, surface);
+    touch_up(f, slot(0), time + 20_000);
+    events
+}
+
+#[test]
+fn fullscreen_top_edge_double_swipe_confirms_and_reveals_with_2s_window() {
+    let mut f = setup_with("");
+    let server = IpcServer::start(&f.niri().event_loop, None).unwrap();
+    let rx = server.test_event_subscription();
+    f.niri().ipc_server = Some(server);
+    f.niri_state().ipc_keyboard_layouts_changed();
+    let app = f.add_client();
+    let (id, surface) = map_window(&mut f, app);
+    let output = f.niri_output(1).name();
+
+    // Non-fullscreen: the top edge stays inert and never arms or emits hints.
+    let events = swipe_down_from_top(&mut f, app, &surface, f64::from(W) / 4., 0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "non-fullscreen top swipe must not be taken over: {events:?}"
+    );
+    assert!(edge_gesture_hints(&rx).is_empty());
+    assert!(f.niri().fullscreen_top_bar_armed.is_none());
+
+    // Fullscreen: the first swipe confirms (does not spawn panels); the second swipe
+    // within 2s asks Dux to reveal the top bar for 5 seconds.
+    let window_id = f.niri().layout.windows().next().unwrap().1.window.clone();
+    f.niri().layout.toggle_fullscreen(&window_id);
+    assert!(f.niri().layout.focused_window_is_fullscreen());
+
+    let events = swipe_down_from_top(&mut f, app, &surface, f64::from(W) / 4., 100_000);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "first top swipe must swallow the client touch: {events:?}"
+    );
+    assert_eq!(
+        edge_gesture_hints(&rx),
+        vec![(
+            output.clone(),
+            DockEdge::Top,
+            "fullscreen-bar-confirm".into()
+        )]
+    );
+    assert!(f.niri().fullscreen_top_bar_armed.is_some());
+
+    // Left/right halves no longer matter: swipe the other half for the reveal.
+    let events = swipe_down_from_top(&mut f, app, &surface, f64::from(W) * 3. / 4., 200_000);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "second top swipe must swallow the client touch: {events:?}"
+    );
+    assert_eq!(
+        edge_gesture_hints(&rx),
+        vec![(
+            output.clone(),
+            DockEdge::Top,
+            "fullscreen-bar-reveal".into()
+        )]
+    );
+    assert!(f.niri().fullscreen_top_bar_armed.is_none());
+
+    // The reveal consumes the armed window; the next swipe starts a fresh pair.
+    let _ = swipe_down_from_top(&mut f, app, &surface, f64::from(W) / 4., 300_000);
+    assert_eq!(
+        edge_gesture_hints(&rx),
+        vec![(
+            output.clone(),
+            DockEdge::Top,
+            "fullscreen-bar-confirm".into()
+        )]
+    );
+    assert!(f.niri().fullscreen_top_bar_armed.is_some());
+
+    // An expired arm re-arms as a fresh first swipe instead of revealing.
+    let (armed_output, _) = f.niri().fullscreen_top_bar_armed.clone().unwrap();
+    f.niri().fullscreen_top_bar_armed =
+        Some((armed_output, Instant::now() - Duration::from_millis(2001)));
+    let _ = swipe_down_from_top(&mut f, app, &surface, f64::from(W) / 4., 400_000);
+    assert_eq!(
+        edge_gesture_hints(&rx),
+        vec![(
+            output.clone(),
+            DockEdge::Top,
+            "fullscreen-bar-confirm".into()
+        )]
+    );
+    let (_, armed_at) = f.niri().fullscreen_top_bar_armed.clone().unwrap();
+    assert!(armed_at.elapsed() < Duration::from_millis(1000));
+
+    // And the next swipe within the new window reveals.
+    let _ = swipe_down_from_top(&mut f, app, &surface, f64::from(W) / 4., 500_000);
+    assert_eq!(
+        edge_gesture_hints(&rx),
+        vec![(output, DockEdge::Top, "fullscreen-bar-reveal".into())]
+    );
+    assert!(f.niri().fullscreen_top_bar_armed.is_none());
+    assert!(!f.niri().layout.is_overview_open());
     assert!(focus_is(&mut f, id));
 }
 
@@ -963,4 +1403,253 @@ fn continuous_overview_begin_has_exactly_one_end_on_up_cancel_and_legacy_cancel(
     touch_cancel(&mut f, 20_000);
     assert_eq!(progress_phases(&rx), vec![EdgeGesturePhase::End]);
     assert!(progress_phases(&rx).is_empty());
+}
+
+#[test]
+fn bar_and_dock_taps_pass_through_to_layers() {
+    let mut f = setup_with("");
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let bar_client = f.add_client();
+    let bar_surface = map_layer_on(
+        &mut f,
+        bar_client,
+        "dms:bar",
+        Rectangle::new(Point::from((0, 0)), (W as i32, 48).into()),
+        Layer::Top,
+    );
+    let dock_client = f.add_client();
+    let dock_surface = map_layer_on(
+        &mut f,
+        dock_client,
+        "dms:dock",
+        Rectangle::new(Point::from((0, (H - 48) as i32)), (W as i32, 48).into()),
+        Layer::Top,
+    );
+    f.niri_complete_animations();
+
+    // Tap the top bar center: the touch must reach Dux and never be cancelled.
+    let bar_point = Point::from((f64::from(W) / 2., 10.));
+    touch_down(&mut f, slot(0), bar_point, 0);
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(has_down(&events), "bar tap must receive down: {events:?}");
+    touch_up(&mut f, slot(0), 10_000);
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(has_up(&events), "bar tap must receive up: {events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "bar tap must not be cancelled: {events:?}"
+    );
+    assert!(!f.niri().layout.is_overview_open());
+
+    // Tap a bottom dock icon (inside the bottom edge hot zone): goes to Dux.
+    let dock_point = Point::from((f64::from(W) / 2., f64::from(H) - 10.));
+    touch_down(&mut f, slot(0), dock_point, 20_000);
+    assert!(
+        f.niri().touch_edge_swipe_tracker.has_legacy_tracked(),
+        "bottom hot zone competes while the touch is still pending"
+    );
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(has_down(&events), "dock tap must receive down: {events:?}");
+    touch_up(&mut f, slot(0), 30_000);
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(has_up(&events), "dock tap must receive up: {events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "dock tap must not be cancelled: {events:?}"
+    );
+    assert!(!f.niri().layout.is_overview_open());
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn edge_and_corner_swipes_starting_on_bar_and_dock_still_trigger() {
+    let mut f = setup_with(
+        r#"
+        touchscreen-corner-swipe {
+            top-right { toggle-overview; }
+            bottom-left { toggle-overview; }
+        }
+        "#,
+    );
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let bar_client = f.add_client();
+    let bar_surface = map_layer_on(
+        &mut f,
+        bar_client,
+        "dms:bar",
+        Rectangle::new(Point::from((0, 0)), (W as i32, 48).into()),
+        Layer::Top,
+    );
+    let dock_client = f.add_client();
+    let dock_surface = map_layer_on(
+        &mut f,
+        dock_client,
+        "dms:dock",
+        Rectangle::new(Point::from((0, (H - 48) as i32)), (W as i32, 48).into()),
+        Layer::Top,
+    );
+    f.niri_complete_animations();
+
+    // Left edge swipe starting on the bar layer must still scroll columns.
+    let left = Point::from((5., 10.));
+    touch_down(&mut f, slot(0), left, 0);
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(has_down(&events));
+    touch_motion(&mut f, slot(0), left + Point::from((30., 0.)), 10_000);
+    assert!(f.niri().touch_edge_swipe_tracker.active_edge_scroll());
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "left edge gesture must cancel bar touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 20_000);
+
+    // Right edge swipe starting on the dock layer must also scroll columns.
+    let right = Point::from((f64::from(W) - 5., f64::from(H) - 10.));
+    touch_down(&mut f, slot(0), right, 30_000);
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(has_down(&events));
+    touch_motion(&mut f, slot(0), right - Point::from((30., 0.)), 40_000);
+    assert!(f.niri().touch_edge_swipe_tracker.active_edge_scroll());
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "right edge gesture must cancel dock touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 50_000);
+
+    // Top-right corner swipe starting on the bar must trigger its bound corner action.
+    let top_right = Point::from((f64::from(W) - 3., 3.));
+    touch_down(&mut f, slot(0), top_right, 60_000);
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(has_down(&events));
+    touch_motion(
+        &mut f,
+        slot(0),
+        Point::from((f64::from(W) - 30., 30.)),
+        70_000,
+    );
+    assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, bar_client, &bar_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "top-right corner must cancel bar touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 80_000);
+    assert!(f.niri().layout.close_overview());
+    f.niri_complete_animations();
+
+    // Bottom-left corner swipe starting on the dock must trigger its bound action.
+    let bottom_left = Point::from((3., f64::from(H) - 3.));
+    touch_down(&mut f, slot(0), bottom_left, 90_000);
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(has_down(&events));
+    touch_motion(
+        &mut f,
+        slot(0),
+        Point::from((30., f64::from(H) - 30.)),
+        100_000,
+    );
+    assert!(f.niri().layout.is_overview_open());
+    let events = client_touch_events(&mut f, dock_client, &dock_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "bottom-left corner must cancel dock touch: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 110_000);
+    assert!(focus_is(&mut f, id));
+}
+
+#[test]
+fn transfer_shelf_panel_owns_left_right_edges_but_top_edge_still_competes() {
+    let mut f = setup_with("");
+    let app = f.add_client();
+    let (id, _app_surface) = map_window(&mut f, app);
+    let shelf_client = f.add_client();
+    let shelf_surface = map_layer(
+        &mut f,
+        shelf_client,
+        "dms-transferShelf-panel",
+        Rectangle::new(Point::from((0, 0)), (W as i32, H as i32).into()),
+    );
+    f.niri_complete_animations();
+
+    // Right/left edge touches landing on the Transfer Shelf panel are kept by the
+    // layer (card + drag handle share one namespace in current Dux).
+    for (time, start, end) in [
+        (
+            0,
+            Point::from((f64::from(W) - 3., f64::from(H) / 2.)),
+            Point::from((f64::from(W) - 35., f64::from(H) / 2.)),
+        ),
+        (
+            20_000,
+            Point::from((3., f64::from(H) / 2.)),
+            Point::from((35., f64::from(H) / 2.)),
+        ),
+    ] {
+        touch_down(&mut f, slot(0), start, time);
+        assert!(
+            !f.niri().touch_edge_swipe_tracker.has_legacy_tracked(),
+            "transferShelf panel must keep left/right edge touches"
+        );
+        let events = client_touch_events(&mut f, shelf_client, &shelf_surface);
+        assert!(
+            has_down(&events),
+            "shelf layer must receive down: {events:?}"
+        );
+        touch_motion(&mut f, slot(0), end, time + 10_000);
+        let events = client_touch_events(&mut f, shelf_client, &shelf_surface);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TouchEvent::Cancel)),
+            "shelf left/right drag must not be cancelled: {events:?}"
+        );
+        touch_up(&mut f, slot(0), time + 20_000);
+        let events = client_touch_events(&mut f, shelf_client, &shelf_surface);
+        assert!(has_up(&events), "shelf layer must receive up: {events:?}");
+    }
+
+    // Fullscreen top edge center is not in the left/right exception: the double-swipe
+    // top-bar hint still competes over the same full-output panel layer.
+    let window_id = f.niri().layout.windows().next().unwrap().1.window.clone();
+    f.niri().layout.toggle_fullscreen(&window_id);
+    assert!(f.niri().layout.focused_window_is_fullscreen());
+    let start = Point::from((f64::from(W) / 2., 3.));
+    touch_down(&mut f, slot(0), start, 60_000);
+    assert!(f.niri().touch_edge_swipe_tracker.has_legacy_tracked());
+    let events = client_touch_events(&mut f, shelf_client, &shelf_surface);
+    assert!(has_down(&events));
+    touch_motion(
+        &mut f,
+        slot(0),
+        Point::from((f64::from(W) / 2., 60.)),
+        70_000,
+    );
+    assert!(f.niri().fullscreen_top_bar_armed.is_some());
+    let events = client_touch_events(&mut f, shelf_client, &shelf_surface);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "top edge takeover must cancel shelf layer: {events:?}"
+    );
+    touch_up(&mut f, slot(0), 80_000);
+    assert!(focus_is(&mut f, id));
 }

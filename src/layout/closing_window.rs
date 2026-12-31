@@ -14,6 +14,7 @@ use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
+use super::TouchCloseState;
 use crate::animation::Animation;
 use crate::niri_render_elements;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
@@ -56,9 +57,9 @@ pub struct ClosingWindow {
     /// The closing animation.
     anim_state: AnimationState,
 
-    /// Progress inherited from a live touch-close gesture (0..1) so the closing
-    /// animation continues seamlessly without flashing back to 100%.
-    initial_progress: f64,
+    /// Snapshot of a live touch-close gesture (progress, pinch flag, finger pivot & offset)
+    /// so the closing animation continues seamlessly without flashing or jumping.
+    touch_close: TouchCloseState,
 
     /// Launch point captured when the window opened, in output-local logical coordinates.
     open_origin: Option<Point<f64, Logical>>,
@@ -120,10 +121,11 @@ impl ClosingWindow {
             blocker,
             anim,
             open_origin,
-            0.,
+            TouchCloseState::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_progress<E: RenderElement<GlesRenderer>>(
         renderer: &mut GlesRenderer,
         snapshot: RenderSnapshot<E, E>,
@@ -133,9 +135,9 @@ impl ClosingWindow {
         blocker: TransactionBlocker,
         anim: Animation,
         open_origin: Option<Point<f64, Logical>>,
-        initial_progress: f64,
+        mut touch_close: TouchCloseState,
     ) -> anyhow::Result<Self> {
-        let initial_progress = initial_progress.clamp(0., 0.99);
+        touch_close.progress = touch_close.progress.clamp(0., 0.99);
         let _span = tracy_client::span!("ClosingWindow::new");
 
         let mut render_to_texture = |elements: Vec<E>| -> anyhow::Result<_> {
@@ -187,7 +189,7 @@ impl ClosingWindow {
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
             anim_state: AnimationState::new(blocker, anim),
-            initial_progress,
+            touch_close,
             random_seed: fastrand::f32(),
             open_origin,
             icon_size: 48.0,
@@ -204,7 +206,7 @@ impl ClosingWindow {
         match &mut self.anim_state {
             AnimationState::Waiting { blocker, anim } => {
                 if blocker.state() != BlockerState::Pending {
-                    let anim = anim.restarted(self.initial_progress, 1., 0.);
+                    let anim = anim.restarted(self.touch_close.progress, 1., 0.);
                     self.anim_state = AnimationState::Animating(anim);
                 }
             }
@@ -239,11 +241,32 @@ impl ClosingWindow {
 
         let anim = match &self.anim_state {
             AnimationState::Waiting { .. } => {
-                let p = self.initial_progress.clamp(0., 1.);
-                let (alpha, scale_factor, offset_y) = if p > 0. {
-                    ((1. - 0.85 * p).max(0.08) as f32, 1. - 0.28 * p, 48. * p)
+                let p = self.touch_close.progress.clamp(0., 1.);
+                let (alpha, scale_factor, pivot, extra_offset) = if self.touch_close.pinch && p > 0.
+                {
+                    (
+                        (1. - 0.16 * p * p).clamp(0.84, 1.) as f32,
+                        (1. - 0.74 * p).max(0.24),
+                        Point::from((
+                            self.geo_size.w * self.touch_close.pivot_frac.x,
+                            self.geo_size.h * self.touch_close.pivot_frac.y,
+                        )),
+                        self.touch_close.offset,
+                    )
+                } else if p > 0. {
+                    (
+                        (1. - 0.85 * p).max(0.08) as f32,
+                        1. - 0.28 * p,
+                        self.geo_size.to_point().downscale(2.),
+                        Point::from((0., 48. * p)),
+                    )
                 } else {
-                    (1., 1., 0.)
+                    (
+                        1.,
+                        1.,
+                        self.geo_size.to_point().downscale(2.),
+                        Point::from((0., 0.)),
+                    )
                 };
                 let elem = TextureRenderElement::from_texture_buffer(
                     buffer.clone(),
@@ -255,16 +278,14 @@ impl ClosingWindow {
                 );
 
                 let elem = PrimaryGpuTextureRenderElement(elem);
-                let center = self.geo_size.to_point().downscale(2.);
                 let elem = RescaleRenderElement::from_element(
                     elem,
-                    (center - offset).to_physical_precise_round(scale),
+                    (pivot - offset).to_physical_precise_round(scale),
                     scale_factor,
                 );
 
-                let mut location = self.pos + offset;
+                let mut location = self.pos + offset + extra_offset;
                 location.x -= view_rect.loc.x;
-                location.y += offset_y;
                 let elem = RelocateRenderElement::from_element(
                     elem,
                     location.to_physical_precise_round(scale),
@@ -278,6 +299,45 @@ impl ClosingWindow {
 
         let progress = anim.value();
         let clamped_progress = anim.clamped_value().clamp(0., 1.);
+
+        if self.touch_close.pinch && self.touch_close.progress > 0. {
+            let p0 = self.touch_close.progress.clamp(0., 0.99);
+            let t = ((clamped_progress - p0) / (1. - p0).max(0.01)).clamp(0., 1.);
+            let e = super::open_morph::emphasized(t);
+            let start_scale = (1. - 0.74 * p0).max(0.24);
+            let end_scale = 0.06;
+            let scale_factor = start_scale + (end_scale - start_scale) * e;
+            let start_alpha = (1. - 0.16 * p0 * p0).clamp(0.84, 1.);
+            let alpha = (start_alpha * (1. - e * e)).clamp(0., 1.) as f32;
+
+            let elem = TextureRenderElement::from_texture_buffer(
+                buffer.clone(),
+                Point::from((0., 0.)),
+                alpha,
+                None,
+                None,
+                Kind::Unspecified,
+            );
+            let elem = PrimaryGpuTextureRenderElement(elem);
+            let pivot = Point::from((
+                self.geo_size.w * self.touch_close.pivot_frac.x,
+                self.geo_size.h * self.touch_close.pivot_frac.y,
+            ));
+            let elem = RescaleRenderElement::from_element(
+                elem,
+                (pivot - offset).to_physical_precise_round(scale),
+                scale_factor,
+            );
+
+            let mut location = self.pos + offset + self.touch_close.offset;
+            location.x -= view_rect.loc.x;
+            let elem = RelocateRenderElement::from_element(
+                elem,
+                location.to_physical_precise_round(scale),
+                Relocate::Relative,
+            );
+            return Some(elem.into());
+        }
 
         if Shaders::get(ctx.renderer)
             .program(ProgramType::Close)

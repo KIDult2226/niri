@@ -5457,6 +5457,8 @@ fn touch_gesture_preview_tracks_progress_and_clears() {
         (TouchGesturePreviewKind::Close, 0.25),
         (TouchGesturePreviewKind::Close, 0.9),
         (TouchGesturePreviewKind::Close, 0.4),
+        (TouchGesturePreviewKind::PinchClose, 0.25),
+        (TouchGesturePreviewKind::PinchClose, 0.8),
         (TouchGesturePreviewKind::ExitFullscreen, 0.6),
         (TouchGesturePreviewKind::EnterFullscreen, 0.3),
     ] {
@@ -5471,6 +5473,12 @@ fn touch_gesture_preview_tracks_progress_and_clears() {
                 assert!(alpha < 1.0 && alpha >= 0.08);
                 assert!(scale < 1.0 && scale > 0.7);
                 assert!(offset_y > 0.0);
+                assert_eq!(layout.touch_gesture_close_progress(&id), Some(progress));
+            }
+            TouchGesturePreviewKind::PinchClose => {
+                assert!(alpha >= 0.84 && alpha <= 1.0);
+                assert!(scale < 1.0 - 0.5 * progress && scale >= 0.24);
+                assert_eq!(offset_y, 0.0);
                 assert_eq!(layout.touch_gesture_close_progress(&id), Some(progress));
             }
             TouchGesturePreviewKind::ExitFullscreen => {
@@ -5488,6 +5496,18 @@ fn touch_gesture_preview_tracks_progress_and_clears() {
         }
     }
 
+    // Pinch-close anchor tracks finger centroid drift scaled by sqrt(progress) and resets on clear.
+    assert!(layout.set_touch_gesture_preview(&id, TouchGesturePreviewKind::PinchClose, 0.25));
+    assert!(layout.set_touch_gesture_pinch_anchor(
+        &id,
+        Point::from((0.3, 0.7)),
+        Point::from((40.0, -20.0)),
+    ));
+    let off = layout.touch_gesture_preview_offset(&id).unwrap();
+    let expected_follow = 0.85 * 0.25_f64.sqrt();
+    assert!((off.x - 40.0 * expected_follow).abs() < 1e-6);
+    assert!((off.y - -20.0 * expected_follow).abs() < 1e-6);
+
     // Holding a committed close preview keeps progress intact for handoff to ClosingWindow.
     assert!(layout.set_touch_gesture_preview(&id, TouchGesturePreviewKind::Close, 0.55));
     layout.hold_touch_gesture_close_commit(&id);
@@ -5502,7 +5522,14 @@ fn touch_gesture_preview_tracks_progress_and_clears() {
     layout.cancel_touch_gesture_preview(&id);
     layout.clear_touch_gesture_preview(&id);
     assert_eq!(layout.touch_gesture_preview_state(&id), None);
-    assert_eq!(layout.touch_gesture_preview_visual(&id), Some((1.0, 1.0, 0.0)));
+    assert_eq!(
+        layout.touch_gesture_preview_visual(&id),
+        Some((1.0, 1.0, 0.0))
+    );
+    assert_eq!(
+        layout.touch_gesture_preview_offset(&id),
+        Some(Point::from((0.0, 0.0)))
+    );
     assert!(!layout.set_touch_gesture_preview(&999usize, TouchGesturePreviewKind::Close, 0.5));
 }
 

@@ -1000,12 +1000,17 @@ impl LayoutElement for Mapped {
         // in that case the window itself will restore its previous size upon receiving a (0, 0)
         // configure, whereas what we potentially want is to unfullscreen the window into its
         // fullscreen size.
+        // A pending real fullscreen still needs a new configure even when its
+        // requested size happens to match the last uncommitted configure (for
+        // example exiting fullscreen back to the original floating size).
+        let pending_real_fullscreen = self.pending_sizing_mode().is_fullscreen();
         let already_sent = with_toplevel_last_uncommitted_configure(self.toplevel(), |configure| {
             let ToplevelConfigure { state, serial } = configure?;
 
             let same_size = state.size.unwrap_or_default() == size;
             let has_fullscreen = state.states.contains(xdg_toplevel::State::Fullscreen);
-            let same_fullscreen = has_fullscreen == self.is_pending_windowed_fullscreen;
+            let same_fullscreen =
+                !pending_real_fullscreen && has_fullscreen == self.is_pending_windowed_fullscreen;
             let has_maximized = state.states.contains(xdg_toplevel::State::Maximized);
             let same_maximized = !has_maximized;
             (same_size && same_fullscreen && same_maximized).then_some(*serial)

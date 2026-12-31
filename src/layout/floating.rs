@@ -14,6 +14,7 @@ use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{
     ConfigureIntent, InteractiveResizeData, LayoutElement, Options, RemovedTile, SizeFrac,
+    TouchCloseState,
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::RenderLayer;
@@ -566,7 +567,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
         let open_origin = tile.open_origin();
         let open_icon_size = tile.open_icon_size();
-        let close_progress = tile.touch_gesture_close_progress();
+        let touch_close = tile.touch_gesture_close_state();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
@@ -581,7 +582,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             blocker,
             open_origin,
             open_icon_size,
-            close_progress,
+            touch_close,
         );
     }
 
@@ -625,12 +626,12 @@ impl<W: LayoutElement> FloatingSpace<W> {
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
         open_icon_size: f64,
-        initial_progress: f64,
+        mut touch_close: TouchCloseState,
     ) {
-        let initial_progress = initial_progress.clamp(0., 0.99);
+        touch_close.progress = touch_close.progress.clamp(0., 0.99);
         let anim = Animation::new(
             self.clock.clone(),
-            initial_progress,
+            touch_close.progress,
             1.,
             0.,
             self.options.animations.window_close.anim,
@@ -652,7 +653,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
             blocker,
             anim,
             open_origin,
-            initial_progress,
+            touch_close,
         );
         match res {
             Ok(mut closing) => {

@@ -25,7 +25,7 @@ use super::shadow::Shadow;
 use super::tile::{Tile, TileRenderSnapshot};
 use super::{
     ActivateWindow, HitType, InsertPosition, InteractiveResizeData, LayoutElement, Options,
-    RemovedTile, SizeFrac,
+    RemovedTile, SizeFrac, TouchCloseState,
 };
 use crate::animation::Clock;
 use crate::layout::RenderLayer;
@@ -1976,7 +1976,7 @@ impl<W: LayoutElement> Workspace<W> {
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
         open_icon_size: f64,
-        initial_progress: f64,
+        touch_close: TouchCloseState,
     ) {
         self.floating.start_close_animation_for_tile(
             renderer,
@@ -1986,7 +1986,7 @@ impl<W: LayoutElement> Workspace<W> {
             blocker,
             open_origin,
             open_icon_size,
-            initial_progress,
+            touch_close,
         );
     }
 

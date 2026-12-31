@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::time::Duration;
 
+use niri_config::Action;
 use smithay::backend::input::{InputTime, TouchSlot};
 use smithay::desktop::Window;
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
@@ -13,7 +14,6 @@ use smithay::input::touch::{
 use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER};
-use niri_config::Action;
 
 use crate::input::AnyStartData;
 use crate::layout::workspace::{Workspace, WorkspaceId};

@@ -16,7 +16,7 @@ use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
 use super::shadow::Shadow;
 use super::{
     HitType, LayoutElement, LayoutElementRenderElement, LayoutElementRenderSnapshot, Options,
-    SizeFrac, TouchGesturePreviewKind, RESIZE_ANIMATION_THRESHOLD,
+    SizeFrac, TouchCloseState, TouchGesturePreviewKind, RESIZE_ANIMATION_THRESHOLD,
 };
 use crate::animation::{Animation, Clock};
 use crate::layout::resize_handle::{ResizeHandle, GRIP_RADIUS};
@@ -40,7 +40,7 @@ use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
 };
 
-    /// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
+/// Hard safety timeout for a shell launch placeholder: if the shell never reports that its
 /// card reached the window rect, reveal the window instead of keeping it invisible forever.
 const PLACEHOLDER_LAUNCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -133,6 +133,10 @@ pub struct Tile<W: LayoutElement> {
     touch_gesture_scale: f64,
     /// Visual offset while previewing a touchscreen action.
     touch_gesture_offset: Point<f64, Logical>,
+    /// Normalized anchor pivot (0..=1 of tile size) for pinch-to-close scaling.
+    touch_gesture_pivot_frac: Point<f64, Logical>,
+    /// Finger centroid translation since pinch-to-close engaged.
+    touch_gesture_drag_delta: Point<f64, Logical>,
     /// Animation returning a cancelled preview to rest.
     touch_gesture_anim: Option<Animation>,
     /// Offscreen buffer used to scale/fade a tile smoothly during touch gesture previews.
@@ -309,6 +313,8 @@ impl<W: LayoutElement> Tile<W> {
             touch_gesture_alpha: 1.,
             touch_gesture_scale: 1.,
             touch_gesture_offset: Point::from((0., 0.)),
+            touch_gesture_pivot_frac: Point::from((0.5, 0.5)),
+            touch_gesture_drag_delta: Point::from((0., 0.)),
             touch_gesture_anim: None,
             touch_gesture_offscreen: OffscreenBuffer::default(),
             touch_gesture_commit_deadline: None,
@@ -611,6 +617,8 @@ impl<W: LayoutElement> Tile<W> {
                 self.touch_gesture_alpha = 1.;
                 self.touch_gesture_scale = 1.;
                 self.touch_gesture_offset = Point::from((0., 0.));
+                self.touch_gesture_pivot_frac = Point::from((0.5, 0.5));
+                self.touch_gesture_drag_delta = Point::from((0., 0.));
                 self.touch_gesture_commit_deadline = None;
             } else {
                 self.apply_touch_gesture_visual();
@@ -1482,6 +1490,23 @@ impl<W: LayoutElement> Tile<W> {
         self.apply_touch_gesture_visual();
     }
 
+    /// Set the normalized finger pivot and live centroid drag delta for pinch-to-close.
+    pub(super) fn set_touch_gesture_pinch_anchor(
+        &mut self,
+        pivot_frac: Point<f64, Logical>,
+        drag_delta: Point<f64, Logical>,
+    ) {
+        self.touch_gesture_pivot_frac = Point::from((
+            pivot_frac.x.clamp(0.15, 0.85),
+            pivot_frac.y.clamp(0.15, 0.85),
+        ));
+        self.touch_gesture_drag_delta = Point::from((
+            drag_delta.x.clamp(-280., 280.),
+            drag_delta.y.clamp(-280., 280.),
+        ));
+        self.apply_touch_gesture_visual();
+    }
+
     fn apply_touch_gesture_visual(&mut self) {
         let Some(kind) = self.touch_gesture_preview else {
             self.touch_gesture_alpha = 1.;
@@ -1490,21 +1515,43 @@ impl<W: LayoutElement> Tile<W> {
             return;
         };
         let p = self.touch_gesture_progress.clamp(0., 1.);
-        let (alpha, scale, offset_y) = match kind {
-            TouchGesturePreviewKind::Close => ((1. - 0.85 * p).max(0.08), 1. - 0.28 * p, 48. * p),
-            TouchGesturePreviewKind::ExitFullscreen => {
-                ((1. - 0.30 * p).max(0.65), 1. - 0.16 * p, 40. * p)
+        let (alpha, scale, offset) = match kind {
+            TouchGesturePreviewKind::Close => (
+                (1. - 0.85 * p).max(0.08),
+                1. - 0.28 * p,
+                Point::from((0., 48. * p)),
+            ),
+            TouchGesturePreviewKind::PinchClose => {
+                // iPadOS-style glass card shrinking cleanly inside the user's fingers.
+                let follow = 0.85 * p.sqrt();
+                (
+                    (1. - 0.16 * p * p).clamp(0.84, 1.),
+                    (1. - 0.74 * p).max(0.24),
+                    Point::from((
+                        self.touch_gesture_drag_delta.x * follow,
+                        self.touch_gesture_drag_delta.y * follow,
+                    )),
+                )
             }
-            TouchGesturePreviewKind::EnterFullscreen => (1., 1. + 0.06 * p, -18. * p),
+            TouchGesturePreviewKind::ExitFullscreen => (
+                (1. - 0.30 * p).max(0.65),
+                1. - 0.16 * p,
+                Point::from((0., 40. * p)),
+            ),
+            TouchGesturePreviewKind::EnterFullscreen => {
+                (1., 1. + 0.06 * p, Point::from((0., -18. * p)))
+            }
         };
         self.touch_gesture_alpha = alpha;
         self.touch_gesture_scale = scale;
-        self.touch_gesture_offset = Point::from((0., offset_y));
+        self.touch_gesture_offset = offset;
     }
 
     pub(super) fn clear_touch_gesture_preview(&mut self) {
         self.touch_gesture_preview = None;
         self.touch_gesture_progress = 0.;
+        self.touch_gesture_pivot_frac = Point::from((0.5, 0.5));
+        self.touch_gesture_drag_delta = Point::from((0., 0.));
         self.touch_gesture_anim = None;
         self.touch_gesture_commit_deadline = None;
         self.apply_touch_gesture_visual();
@@ -1514,7 +1561,10 @@ impl<W: LayoutElement> Tile<W> {
     /// there is no snap-back flash before `ClosingWindow` takes over. If the client
     /// refuses to close before the timeout expires, the preview animates back cleanly.
     pub(super) fn hold_touch_gesture_close_commit(&mut self) {
-        if self.touch_gesture_preview != Some(TouchGesturePreviewKind::Close) {
+        if !self
+            .touch_gesture_preview
+            .is_some_and(TouchGesturePreviewKind::is_close)
+        {
             return;
         }
         self.touch_gesture_anim = None;
@@ -1541,10 +1591,29 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub(super) fn touch_gesture_close_progress(&self) -> f64 {
-        if self.touch_gesture_preview == Some(TouchGesturePreviewKind::Close) {
+        if self
+            .touch_gesture_preview
+            .is_some_and(TouchGesturePreviewKind::is_close)
+        {
             self.touch_gesture_progress.clamp(0., 1.)
         } else {
             0.
+        }
+    }
+
+    pub(super) fn touch_gesture_close_state(&self) -> TouchCloseState {
+        if self
+            .touch_gesture_preview
+            .is_some_and(TouchGesturePreviewKind::is_close)
+        {
+            TouchCloseState {
+                progress: self.touch_gesture_progress.clamp(0., 1.),
+                pinch: self.touch_gesture_preview == Some(TouchGesturePreviewKind::PinchClose),
+                pivot_frac: self.touch_gesture_pivot_frac,
+                offset: self.touch_gesture_offset,
+            }
+        } else {
+            TouchCloseState::default()
         }
     }
 
@@ -2167,13 +2236,13 @@ impl<W: LayoutElement> Tile<W> {
                     let offset = elem.offset();
                     let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
                     let tile_size = self.animated_tile_size();
-                    let origin = (location + Point::from((tile_size.w / 2., tile_size.h / 2.)))
-                        .to_physical_precise_round(scale);
-                    let elem = RescaleRenderElement::from_element(
-                        elem,
-                        origin,
-                        self.touch_gesture_scale,
-                    );
+                    let pivot = Point::from((
+                        tile_size.w * self.touch_gesture_pivot_frac.x,
+                        tile_size.h * self.touch_gesture_pivot_frac.y,
+                    ));
+                    let origin = (location + pivot).to_physical_precise_round(scale);
+                    let elem =
+                        RescaleRenderElement::from_element(elem, origin, self.touch_gesture_scale);
 
                     self.window().set_offscreen_data(Some(data));
                     push(TileRenderElement::RescaledOffscreen(elem));

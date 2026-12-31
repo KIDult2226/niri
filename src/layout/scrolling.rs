@@ -15,7 +15,10 @@ use super::monitor::InsertPosition;
 use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::workspace::{InteractiveResize, ResolvedSize};
-use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
+use super::{
+    ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile,
+    TouchCloseState,
+};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::{RenderLayer, SizingMode};
@@ -1512,7 +1515,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
 
         let open_origin = tile.open_origin();
         let open_icon_size = tile.open_icon_size();
-        let close_progress = tile.touch_gesture_close_progress();
+        let touch_close = tile.touch_gesture_close_state();
         let Some(snapshot) = tile.take_unmap_snapshot() else {
             return;
         };
@@ -1568,7 +1571,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             blocker,
             open_origin,
             open_icon_size,
-            close_progress,
+            touch_close,
         );
     }
 
@@ -1582,12 +1585,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         blocker: TransactionBlocker,
         open_origin: Option<Point<f64, Logical>>,
         open_icon_size: f64,
-        initial_progress: f64,
+        mut touch_close: TouchCloseState,
     ) {
-        let initial_progress = initial_progress.clamp(0., 0.99);
+        touch_close.progress = touch_close.progress.clamp(0., 0.99);
         let anim = Animation::new(
             self.clock.clone(),
-            initial_progress,
+            touch_close.progress,
             1.,
             0.,
             self.options.animations.window_close.anim,
@@ -1609,7 +1612,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             blocker,
             anim,
             open_origin,
-            initial_progress,
+            touch_close,
         );
         match res {
             Ok(mut closing) => {

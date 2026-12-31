@@ -26,7 +26,8 @@ enum GestureState {
     Recognizing,
     /// Horizontal swipe — drives `view_offset_gesture_*`.
     ViewOffset,
-    /// Vertical swipe — drives `workspace_switch_gesture_*`.
+    /// Three-finger vertical swipes use the normalized 300px touchpad distance.
+    /// One-finger direct manipulation in Overview still tracks the screen 1:1.
     WorkspaceSwitch,
     /// Horizontal swipe in column-resize mode — drives
     /// `Layout::interactive_resize_*` on the focused window.
@@ -48,26 +49,34 @@ struct WindowGestureState {
     window_id: Option<u64>,
     kind: TouchGesturePreviewKind,
     progress: f64,
+    pivot_frac: Point<f64, Logical>,
+    start_centroid: Point<f64, Logical>,
 }
 
 /// How far the tracked gesture must travel before it commits the previewed action.
 const WINDOW_GESTURE_COMMIT_PROGRESS: f64 = 0.35;
 /// Pixels of four-finger vertical travel that map to progress 1.
 const WINDOW_GESTURE_DISTANCE_PX: f64 = 140.0;
-/// Pinch scale change already consumed by the recognizer's dead zone and the
-/// remaining scale travel mapped to progress 1, so merely crossing the pinch
-/// recognition threshold never commits a window action by itself.
-const WINDOW_GESTURE_PINCH_DEADZONE: f64 = 0.08;
-const WINDOW_GESTURE_PINCH_TRAVEL: f64 = 0.22;
+/// Scale change mapped to progress 1 for fullscreen pinch/spread.
+const WINDOW_GESTURE_PINCH_TRAVEL: f64 = 0.35;
+/// Scale change mapped to progress 1 for iPadOS-style pinch-to-close so window
+/// scaling tracks finger contraction ~1:1 from 1.0 down to 0.35.
+const WINDOW_GESTURE_PINCH_CLOSE_TRAVEL: f64 = 0.65;
 /// Sensitivity mapping 3-finger pinch/spread scale deltas into Overview movement.
-const OVERVIEW_PINCH_SCALE_TO_PX: f64 = 750.0;
+pub(super) const OVERVIEW_PINCH_SCALE_TO_PX: f64 = 900.0;
 
 pub(crate) fn pinch_progress(kind: TouchGesturePreviewKind, scale: f64) -> f64 {
-    let delta = match kind {
-        TouchGesturePreviewKind::Close | TouchGesturePreviewKind::ExitFullscreen => 1. - scale,
-        TouchGesturePreviewKind::EnterFullscreen => scale - 1.,
-    };
-    ((delta - WINDOW_GESTURE_PINCH_DEADZONE) / WINDOW_GESTURE_PINCH_TRAVEL).clamp(0., 1.)
+    match kind {
+        TouchGesturePreviewKind::PinchClose => {
+            ((1. - scale).max(0.) / WINDOW_GESTURE_PINCH_CLOSE_TRAVEL).clamp(0., 1.)
+        }
+        TouchGesturePreviewKind::Close | TouchGesturePreviewKind::ExitFullscreen => {
+            ((1. - scale).max(0.) / WINDOW_GESTURE_PINCH_TRAVEL).clamp(0., 1.)
+        }
+        TouchGesturePreviewKind::EnterFullscreen => {
+            ((scale - 1.).max(0.) / WINDOW_GESTURE_PINCH_TRAVEL).clamp(0., 1.)
+        }
+    }
 }
 
 pub struct TouchSwipeGrab {
@@ -198,6 +207,8 @@ impl TouchSwipeGrab {
                 window_id,
                 kind,
                 progress: progress.clamp(0., 1.),
+                pivot_frac: Point::from((0.5, 0.5)),
+                start_centroid: Point::from((0., 0.)),
             }),
             overview_pinch_active: false,
             pending_motions: Vec::new(),
@@ -205,6 +216,7 @@ impl TouchSwipeGrab {
     }
 
     /// A four/five-finger pinch previewing close / exit-fullscreen / enter-fullscreen.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_pinch_gesture(
         start_data: TouchGrabStartData<State>,
         output: Output,
@@ -213,6 +225,8 @@ impl TouchSwipeGrab {
         window_id: Option<u64>,
         kind: TouchGesturePreviewKind,
         progress: f64,
+        pivot_frac: Point<f64, Logical>,
+        start_centroid: Point<f64, Logical>,
     ) -> Self {
         Self {
             start_data,
@@ -228,6 +242,8 @@ impl TouchSwipeGrab {
                 window_id,
                 kind,
                 progress: progress.clamp(0., 1.),
+                pivot_frac,
+                start_centroid,
             }),
             overview_pinch_active: false,
             pending_motions: Vec::new(),
@@ -259,6 +275,16 @@ impl TouchSwipeGrab {
         let Some(ws) = &mut self.window_gesture else {
             return false;
         };
+        if ws.kind == TouchGesturePreviewKind::PinchClose {
+            let centroid = self.tracker.centroid();
+            let drag_delta = Point::from((
+                centroid.x - ws.start_centroid.x,
+                centroid.y - ws.start_centroid.y,
+            ));
+            data.niri
+                .layout
+                .set_touch_gesture_pinch_anchor(&ws.window, ws.pivot_frac, drag_delta);
+        }
         data.niri
             .layout
             .set_touch_gesture_preview(&ws.window, ws.kind, ws.progress)
@@ -278,7 +304,7 @@ impl TouchSwipeGrab {
         };
         if commit && ws.progress >= WINDOW_GESTURE_COMMIT_PROGRESS {
             let action = match ws.kind {
-                TouchGesturePreviewKind::Close => {
+                TouchGesturePreviewKind::Close | TouchGesturePreviewKind::PinchClose => {
                     // Hold the preview progress until unmap so ClosingWindow picks up
                     // smoothly from the same frame with zero snap-back flash.
                     data.niri.layout.hold_touch_gesture_close_commit(&ws.window);
@@ -366,11 +392,11 @@ impl TouchSwipeGrab {
                     SwipeDirection::Vertical => {
                         data.niri
                             .layout
-                            .workspace_switch_gesture_begin(&self.output, false);
+                            .workspace_switch_gesture_begin(&self.output, true);
                         self.gesture = GestureState::WorkspaceSwitch;
                         data.niri
                             .layout
-                            .workspace_switch_gesture_update(-delta_y, timestamp, false);
+                            .workspace_switch_gesture_update(-delta_y, timestamp, true);
                     }
                 }
                 data.niri.queue_redraw_all();
@@ -390,7 +416,7 @@ impl TouchSwipeGrab {
                     GestureState::WorkspaceSwitch => data
                         .niri
                         .layout
-                        .workspace_switch_gesture_update(-delta_y, timestamp, false)
+                        .workspace_switch_gesture_update(-delta_y, timestamp, true)
                         .is_some(),
                     GestureState::ColumnResize => {
                         let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) else {
@@ -406,8 +432,17 @@ impl TouchSwipeGrab {
                         let Some(ws) = self.window_gesture.as_mut() else {
                             return true;
                         };
-                        ws.progress =
-                            (ws.progress + delta_y / WINDOW_GESTURE_DISTANCE_PX).clamp(0., 1.);
+                        // Downward drags grow Close/ExitFullscreen progress; upward
+                        // drags grow EnterFullscreen progress with the same 1:1
+                        // finger distance mapping (and reverse to cancel).
+                        let vertical_delta = if ws.kind == TouchGesturePreviewKind::EnterFullscreen
+                        {
+                            -delta_y
+                        } else {
+                            delta_y
+                        };
+                        ws.progress = (ws.progress + vertical_delta / WINDOW_GESTURE_DISTANCE_PX)
+                            .clamp(0., 1.);
                         self.update_window_preview(data)
                     }
                     GestureState::FixedWindowPinch | GestureState::OverviewPinch => return false,
@@ -435,7 +470,7 @@ impl TouchSwipeGrab {
                         data.niri.layout.view_offset_gesture_end(Some(false));
                     }
                     GestureState::WorkspaceSwitch => {
-                        data.niri.layout.workspace_switch_gesture_end(Some(false));
+                        data.niri.layout.workspace_switch_gesture_end(Some(true));
                     }
                     GestureState::ColumnResize => {
                         if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
@@ -472,7 +507,14 @@ impl TouchSwipeGrab {
                 timestamp,
             } => {
                 if self.gesture == GestureState::OverviewPinch {
-                    let delta_y = (1. - delta_scale) * OVERVIEW_PINCH_SCALE_TO_PX;
+                    // Integrate absolute scale differences so reversing a pinch
+                    // returns exactly to the starting point, regardless of frame rate.
+                    let previous = if delta_scale > 0. {
+                        scale / delta_scale
+                    } else {
+                        scale
+                    };
+                    let delta_y = (previous - scale) * OVERVIEW_PINCH_SCALE_TO_PX;
                     if data
                         .niri
                         .layout
@@ -565,7 +607,7 @@ impl TouchSwipeGrab {
                 data.niri.layout.view_offset_gesture_end(Some(false));
             }
             GestureState::WorkspaceSwitch => {
-                data.niri.layout.workspace_switch_gesture_end(Some(false));
+                data.niri.layout.workspace_switch_gesture_end(Some(true));
             }
             GestureState::ColumnResize => {
                 if let Some(window) = self.resize_window.as_ref().filter(|w| w.alive()) {
@@ -666,5 +708,32 @@ impl TouchGrab<State> for TouchSwipeGrab {
 
     fn unset(&mut self, data: &mut State) {
         self.on_ungrab(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinch_close_progress_is_immediate_without_accidental_commit() {
+        let initial = pinch_progress(TouchGesturePreviewKind::PinchClose, 0.92);
+        assert!(
+            initial > 0.0,
+            "expected immediate visual feedback, got {initial}"
+        );
+        assert!(
+            initial < WINDOW_GESTURE_COMMIT_PROGRESS,
+            "recognition scale should not auto-commit: {initial} >= {WINDOW_GESTURE_COMMIT_PROGRESS}"
+        );
+
+        let mid = pinch_progress(TouchGesturePreviewKind::PinchClose, 0.72);
+        assert!(
+            mid >= WINDOW_GESTURE_COMMIT_PROGRESS && mid < 1.0,
+            "mid pinch should commit while still tracking further contraction, got {mid}"
+        );
+
+        let full = pinch_progress(TouchGesturePreviewKind::PinchClose, 0.35);
+        assert_eq!(full, 1.0);
     }
 }
