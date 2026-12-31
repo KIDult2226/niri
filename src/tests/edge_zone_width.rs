@@ -768,6 +768,7 @@ fn edge_hot_zone_competes_above_overlay_layer_but_tap_still_passes() {
             edge: DockEdge::Bottom,
             start: 0.,
             end: f64::from(W),
+            height: None,
         }],
     );
 
@@ -1652,4 +1653,395 @@ fn transfer_shelf_panel_owns_left_right_edges_but_top_edge_still_competes() {
     );
     touch_up(&mut f, slot(0), 80_000);
     assert!(focus_is(&mut f, id));
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PillEvent {
+    output: String,
+    kind: String,
+    phase: String,
+    progress: f64,
+}
+
+fn drain_pill_events(rx: &async_channel::Receiver<Event>) -> (Vec<PillEvent>, bool) {
+    let mut pills = Vec::new();
+    let mut reveal = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::DockPillGesture {
+                output,
+                kind,
+                phase,
+                progress,
+            } => pills.push(PillEvent {
+                output,
+                kind,
+                phase,
+                progress,
+            }),
+            Event::DockRevealRequested { .. } => reveal = true,
+            _ => {}
+        }
+    }
+    (pills, reveal)
+}
+
+fn dispatch_niri_timers(f: &mut Fixture) {
+    let server = &mut f.state.server;
+    server
+        .event_loop
+        .dispatch(Duration::ZERO, &mut server.state)
+        .unwrap();
+}
+
+fn install_pill_ipc(
+    f: &mut Fixture,
+) -> (
+    async_channel::Receiver<Event>,
+    String,
+    Rc<()>,
+    Point<f64, Logical>,
+) {
+    let server = IpcServer::start(&f.niri().event_loop, None).unwrap();
+    let rx = server.test_event_subscription();
+    f.niri().ipc_server = Some(server);
+    f.niri_state().ipc_keyboard_layouts_changed();
+    let output = f.niri_output(1).name();
+    let owner = Rc::new(());
+    let x = f64::from(W) / 2.;
+    f.niri().set_dock_edge_zones(
+        &owner,
+        vec![DockEdgeZone {
+            output: output.clone(),
+            edge: DockEdge::Bottom,
+            start: x - 20.,
+            end: x + 20.,
+            height: Some(30.0),
+        }],
+    );
+    (rx, output, owner, Point::from((x, f64::from(H) - 10.)))
+}
+
+#[test]
+fn dock_pill_height_extends_hit_zone_beyond_edge_width() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let (rx, _output, _owner, _point) = install_pill_ipc(&mut f);
+
+    // 20px above the bottom edge is outside the 12px edge zone, but still inside
+    // the 30px thick pill reported by the shell, so it starts a pill long press.
+    let point = Point::from((f64::from(W) / 2., f64::from(H) - 20.0));
+    touch_down(&mut f, slot(0), point, 0);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(events.len(), 1, "expected hold begin: {events:?}");
+    assert_eq!(events[0].kind, "hold");
+    assert_eq!(events[0].phase, "begin");
+
+    touch_up(&mut f, slot(0), 10_000);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "hold" && e.phase == "cancel"),
+        "early lift must cancel hold: {events:?}"
+    );
+}
+
+#[test]
+fn dock_pill_hold_reports_progress_reveal_and_cancels_early_lift() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let (rx, output, _owner, point) = install_pill_ipc(&mut f);
+    let app = f.add_client();
+    let (_id, _surface) = map_window(&mut f, app);
+
+    touch_down(&mut f, slot(0), point, 0);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    assert_eq!(
+        events,
+        vec![PillEvent {
+            output: output.clone(),
+            kind: "hold".into(),
+            phase: "begin".into(),
+            progress: 0.0,
+        }]
+    );
+
+    // Early lift cancels the hold and stops periodic updates.
+    std::thread::sleep(Duration::from_millis(45));
+    dispatch_niri_timers(&mut f);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    assert!(!events.is_empty());
+    assert!(events
+        .iter()
+        .all(|e| e.kind == "hold" && e.phase == "update"));
+    assert!(events.iter().any(|e| e.progress > 0.0 && e.progress < 1.0));
+    touch_up(&mut f, slot(0), 100_000);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    assert_eq!(
+        events,
+        vec![PillEvent {
+            output: output.clone(),
+            kind: "hold".into(),
+            phase: "cancel".into(),
+            progress: 0.0,
+        }]
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    dispatch_niri_timers(&mut f);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal, "cancelled hold timer must not reveal the dock");
+    assert!(
+        events.is_empty(),
+        "cancelled hold must not keep updating: {events:?}"
+    );
+
+    // Full hold reaches progress 1, then ends with DockRevealRequested, and the
+    // swallowed contact waits for lift without emitting a cancel.
+    touch_down(&mut f, slot(0), point, 200_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (events[0].kind.as_str(), events[0].phase.as_str()),
+        ("hold", "begin")
+    );
+    let start = Instant::now();
+    let mut updates = Vec::new();
+    let mut revealed = false;
+    let mut end_seen = false;
+    while start.elapsed() < Duration::from_millis(500) && !revealed {
+        std::thread::sleep(Duration::from_millis(8));
+        dispatch_niri_timers(&mut f);
+        let (events, r) = drain_pill_events(&rx);
+        for event in events {
+            if event.phase == "update" {
+                updates.push(event.progress);
+            }
+            if event.phase == "end" {
+                assert_eq!(event.kind, "hold");
+                assert_eq!(event.progress, 1.0);
+                end_seen = true;
+            }
+        }
+        revealed |= r;
+    }
+    assert!(
+        updates.len() >= 2,
+        "expected periodic hold updates: {updates:?}"
+    );
+    assert!(updates.windows(2).all(|w| w[1] >= w[0]));
+    assert!(
+        end_seen && revealed,
+        "hold must end with progress 1 before reveal"
+    );
+    assert!(f.niri().dock_pill_long_press_triggered);
+    assert!(f.niri().seat.get_touch().unwrap().is_grabbed());
+
+    touch_up(&mut f, slot(0), 300_000);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    assert!(
+        events.is_empty(),
+        "long-press end already emitted: {events:?}"
+    );
+    assert!(!f.niri().dock_pill_long_press_triggered);
+}
+
+#[test]
+fn dock_pill_vertical_up_reports_progress_and_drives_overview() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let (rx, output, _owner, point) = install_pill_ipc(&mut f);
+    let app = f.add_client();
+    let (_id, surface) = map_window(&mut f, app);
+
+    touch_down(&mut f, slot(0), point, 0);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].phase, "begin");
+
+    let first = point - Point::from((0., 20.));
+    touch_motion(&mut f, slot(0), first, 10_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(events[0].kind, "hold");
+    assert_eq!(events[0].phase, "cancel");
+    assert_eq!(events[0].progress, 0.0);
+    let up_events: Vec<_> = events.iter().filter(|e| e.kind == "up").collect();
+    assert_eq!(
+        up_events[0].phase, "begin",
+        "expected up begin after hold cancel: {events:?}"
+    );
+    assert_eq!(up_events[0].progress, 0.0);
+    assert_eq!(
+        (up_events[1].phase.as_str(), up_events[1].output.as_str()),
+        ("update", output.as_str())
+    );
+    assert!((up_events[1].progress - 20.0 / 300.0).abs() < 1e-6);
+
+    let second = point - Point::from((0., 50.));
+    touch_motion(&mut f, slot(0), second, 20_000);
+    let (events, _) = drain_pill_events(&rx);
+    let up_update = events
+        .iter()
+        .find(|e| e.kind == "up" && e.phase == "update")
+        .unwrap();
+    assert!((up_update.progress - 50.0 / 300.0).abs() < 1e-6);
+    assert!(f.niri().layout.is_overview_open());
+
+    let cancel_events = client_touch_events(&mut f, app, &surface);
+    assert!(
+        cancel_events
+            .iter()
+            .any(|event| matches!(event, TouchEvent::Cancel)),
+        "pill up takeover must cancel the surface touch: {cancel_events:?}"
+    );
+
+    touch_up(&mut f, slot(0), 30_000);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(!reveal);
+    let up_end = events
+        .iter()
+        .find(|e| e.kind == "up" && e.phase == "end")
+        .unwrap();
+    assert!((up_end.progress - 50.0 / 300.0).abs() < 1e-6);
+    assert!(!f.niri().layout.is_overview_open());
+}
+
+#[test]
+fn dock_pill_horizontal_previews_commits_one_step_or_rebounds() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let (rx, output, _owner, point) = install_pill_ipc(&mut f);
+    let c0 = f.add_client();
+    let (id0, _s0) = map_window(&mut f, c0);
+    let c1 = f.add_client();
+    let (id1, _s1) = map_window(&mut f, c1);
+    let c2 = f.add_client();
+    let (id2, _s2) = map_window(&mut f, c2);
+    f.niri().layout.focus_column(0);
+    f.niri_complete_animations();
+    assert!(
+        focus_is(&mut f, id0),
+        "three columns start focused on the left"
+    );
+    let x_before = tile_pos_size(&mut f, id0).0.x;
+
+    // Left swipe previews continuously; dragging far still commits only one column.
+    touch_down(&mut f, slot(0), point, 0);
+    let _ = drain_pill_events(&rx);
+    touch_motion(&mut f, slot(0), point - Point::from((20., 0.)), 10_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.phase.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("hold", "cancel"), ("left", "begin"), ("left", "update")]
+    );
+    let left_update = events
+        .iter()
+        .find(|e| e.kind == "left" && e.phase == "update")
+        .unwrap();
+    assert_eq!(left_update.output, output);
+    assert!((left_update.progress - 20.0 / 28.0).abs() < 1e-6);
+    let x_moved = tile_pos_size(&mut f, id0).0.x;
+    assert!(
+        x_moved < x_before,
+        "left drag moves the column queue left: {x_before} -> {x_moved}"
+    );
+
+    touch_motion(&mut f, slot(0), point - Point::from((200., 0.)), 20_000);
+    let (events, _) = drain_pill_events(&rx);
+    let far = events
+        .iter()
+        .find(|e| e.kind == "left" && e.phase == "update")
+        .unwrap();
+    assert_eq!(far.progress, 1.0);
+    assert!(
+        focus_is(&mut f, id0),
+        "commit happens on lift (focus={:?}, ids={:?})",
+        f.niri().layout.focus().map(|w| w.id()),
+        (id0, id1, id2)
+    );
+    touch_up(&mut f, slot(0), 30_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "left")
+            .map(|e| (e.phase.as_str(), e.progress))
+            .collect::<Vec<_>>()
+            .last(),
+        Some(&("end", 1.0))
+    );
+    f.niri_complete_animations();
+    assert!(
+        focus_is(&mut f, id1),
+        "left swipe commits exactly one column right"
+    );
+    assert!(
+        !focus_is(&mut f, id2),
+        "far left drag must still commit only one step"
+    );
+
+    // Right swipe from the middle column commits one step left.
+    touch_down(&mut f, slot(0), point, 100_000);
+    let _ = drain_pill_events(&rx);
+    touch_motion(&mut f, slot(0), point + Point::from((60., 0.)), 110_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "right" && e.phase == "begin"));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "right" && e.phase == "update"));
+    touch_up(&mut f, slot(0), 120_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "right" && e.phase == "end" && e.progress == 1.0));
+    f.niri_complete_animations();
+    assert!(focus_is(&mut f, id0), "right swipe commits one column left");
+
+    // Below threshold rebounds to the same column and emits cancel.
+    let before_cancel = tile_pos_size(&mut f, id0).0.x;
+    touch_down(&mut f, slot(0), point, 200_000);
+    let _ = drain_pill_events(&rx);
+    touch_motion(&mut f, slot(0), point - Point::from((18., 0.)), 210_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "left" && e.phase == "update"));
+    touch_up(&mut f, slot(0), 220_000);
+    let (events, _) = drain_pill_events(&rx);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "left" && e.phase == "cancel" && e.progress == 0.0));
+    f.niri_complete_animations();
+    assert!(
+        focus_is(&mut f, id0),
+        "sub-threshold drag must not switch columns"
+    );
+    assert!((tile_pos_size(&mut f, id0).0.x - before_cancel).abs() < 1.0);
+}
+
+#[test]
+fn dock_pill_events_are_not_emitted_outside_the_shell_pill_zone() {
+    let mut f = setup_with(BOTTOM_OVERVIEW);
+    let (rx, _output, _owner, _point) = install_pill_ipc(&mut f);
+    let app = f.add_client();
+    let (_id, _surface) = map_window(&mut f, app);
+    let non_pill = Point::from((f64::from(W) / 4., f64::from(H) - 10.));
+
+    touch_down(&mut f, slot(0), non_pill, 0);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(events.is_empty() && !reveal);
+    touch_motion(&mut f, slot(0), non_pill - Point::from((0., 30.)), 10_000);
+    let (events, reveal) = drain_pill_events(&rx);
+    assert!(
+        events.is_empty() && !reveal,
+        "non-pill bottom overview must not emit pill events: {events:?}"
+    );
+    assert!(f.niri().layout.is_overview_open());
+    touch_up(&mut f, slot(0), 20_000);
 }

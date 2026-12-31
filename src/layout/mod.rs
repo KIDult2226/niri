@@ -4476,6 +4476,13 @@ impl<W: LayoutElement> Layout<W> {
         None
     }
 
+    pub fn view_offset_gesture_cancel(&mut self) -> bool {
+        let Some(ws) = self.active_workspace_mut() else {
+            return false;
+        };
+        ws.view_offset_gesture_cancel()
+    }
+
     pub fn view_offset_gesture_end(&mut self, is_touchpad: Option<bool>) -> Option<Output> {
         let monitors = match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => monitors,

@@ -42,12 +42,19 @@ const CORNER_TRIGGER_PX: f64 = TRIGGER_PX / 2.0;
 /// one-shot toggle feel dead.
 const OVERVIEW_START_PX: f64 = 10.0;
 
-/// Horizontal travel (logical px) on the collapsed dock pill that triggers a single-step
+/// Horizontal travel (logical px) on the collapsed dock pill that commits a single-step
 /// column switch (natural drag: left swipe pulls the right window in).
 const PILL_SWITCH_PX: f64 = 28.0;
 
+/// Upward travel (logical px) mapping the collapsed pill's `up` progress to 1.0,
+/// matching the continuously-driven Overview travel distance.
+const PILL_OVERVIEW_TRAVEL_PX: f64 = 300.0;
+
 /// Horizontal padding (logical px) around the narrow dock pill visual for thumb hits.
 const PILL_HIT_PAD_PX: f64 = 24.0;
+/// Extra vertical reach above a shell-reported pill height so taps on the pill's
+/// rounded top edge still count as pill gestures.
+const PILL_HIT_VERTICAL_PAD_PX: f64 = 4.0;
 
 /// Average upward travel (logical px) for a two-finger bottom-edge swipe to toggle
 /// the virtual keyboard.
@@ -301,18 +308,33 @@ pub enum EdgeSwipeEvent {
     EdgeScrollBegin { zone: SwipeZone },
     /// Finger movement since the last event during a left/right edge scroll.
     EdgeScrollUpdate { delta_x: f64 },
-    /// Single-step horizontal swipe on the collapsed dock pill.
+    /// Horizontal preview on the collapsed dock pill began.
     /// `focus_right` is true for a leftward swipe (natural drag pulls the right window in).
-    PillSwitch { focus_right: bool },
+    PillHorizontalBegin {
+        focus_right: bool,
+        delta_x: f64,
+        progress: f64,
+    },
+    /// Horizontal preview movement on the collapsed dock pill.
+    PillHorizontalUpdate {
+        focus_right: bool,
+        delta_x: f64,
+        progress: f64,
+    },
     /// Two fingers swiped up together from the bottom edge (toggle virtual keyboard).
     TwoFingerBottomUp,
 }
 
 /// How a continuous edge gesture ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeSwipeEnd {
     Overview,
     HorizontalScroll,
+    PillHorizontal {
+        focus_right: bool,
+        commit: bool,
+        progress: f64,
+    },
 }
 
 /// A shell-owned range along the bottom edge, in output-local logical coordinates.
@@ -323,6 +345,9 @@ pub enum EdgeSwipeEnd {
 pub struct BottomHotZone {
     pub start: f64,
     pub end: f64,
+    /// Vertical reach from the bottom edge. Zero keeps the legacy edge-width-only
+    /// classification for shells that do not report a pill height.
+    pub height: f64,
 }
 
 impl BottomHotZone {
@@ -359,6 +384,7 @@ struct ExclusiveTracked {
     aborted: bool,
     last: Point<f64, Logical>,
     in_pill_zone: bool,
+    pill_horizontal: Option<bool>,
     output_geom: Rectangle<f64, Logical>,
     two_finger_bottom: bool,
     second_slot: Option<TouchSlot>,
@@ -388,6 +414,9 @@ struct Tracked {
     top_left: bool,
     /// Whether the touch landed in the collapsed dock pill zone (non-fullscreen).
     in_pill_zone: bool,
+    /// Active collapsed-pill horizontal preview; `Some(true)` is a left swipe
+    /// (natural drag pulling the right column in), `Some(false)` is a right swipe.
+    pill_horizontal: Option<bool>,
     /// Output geometry used to recognize a second bottom-edge finger.
     output_geom: Rectangle<f64, Logical>,
     /// True once two fingers started near the bottom edge (virtual keyboard gesture).
@@ -481,6 +510,7 @@ impl EdgeSwipeTracker {
             edge_started: false,
             top_left,
             in_pill_zone: false,
+            pill_horizontal: None,
             output_geom,
             two_finger_bottom: false,
             second_slot: None,
@@ -569,15 +599,31 @@ impl EdgeSwipeTracker {
             return (None, false);
         }
 
-        let width = zone_width.unwrap_or(EDGE_ZONE_PX);
-        if width <= 0.0 {
-            return (None, false);
-        }
-        let Some(hit) = classify_exclusive(pos, output_geom, width, effective) else {
+        let x = pos.x - output_geom.loc.x;
+        let dist_bottom = output_geom.loc.y + output_geom.size.h - pos.y;
+        let explicit_pill_hit = !fullscreen
+            && dist_bottom >= 0.0
+            && bottom_zones.iter().any(|z| {
+                z.height > 0.0
+                    && z.contains_padded(x, PILL_HIT_PAD_PX)
+                    && dist_bottom <= z.height + PILL_HIT_VERTICAL_PAD_PX
+            });
+        let hit = if explicit_pill_hit {
+            Some(ExclusiveEdgeHit {
+                zone: SwipeZone::Bottom,
+                continuous: effective.bottom_continuous,
+            })
+        } else {
+            let width = zone_width.unwrap_or(EDGE_ZONE_PX);
+            if width <= 0.0 {
+                return (None, false);
+            }
+            classify_exclusive(pos, output_geom, width, effective)
+        };
+        let Some(hit) = hit else {
             return (None, false);
         };
         let zone = hit.zone;
-        let x = pos.x - output_geom.loc.x;
         let in_pill_zone = !fullscreen
             && zone == SwipeZone::Bottom
             && bottom_zones
@@ -597,6 +643,7 @@ impl EdgeSwipeTracker {
             edge_started: false,
             top_left,
             in_pill_zone,
+            pill_horizontal: None,
             output_geom,
             two_finger_bottom: false,
             second_slot: None,
@@ -624,6 +671,27 @@ impl EdgeSwipeTracker {
             return true;
         };
         (pos.x - start.x).hypot(pos.y - start.y) >= PILL_HOLD_SLOP_PX
+    }
+
+    /// True when the tracked stroke started in the collapsed dock pill zone.
+    pub fn tracked_in_pill_zone(&self) -> bool {
+        self.tracked.as_ref().is_some_and(|t| t.in_pill_zone)
+    }
+
+    /// Current upward travel progress for a pill-started continuous Overview gesture.
+    pub fn tracked_pill_overview_progress(&self) -> Option<f64> {
+        let tracked = self.tracked.as_ref()?;
+        if !tracked.in_pill_zone || !tracked.overview {
+            return None;
+        }
+        Some(((tracked.start.y - tracked.last.y).max(0.) / PILL_OVERVIEW_TRAVEL_PX).clamp(0., 1.))
+    }
+
+    /// True when a collapsed-pill horizontal preview is active.
+    pub fn active_pill_horizontal(&self) -> bool {
+        self.tracked
+            .as_ref()
+            .is_some_and(|t| t.pill_horizontal.is_some())
     }
 
     /// True when the legacy tracker is currently in a two-finger bottom-edge swipe.
@@ -736,11 +804,42 @@ impl EdgeSwipeTracker {
 
         if tracked.continuous {
             if !tracked.overview {
-                if tracked.in_pill_zone && dx.abs() >= PILL_SWITCH_PX && dx.abs() > dy.abs() {
-                    tracked.latched = true;
-                    return Some(EdgeSwipeEvent::PillSwitch {
-                        focus_right: dx < 0.0,
-                    });
+                if tracked.in_pill_zone {
+                    if let Some(focus_right) = tracked.pill_horizontal {
+                        let delta_x = pos.x - tracked.last.x;
+                        tracked.last = pos;
+                        let dx_total = pos.x - tracked.start.x;
+                        let progress = (dx_total.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+                        return Some(EdgeSwipeEvent::PillHorizontalUpdate {
+                            focus_right,
+                            delta_x,
+                            progress,
+                        });
+                    }
+
+                    let slop = PILL_HOLD_SLOP_PX;
+                    if dx.abs() >= slop && dx.abs() > dy.abs() {
+                        let focus_right = dx < 0.0;
+                        tracked.pill_horizontal = Some(focus_right);
+                        tracked.last = pos;
+                        let progress = (dx.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+                        return Some(EdgeSwipeEvent::PillHorizontalBegin {
+                            focus_right,
+                            delta_x: dx,
+                            progress,
+                        });
+                    }
+
+                    if dy <= -slop && dy.abs() >= dx.abs() {
+                        tracked.overview = true;
+                        tracked.last = pos;
+                        debug!(
+                            "touch_edge_swipe: pill continuous bottom overview began from ({:.0},{:.0})",
+                            tracked.start.x, tracked.start.y
+                        );
+                        return Some(EdgeSwipeEvent::OverviewBegin);
+                    }
+                    return None;
                 }
 
                 if dy <= -OVERVIEW_START_PX && dy.abs() >= dx.abs() {
@@ -754,7 +853,7 @@ impl EdgeSwipeTracker {
                 }
 
                 // Predominantly horizontal travel outside the pill is a surface drag, not an edge swipe.
-                if !tracked.in_pill_zone && dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
+                if dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
                     debug!("touch_edge_swipe: bottom swipe turned horizontal, releasing");
                     self.tracked = None;
                 }
@@ -789,6 +888,20 @@ impl EdgeSwipeTracker {
             // Put back an unrelated slot's tracking.
             self.tracked = Some(tracked);
             return None;
+        }
+        if let Some(focus_right) = tracked.pill_horizontal {
+            let dx = tracked.last.x - tracked.start.x;
+            let progress = (dx.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+            let commit = if focus_right {
+                dx <= -PILL_SWITCH_PX
+            } else {
+                dx >= PILL_SWITCH_PX
+            };
+            return Some(EdgeSwipeEnd::PillHorizontal {
+                focus_right,
+                commit,
+                progress,
+            });
         }
         if tracked.overview {
             Some(EdgeSwipeEnd::Overview)
@@ -882,6 +995,7 @@ impl EdgeSwipeTracker {
             aborted: false,
             last: pos,
             in_pill_zone,
+            pill_horizontal: None,
             output_geom,
             two_finger_bottom: false,
             second_slot: None,
@@ -974,12 +1088,40 @@ impl EdgeSwipeTracker {
 
         if ex.continuous {
             if !ex.overview {
-                if ex.in_pill_zone && dx.abs() >= PILL_SWITCH_PX && dx.abs() > dy.abs() {
-                    ex.latched = true;
-                    ex.aborted = true;
-                    return Some(EdgeSwipeEvent::PillSwitch {
-                        focus_right: dx < 0.0,
-                    });
+                if ex.in_pill_zone {
+                    if let Some(focus_right) = ex.pill_horizontal {
+                        let delta_x = pos.x - ex.last.x;
+                        ex.last = pos;
+                        let dx_total = pos.x - ex.start.x;
+                        let progress = (dx_total.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+                        return Some(EdgeSwipeEvent::PillHorizontalUpdate {
+                            focus_right,
+                            delta_x,
+                            progress,
+                        });
+                    }
+                    let slop = PILL_HOLD_SLOP_PX;
+                    if dx.abs() >= slop && dx.abs() > dy.abs() {
+                        let focus_right = dx < 0.0;
+                        ex.pill_horizontal = Some(focus_right);
+                        ex.last = pos;
+                        let progress = (dx.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+                        return Some(EdgeSwipeEvent::PillHorizontalBegin {
+                            focus_right,
+                            delta_x: dx,
+                            progress,
+                        });
+                    }
+                    if dy <= -slop && dy.abs() >= dx.abs() {
+                        ex.overview = true;
+                        ex.last = pos;
+                        debug!(
+                            "touch_edge_swipe: exclusive pill continuous bottom overview began from ({:.0},{:.0})",
+                            ex.start.x, ex.start.y
+                        );
+                        return Some(EdgeSwipeEvent::OverviewBegin);
+                    }
+                    return None;
                 }
 
                 if dy <= -OVERVIEW_START_PX && dy.abs() >= dx.abs() {
@@ -994,7 +1136,7 @@ impl EdgeSwipeTracker {
 
                 // Predominantly horizontal travel outside the pill cancels the gesture,
                 // while keeping ownership until all contacts lift.
-                if !ex.in_pill_zone && dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
+                if dx.abs() >= OVERVIEW_START_PX && dx.abs() > dy.abs() {
                     debug!(
                         "touch_edge_swipe: exclusive bottom swipe turned horizontal, aborting gesture"
                     );
@@ -1093,6 +1235,15 @@ impl EdgeSwipeTracker {
     /// Drop tracking and return which continuous gesture (if any) was active.
     pub fn take_continuous_end(&mut self) -> Option<EdgeSwipeEnd> {
         let tracked = self.tracked.take()?;
+        if let Some(focus_right) = tracked.pill_horizontal {
+            let dx = tracked.last.x - tracked.start.x;
+            let progress = (dx.abs() / PILL_SWITCH_PX).clamp(0., 1.);
+            return Some(EdgeSwipeEnd::PillHorizontal {
+                focus_right,
+                commit: false,
+                progress,
+            });
+        }
         if tracked.overview {
             Some(EdgeSwipeEnd::Overview)
         } else if tracked.edge_scroll && tracked.edge_started {
@@ -1581,6 +1732,7 @@ mod tests {
         let zones = [BottomHotZone {
             start: 420.,
             end: 580.,
+            height: 0.0,
         }];
 
         // Inside the shell's peek strip: never arm an edge gesture, even in a corner overlap.
@@ -1624,6 +1776,7 @@ mod tests {
         let zones = [BottomHotZone {
             start: 0.,
             end: 120.,
+            height: 0.0,
         }];
         let mut tracker = EdgeSwipeTracker::default();
         assert_eq!(
@@ -2056,11 +2209,80 @@ mod tests {
     }
 
     #[test]
+    fn pill_height_extends_hit_zone_beyond_explicit_edge_width() {
+        let g = geom(0., 0., 1000., 1280.);
+        let zones = [BottomHotZone {
+            start: 472.0,
+            end: 528.0,
+            height: 40.0,
+        }];
+        let eff = EffectiveEdgeZones {
+            top: false,
+            bottom: true,
+            left: true,
+            right: true,
+            top_left: false,
+            top_right: false,
+            bottom_left: false,
+            bottom_right: false,
+            bottom_continuous: true,
+        };
+        let mut tracker = EdgeSwipeTracker::default();
+        let (zone, in_pill) = tracker.touch_down_contending(
+            slot(0),
+            pt(500.0, 1250.0),
+            g,
+            &zones,
+            Some(12.0),
+            eff,
+            false,
+            None,
+        );
+        assert_eq!(zone, Some(SwipeZone::Bottom));
+        assert!(
+            in_pill,
+            "touch 30px above bottom inside thick pill must be a pill hit"
+        );
+        tracker.reset();
+
+        // Outside the pill's vertical reach and explicit edge width: inert.
+        let mut tracker = EdgeSwipeTracker::default();
+        let (zone, in_pill) = tracker.touch_down_contending(
+            slot(0),
+            pt(500.0, 1235.0),
+            g,
+            &zones,
+            Some(12.0),
+            eff,
+            false,
+            None,
+        );
+        assert_eq!(zone, None);
+        assert!(!in_pill);
+
+        // Bottom-edge touch horizontally outside the pill: edge gesture, not pill.
+        let mut tracker = EdgeSwipeTracker::default();
+        let (zone, in_pill) = tracker.touch_down_contending(
+            slot(0),
+            pt(600.0, 1272.0),
+            g,
+            &zones,
+            Some(12.0),
+            eff,
+            false,
+            None,
+        );
+        assert_eq!(zone, Some(SwipeZone::Bottom));
+        assert!(!in_pill);
+    }
+
+    #[test]
     fn pill_zone_switches_left_natural_and_still_opens_overview() {
         let g = geom(0., 0., 1000., 1280.);
         let zones = [BottomHotZone {
             start: 472.0,
             end: 528.0,
+            height: 0.0,
         }];
         let mut tracker = EdgeSwipeTracker::default();
         let (zone, in_pill) = tracker.touch_down_unified(
@@ -2075,13 +2297,66 @@ mod tests {
         );
         assert_eq!(zone, Some(SwipeZone::Bottom));
         assert!(in_pill);
-        // Swipe left pulls the right window in.
+        // Crossing the hold slop starts a live leftward preview (right column follows).
+        let begin = tracker.touch_motion(slot(0), pt(453.0, 1269.0));
+        let Some(EdgeSwipeEvent::PillHorizontalBegin {
+            focus_right,
+            delta_x,
+            progress,
+        }) = begin
+        else {
+            panic!("expected pill horizontal begin, got {begin:?}");
+        };
+        assert!(focus_right);
+        assert_eq!(delta_x, -12.0);
+        assert!((progress - 12.0 / PILL_SWITCH_PX).abs() < 1e-6);
+
+        // Further movement keeps updating progress instead of switching instantly.
+        let update = tracker.touch_motion(slot(0), pt(437.0, 1268.0));
+        let Some(EdgeSwipeEvent::PillHorizontalUpdate {
+            focus_right: update_right,
+            delta_x: update_dx,
+            progress: update_progress,
+        }) = update
+        else {
+            panic!("expected pill horizontal update, got {update:?}");
+        };
+        assert!(update_right);
+        assert_eq!(update_dx, -16.0);
+        assert!((update_progress - 1.0).abs() < 1e-6);
         assert_eq!(
-            tracker.touch_motion(slot(0), pt(420.0, 1268.0)),
-            Some(EdgeSwipeEvent::PillSwitch { focus_right: true })
+            tracker.touch_up_event(slot(0)),
+            Some(EdgeSwipeEnd::PillHorizontal {
+                focus_right: true,
+                commit: true,
+                progress: 1.0,
+            })
         );
-        // Latched: further motion does not switch again.
-        assert_eq!(tracker.touch_motion(slot(0), pt(300.0, 1268.0)), None);
+
+        // Releasing before the 28px threshold commits nothing.
+        let mut cancel_tracker = EdgeSwipeTracker::default();
+        cancel_tracker.touch_down_unified(
+            slot(0),
+            pt(465.0, 1270.0),
+            g,
+            &zones,
+            true,
+            false,
+            false,
+            [false; 4],
+        );
+        assert!(matches!(
+            cancel_tracker.touch_motion(slot(0), pt(448.0, 1269.0)),
+            Some(EdgeSwipeEvent::PillHorizontalBegin { .. })
+        ));
+        let Some(EdgeSwipeEnd::PillHorizontal {
+            commit, progress, ..
+        }) = cancel_tracker.touch_up_event(slot(0))
+        else {
+            panic!("expected pill horizontal end");
+        };
+        assert!(!commit);
+        assert!(progress < 1.0);
 
         // Fullscreen disables pill zone.
         let mut tracker = EdgeSwipeTracker::default();

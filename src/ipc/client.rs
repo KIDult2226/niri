@@ -520,6 +520,16 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::DockRevealRequested { output } => {
                         println!("Dock reveal requested on {output}");
                     }
+                    Event::DockPillGesture {
+                        output,
+                        kind,
+                        phase,
+                        progress,
+                    } => {
+                        println!(
+                            "Dock pill gesture on {output}: {kind} {phase} progress={progress:.3}"
+                        );
+                    }
                     Event::WorkspacesChanged { workspaces } => {
                         println!("Workspaces changed: {workspaces:?}");
                     }

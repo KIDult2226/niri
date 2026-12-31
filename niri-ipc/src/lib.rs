@@ -308,6 +308,11 @@ pub struct DockEdgeZone {
     pub start: f64,
     /// Zone end along the edge, in output-local logical units after the transform.
     pub end: f64,
+    /// Optional vertical extent upward from the edge, in output-local logical units
+    /// after the transform. Shells use this to keep a thick collapsed pill fully
+    /// touchable even when the configured edge-zone width is smaller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
 }
 
 /// A window's visual representation on one output. Never matched by title or app ID.
@@ -2421,6 +2426,17 @@ pub enum Event {
         /// Output connector name.
         output: String,
     },
+    /// Live progress of a collapsed dock pill gesture so shells can animate along with it.
+    DockPillGesture {
+        /// Output connector name.
+        output: String,
+        /// Gesture kind: `hold`, `up`, `left`, or `right`.
+        kind: String,
+        /// Gesture phase: `begin`, `update`, `end`, or `cancel`.
+        phase: String,
+        /// Normalized progress from 0.0 to 1.0.
+        progress: f64,
+    },
     /// The window is being moved interactively, in output-local logical coordinates.
     ///
     /// Shells use this to highlight the drop zone under the pointer without reading the input
@@ -2901,6 +2917,65 @@ mod tests {
         let json = serde_json::to_value(&event).unwrap();
         assert!(json["TextInputRetapped"].is_object());
         assert!(serde_json::from_str::<Event>(r#""TextInputRetapped""#).is_err());
+    }
+
+    #[test]
+    fn dock_pill_gesture_round_trip_and_exact_json() {
+        let event = Event::DockPillGesture {
+            output: "eDP-1".to_owned(),
+            kind: "left".to_owned(),
+            phase: "update".to_owned(),
+            progress: 0.5,
+        };
+        let wire = r#"{"DockPillGesture":{"output":"eDP-1","kind":"left","phase":"update","progress":0.5}}"#;
+        assert_eq!(serde_json::to_string(&event).unwrap(), wire);
+        let back: Event = serde_json::from_str(wire).unwrap();
+        let Event::DockPillGesture {
+            output,
+            kind,
+            phase,
+            progress,
+        } = back
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(output, "eDP-1");
+        assert_eq!(kind, "left");
+        assert_eq!(phase, "update");
+        assert_eq!(progress, 0.5);
+
+        for (kind, phase) in [
+            ("hold", "begin"),
+            ("hold", "update"),
+            ("hold", "end"),
+            ("hold", "cancel"),
+            ("up", "begin"),
+            ("up", "update"),
+            ("up", "end"),
+            ("up", "cancel"),
+            ("left", "update"),
+            ("right", "end"),
+        ] {
+            let event = Event::DockPillGesture {
+                output: "DP-1".to_owned(),
+                kind: kind.to_owned(),
+                phase: phase.to_owned(),
+                progress: 0.25,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["DockPillGesture"]["kind"], kind);
+            assert_eq!(json["DockPillGesture"]["phase"], phase);
+            let back: Event = serde_json::from_value(json).unwrap();
+            let Event::DockPillGesture {
+                kind: kind_back,
+                phase: phase_back,
+                ..
+            } = back
+            else {
+                panic!("wrong variant");
+            };
+            assert_eq!((kind_back.as_str(), phase_back.as_str()), (kind, phase));
+        }
     }
 
     #[test]
