@@ -3943,19 +3943,19 @@ impl State {
 
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
-            } else if under.layer.is_none() {
-                if let Some((output, ws)) = is_overview_open
-                    .then(|| self.niri.workspace_under_cursor(false))
-                    .flatten()
-                {
-                    let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
+            } else if let Some((output, ws)) = (under.layer.is_none() && is_overview_open)
+                .then(|| self.niri.workspace_under_cursor(false))
+                .flatten()
+            {
+                let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
 
-                    self.niri.layout.focus_output(&output);
-                    self.niri.layout.toggle_overview_to_workspace(ws_idx);
+                self.niri.layout.focus_output(&output);
+                self.niri.layout.toggle_overview_to_workspace(ws_idx);
 
-                    // FIXME: granular.
-                    self.niri.queue_redraw_all();
-                } else if let Some(output) = self.niri.output_under_cursor() {
+                // FIXME: granular.
+                self.niri.queue_redraw_all();
+            } else if let Some(output) = self.niri.output_under_cursor() {
+                if self.niri.layout.active_output() != Some(&output) {
                     self.niri.layout.focus_output(&output);
 
                     // FIXME: granular.

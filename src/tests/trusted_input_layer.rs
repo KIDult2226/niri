@@ -571,3 +571,79 @@ fn trusted_input_layer_registration_is_connection_owned() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[test]
+fn layer_click_on_unfocused_output_focuses_output_without_activating_underneath() {
+    let mut f = Fixture::new();
+    f.add_output(1, (800, 600));
+    f.add_output(2, (800, 600));
+
+    let out1 = f.niri_output(1);
+    let out2 = f.niri_output(2);
+    let out1_name = out1.name();
+    let out1_geo = f.niri().global_space.output_geometry(&out1).unwrap();
+    let out2_geo = f.niri().global_space.output_geometry(&out2).unwrap();
+
+    let app = f.add_client();
+    f.niri_focus_output(1);
+    let (win1_first, _) = map_window(&mut f, app, "out1-first", (350, 300));
+    let (win1_second, _) = map_window(&mut f, app, "out1-second", (350, 300));
+    f.niri_complete_animations();
+    assert!(focus_is(&mut f, win1_second));
+
+    let win1_first_rect = f
+        .niri()
+        .layout
+        .active_workspace()
+        .unwrap()
+        .tiles_with_render_positions()
+        .find(|(tile, _, _)| tile.window().id().get() == win1_first.get())
+        .map(|(tile, pos, _)| Rectangle::new(pos, tile.animated_tile_size()))
+        .unwrap();
+
+    f.niri_focus_output(2);
+    let (win2_id, _) = map_window(&mut f, app, "out2-win", (400, 300));
+    f.niri_complete_animations();
+    assert_eq!(f.niri().layout.active_output(), Some(&out2));
+    assert!(focus_is(&mut f, win2_id));
+
+    let shell = f.add_client();
+    f.roundtrip(shell);
+    let out1_wl = f.client(shell).output(&out1_name);
+    let layer = f
+        .client(shell)
+        .create_layer(Some(&out1_wl), Layer::Top, "test-bar");
+    let layer_surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Top | Anchor::Left),
+        size: Some((800, 40)),
+        kb_interactivity: Some(KeyboardInteractivity::None),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(shell);
+    let layer = f.client(shell).layer(&layer_surface);
+    layer.attach_new_buffer();
+    layer.set_size(800, 40);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(shell);
+
+    let bar_point = Point::from((
+        out1_geo.loc.x as f64 + win1_first_rect.loc.x + 100.,
+        out1_geo.loc.y as f64 + 20.,
+    ));
+    assert!(out1_geo.to_f64().contains(bar_point));
+    assert!(!out2_geo.to_f64().contains(bar_point));
+    assert!(f.niri().contents_under(bar_point).layer.is_some());
+
+    click(&mut f, bar_point);
+    assert_eq!(
+        f.niri().layout.active_output(),
+        Some(&out1),
+        "clicking a layer surface on output 1 must focus output 1"
+    );
+    assert!(
+        focus_is(&mut f, win1_second),
+        "clicking a layer surface above an unfocused window must not activate that window"
+    );
+}
