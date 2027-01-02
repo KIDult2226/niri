@@ -227,6 +227,7 @@ struct BlurProgramInner {
     down: BlurProgramInternal,
     up: BlurProgramInternal,
     fbo: u32,
+    blit_fbo: u32,
     vbo: u32,
 }
 
@@ -266,10 +267,12 @@ impl BlurProgram {
                     .context("error compiling blur_up shader")?;
                 // Draw objects belong to the renderer, not to each transient blur.
                 let mut fbo = 0;
+                let mut blit_fbo = 0;
                 let mut vbo = 0;
                 let vertices: [f32; 12] =
                     [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
                 gl.GenFramebuffers(1, &mut fbo);
+                gl.GenFramebuffers(1, &mut blit_fbo);
                 gl.GenBuffers(1, &mut vbo);
                 gl.BindBuffer(ffi::ARRAY_BUFFER, vbo);
                 gl.BufferData(
@@ -279,14 +282,25 @@ impl BlurProgram {
                     ffi::STATIC_DRAW,
                 );
                 gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-                Ok(Self(Rc::new(BlurProgramInner { down, up, fbo, vbo })))
+                Ok(Self(Rc::new(BlurProgramInner {
+                    down,
+                    up,
+                    fbo,
+                    blit_fbo,
+                    vbo,
+                })))
             })
             .context("error making GL context current")?
+    }
+
+    pub(crate) fn blit_fbo(&self) -> u32 {
+        self.0.blit_fbo
     }
 
     pub fn destroy(self, renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         renderer.with_context(move |gl| unsafe {
             gl.DeleteFramebuffers(1, &self.0.fbo);
+            gl.DeleteFramebuffers(1, &self.0.blit_fbo);
             gl.DeleteBuffers(1, &self.0.vbo);
             gl.DeleteProgram(self.0.down.program);
             gl.DeleteProgram(self.0.up.program);
@@ -302,6 +316,10 @@ impl Blur {
             renderer_context_id: renderer.context_id(),
             textures: Vec::new(),
         })
+    }
+
+    pub(crate) fn blit_fbo(&self) -> u32 {
+        self.program.blit_fbo()
     }
 
     pub fn context_id(&self) -> ContextId<GlesTexture> {

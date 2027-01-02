@@ -3660,6 +3660,9 @@ impl State {
         }
 
         if ButtonState::Pressed == button_state {
+            if !self.niri.is_locked() {
+                self.niri.frame_hint.notify_interaction();
+            }
             self.niri.finish_rotation_at(pointer.current_location());
             self.niri
                 .last_pointer_press
@@ -4122,6 +4125,9 @@ impl State {
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
+        if !self.niri.is_locked() {
+            self.niri.frame_hint.notify_interaction();
+        }
         self.niri.cancel_interrupted_release_binds();
 
         let pointer = &self.niri.seat.get_pointer().unwrap();
@@ -4646,6 +4652,9 @@ impl State {
 
         let tip_state = event.tip_state();
         if tip_state == TabletToolTipState::Down {
+            if !self.niri.is_locked() {
+                self.niri.frame_hint.notify_interaction();
+            }
             // Tip events can come together with axis event data with no separate axis event.
             self.update_tablet_tool::<I>(&event, false);
         }
@@ -4963,6 +4972,7 @@ impl State {
         }
 
         if !self.niri.is_locked() {
+            self.niri.frame_hint.notify_interaction();
             if event.fingers() == 3 {
                 self.niri.gesture_swipe_3f_cumulative = Some((0., 0.));
 
@@ -5160,6 +5170,9 @@ impl State {
     }
 
     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
+        if !self.niri.is_locked() {
+            self.niri.frame_hint.notify_interaction();
+        }
         self.niri.cancel_interrupted_release_binds();
 
         let serial = SERIAL_COUNTER.next_serial();
@@ -5449,6 +5462,9 @@ impl State {
         let Some(pos) = self.compute_touch_location(&evt) else {
             return;
         };
+        if !self.niri.is_locked() {
+            self.niri.frame_hint.notify_interaction();
+        }
         self.niri.finish_rotation_at(pos);
         let slot = evt.slot();
 

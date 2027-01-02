@@ -384,6 +384,13 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 inner.framebuffer.insert(texture)
             };
 
+            // Grab the persistent blit FBO before mutably borrowing blur for texture prep.
+            let reusable_blit_fbo = inner
+                .blur
+                .as_ref()
+                .map(Blur::blit_fbo)
+                .filter(|&fbo| fbo != 0);
+
             // Prepare blur textures.
             let mut blur = Option::zip(inner.blur.as_mut(), blur_options);
             if let Some((b, options)) = &mut blur {
@@ -412,8 +419,13 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 // Ignore the caller's scissor; the blit has its own texture-space ROI.
                 gl.Disable(ffi::SCISSOR_TEST);
 
-                let mut fbo = 0;
-                gl.GenFramebuffers(1, &mut fbo as *mut _);
+                let mut temp_fbo = 0;
+                let fbo = if let Some(blit_fbo) = reusable_blit_fbo {
+                    blit_fbo
+                } else {
+                    gl.GenFramebuffers(1, &mut temp_fbo as *mut _);
+                    temp_fbo
+                };
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, fbo);
 
                 gl.FramebufferTexture2D(
@@ -443,11 +455,21 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     let [x, y, w, h] = old_scissor;
                     gl.Scissor(x, y, w, h);
                 }
+                // Unbind the captured texture so it is never left pinned to the persistent FBO.
+                gl.FramebufferTexture2D(
+                    ffi::DRAW_FRAMEBUFFER,
+                    ffi::COLOR_ATTACHMENT0,
+                    ffi::TEXTURE_2D,
+                    0,
+                    0,
+                );
                 // Restore state set by GlesFrame that we just modified.
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.Enable(ffi::SCISSOR_TEST);
 
-                gl.DeleteFramebuffers(1, &mut fbo as *mut _);
+                if temp_fbo != 0 {
+                    gl.DeleteFramebuffers(1, &mut temp_fbo as *mut _);
+                }
 
                 if gl.GetError() != ffi::NO_ERROR {
                     Err(GlesError::BlitError)

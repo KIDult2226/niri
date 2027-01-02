@@ -98,6 +98,25 @@ impl RenderParams {
     }
 }
 
+/// Compact non-fullscreen popouts keep their full surface size as the cached
+/// blur effect geometry and ROI so animating a blur region inside them reuses
+/// the existing backdrop texture instead of reallocating and re-blurring.
+const COMPACT_BLUR_SURFACE_MAX_AREA: f64 = 750_000.0;
+const COMPACT_BLUR_SURFACE_MAX_WIDTH: f64 = 1200.0;
+const COMPACT_BLUR_SURFACE_MAX_HEIGHT: f64 = 820.0;
+
+fn keeps_full_surface_blur_cache(
+    surface_geometry: Rectangle<f64, Logical>,
+    bounds: Rectangle<f64, Logical>,
+) -> bool {
+    let surface_area = surface_geometry.size.w * surface_geometry.size.h;
+    let bounds_area = bounds.size.w * bounds.size.h;
+    surface_area <= bounds_area * 2.0
+        || (surface_area <= COMPACT_BLUR_SURFACE_MAX_AREA
+            && surface_geometry.size.w < COMPACT_BLUR_SURFACE_MAX_WIDTH
+            && surface_geometry.size.h < COMPACT_BLUR_SURFACE_MAX_HEIGHT)
+}
+
 /// Bounds of the fixed tile grid covering the actual blur subregion.
 ///
 /// Used both as the scissor ROI for intermediate blur passes and as part of
@@ -135,9 +154,7 @@ pub(crate) fn blur_roi_bounds(params: &RenderParams) -> Option<Rectangle<f64, Lo
     // Compact surfaces (keyboard card, popup envelope) keep their full size
     // as cache bounds, so animating the subregion inside them never changes
     // the capture key or re-blurs the same backdrop.
-    let geometry_area = geometry.size.w * geometry.size.h;
-    let bounds_area = bounds.size.w * bounds.size.h;
-    if geometry_area <= bounds_area * 2.0 {
+    if keeps_full_surface_blur_cache(geometry, bounds) {
         return Some(geometry);
     }
 
@@ -382,15 +399,14 @@ fn render_params_for_tile(
                 .intersection(effect_geometry)?;
             let bounds = bounds.intersection(effect_geometry)?;
             let surface_geometry = effect_geometry;
-            let surface_area = surface_geometry.size.w * surface_geometry.size.h;
-            let bounds_area = bounds.size.w * bounds.size.h;
             // Compact surfaces keep the whole surface as the cached effect
             // geometry; subregion motion inside it then reuses the same blur
             // texture. Only large transparent surfaces shrink to quantized
             // subregion tiles.
-            let bounds = if blur_roi_enabled() && surface_area <= bounds_area * 2.0 {
-                surface_geometry
-            } else if blur_roi_enabled() {
+            let bounds =
+                if blur_roi_enabled() && keeps_full_surface_blur_cache(surface_geometry, bounds) {
+                    surface_geometry
+                } else if blur_roi_enabled() {
                 let x0 = ((bounds.loc.x / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)
                     .max(surface_geometry.loc.x);
                 let y0 = ((bounds.loc.y / BLUR_ROI_TILE).floor() * BLUR_ROI_TILE)

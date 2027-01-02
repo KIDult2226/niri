@@ -17,6 +17,7 @@
 
 use std::mem::size_of;
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tracing::debug;
@@ -31,6 +32,7 @@ const DEFAULT_ACTIVE_MIN: u32 = 300;
 const DEFAULT_RISK_MIN: u32 = 400;
 const LPM_SOCKET_PATH: &str = "/run/y900-lpm-bias/sock";
 const LPM_SEND_INTERVAL: Duration = Duration::from_millis(4);
+const INTERACTION_SEND_INTERVAL: Duration = Duration::from_millis(40);
 /// Keep the active clamp across short gaps between 120 Hz scroll frames.
 const ACTIVE_HOLD: Duration = Duration::from_millis(32);
 /// Keep the risk floor for this many rendered frames after an over-budget
@@ -114,6 +116,7 @@ pub struct FrameHint {
     risk_frames_left: u8,
     last_active: Option<Instant>,
     last_lpm_send: Option<Instant>,
+    last_interaction_send: Option<Instant>,
     lpm_enabled: bool,
     lpm_socket: Option<UnixDatagram>,
 }
@@ -130,6 +133,7 @@ impl FrameHint {
             risk_frames_left: 0,
             last_active: None,
             last_lpm_send: None,
+            last_interaction_send: None,
             lpm_enabled,
             lpm_socket: UnixDatagram::unbound().ok(),
         }
@@ -286,6 +290,28 @@ impl FrameHint {
             let _ = sock.send_to(b"1", LPM_SOCKET_PATH);
         }
     }
+
+    fn notify_interaction_to(&mut self, sock_path: &Path, now: Instant) {
+        if !self.lpm_enabled {
+            return;
+        }
+        if let Some(last) = self.last_interaction_send {
+            if now
+                .checked_duration_since(last)
+                .is_some_and(|elapsed| elapsed < INTERACTION_SEND_INTERVAL)
+            {
+                return;
+            }
+        }
+        self.last_interaction_send = Some(now);
+        if let Some(sock) = &self.lpm_socket {
+            let _ = sock.send_to(b"I", sock_path);
+        }
+    }
+
+    pub fn notify_interaction(&mut self) {
+        self.notify_interaction_to(Path::new(LPM_SOCKET_PATH), Instant::now());
+    }
 }
 
 impl Default for FrameHint {
@@ -306,6 +332,7 @@ mod tests {
             risk_frames_left: 0,
             last_active: None,
             last_lpm_send: None,
+            last_interaction_send: None,
             lpm_enabled: false,
             lpm_socket: None,
         }
@@ -404,5 +431,52 @@ mod tests {
         assert_eq!(h.expire_at(t0 + Duration::from_millis(10)), 300);
         assert_eq!(h.expire_at(t0 + Duration::from_millis(40)), 0);
         assert_eq!(h.risk_frames_left, 0);
+    }
+
+    #[test]
+    fn interaction_hint_sends_and_throttles_independently() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("niri-uclamp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let receiver = UnixDatagram::bind(&sock_path).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+
+        let mut h = test_hint();
+        h.lpm_enabled = true;
+        h.lpm_socket = Some(UnixDatagram::unbound().unwrap());
+
+        let t0 = Instant::now();
+        h.notify_interaction_to(&sock_path, t0);
+        let mut buf = [0u8; 8];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"I");
+
+        // Within 40 ms it must be throttled.
+        h.notify_interaction_to(&sock_path, t0 + Duration::from_millis(39));
+        assert_eq!(
+            receiver.recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // At 40 ms it sends again, independent of passive LPM throttling.
+        h.last_lpm_send = Some(t0 + Duration::from_millis(39));
+        h.notify_interaction_to(&sock_path, t0 + Duration::from_millis(40));
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"I");
+
+        // Disabled flag suppresses sends.
+        h.lpm_enabled = false;
+        h.notify_interaction_to(&sock_path, t0 + Duration::from_millis(100));
+        assert_eq!(
+            receiver.recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        drop(receiver);
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

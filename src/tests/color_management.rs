@@ -140,6 +140,34 @@ fn feedback_preferred_defaults_to_srgb() {
     assert_eq!(client.state.info_primaries, Some(Primaries::Srgb));
 }
 
+/// Fixture whose output is `hdr mode="auto"` with backend HDR capabilities injected, simulating an
+/// HDR-capable monitor on the TTY backend.
+fn fixture_with_hdr_mode_auto() -> Fixture {
+    use niri_config::output::HdrMode;
+
+    let mut config = Config::default();
+    config.outputs.0.push(Output {
+        name: "headless-1".to_owned(),
+        hdr: Some(Hdr {
+            mode: HdrMode::Auto,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+
+    f.niri_output(1).user_data().insert_if_missing(|| {
+        Mutex::new(OutputHdrCaps {
+            supported: true,
+            max_luminance: 800,
+            min_luminance: 100,
+            max_frame_avg_luminance: 600,
+        })
+    });
+    f
+}
+
 #[test]
 fn feedback_preferred_is_pq_with_mode_on() {
     let mut f = fixture_with_hdr_mode_on();
@@ -162,6 +190,59 @@ fn feedback_preferred_is_pq_with_mode_on() {
     let client = f.client(id);
     assert_eq!(client.state.info_tf, Some(TransferFunction::St2084Pq));
     assert_eq!(client.state.info_primaries, Some(Primaries::Bt2020));
+}
+
+#[test]
+fn feedback_preferred_stays_srgb_in_fullscreen_mode_auto() {
+    let mut f = fixture_with_hdr_mode_auto();
+    let output = f.niri_output(1);
+
+    let id = f.add_client();
+    let surface = fullscreen_window(&mut f, id);
+    f.niri().refresh_color_management();
+    f.double_roundtrip(id);
+
+    // An SDR fullscreen window in auto mode must keep receiving sRGB as preferred so clients
+    // following preferred_changed do not switch to PQ and latch HDR on.
+    f.client(id).probe_surface_preferred(&surface);
+    f.double_roundtrip(id);
+    assert_eq!(f.client(id).state.info_tf, Some(TransferFunction::Srgb));
+    assert_eq!(f.client(id).state.info_primaries, Some(Primaries::Srgb));
+    assert!(f.niri().output_hdr_image_description(&output).is_none());
+    assert!(!f.niri().output_blend_description(&output).is_hdr());
+
+    let preferred_changed_before = f.client(id).state.preferred_changed.len();
+
+    // A client-initiated PQ/BT.2020 commit must still engage fullscreen HDR on the output while
+    // leaving the window's preferred description at sRGB (avoiding HDR->SDR latching).
+    f.client(id).create_and_attach_hdr_description(
+        &surface,
+        TransferFunction::St2084Pq,
+        Primaries::Bt2020,
+        RenderIntent::Perceptual,
+    );
+    f.roundtrip(id);
+    f.client(id).window(&surface).surface.commit();
+    f.double_roundtrip(id);
+    f.niri().refresh_color_management();
+    f.double_roundtrip(id);
+
+    assert!(f
+        .niri()
+        .output_hdr_image_description(&output)
+        .is_some_and(|d| d.is_hdr()));
+    assert!(f.niri().output_blend_description(&output).is_hdr());
+
+    f.client(id).requery_preferred();
+    f.double_roundtrip(id);
+    let client = f.client(id);
+    assert_eq!(client.state.info_tf, Some(TransferFunction::Srgb));
+    assert_eq!(client.state.info_primaries, Some(Primaries::Srgb));
+    assert_eq!(
+        client.state.preferred_changed.len(),
+        preferred_changed_before,
+        "auto mode must not send preferred_changed to push PQ"
+    );
 }
 
 #[test]

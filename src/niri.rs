@@ -4498,12 +4498,15 @@ impl Niri {
     ///
     /// With `hdr mode="on"`, every window on the output is told to prefer PQ upfront — this is
     /// what lets applications that only probe HDR support once at startup (e.g. many SDL
-    /// games) detect it. In auto mode, only the active fullscreen window is told to prefer PQ
-    /// (even while its content is still SDR): clients that listen for `preferred_changed`
-    /// then switch to HDR output, which in turn engages HDR on the connector.
+    /// games) detect it. In auto mode, never push PQ as a window's preferred description
+    /// (fullscreen or windowed): an SDR client following `preferred_changed` could switch to
+    /// PQ and latch HDR on (including across back-to-back HDR->SDR content changes in the
+    /// same fullscreen session). Clients that actually have HDR content commit a PQ (or
+    /// scRGB/BT.2100) image description themselves, which engages HDR on the connector via
+    /// `output_hdr_image_description()`.
     fn preferred_description_for_window(
         &self,
-        window: &Mapped,
+        _window: &Mapped,
         output: &Output,
     ) -> ImageDescription {
         let Some((hdr, caps)) = self.output_hdr_config(output) else {
@@ -4511,19 +4514,7 @@ impl Niri {
         };
         match hdr.mode {
             HdrMode::On => Self::hdr_blend_description(&hdr, caps),
-            HdrMode::Auto => {
-                let is_active_fullscreen = window.sizing_mode().is_fullscreen()
-                    && self
-                        .layout
-                        .monitor_for_output(output)
-                        .and_then(|mon| mon.active_window())
-                        .is_some_and(|active| active.id() == window.id());
-                if is_active_fullscreen {
-                    Self::hdr_blend_description(&hdr, caps)
-                } else {
-                    ImageDescription::SRGB
-                }
-            }
+            HdrMode::Auto => ImageDescription::SRGB,
         }
     }
 
